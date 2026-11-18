@@ -36,9 +36,6 @@ type storage struct {
 	writeNodeSlots    []page.ID
 	nextWriteNodeSlot int
 	mappedFile        []byte
-	mappedBacking     []byte // full writable mapping; mappedFile exposes only the real file length
-	mappedWritable    bool
-	directWriter      directMappedFile
 	mainWriteFailure  error // A failed main-file write or explicit sync stops later data operations.
 	options           *Options
 	wal               *wal.WAL
@@ -219,12 +216,6 @@ func (db *storage) findCommittedEntry(id page.ID, key []byte) (btree.Entry, bool
 	return btree.FindEntry(db.nodeReader(), id, key, false)
 }
 
-// nodeIsMapped reports whether checked node bytes alias the main-file mapping.
-func (db *storage) nodeIsMapped(data []byte, id page.ID) bool {
-	mapped, ok := db.mappedBytes(int64(id)*db.meta.PageSize(), int64(len(data)))
-	return ok && &data[0] == &mapped[0]
-}
-
 // writeFailure returns the WAL or main-file error that stopped this handle, or nil.
 // After that failure, data operations must stop because the saved state is unknown.
 // The caller must hold operationMu.
@@ -328,9 +319,6 @@ func (db *storage) decodedOriginal(id page.ID) (node *btree.MutableNode, logged 
 // allocation is nil when the transaction did not change page ownership.
 // The caller publishes its private metadata and nodes only after this succeeds.
 func (db *storage) persist(meta *page.Meta, nodes []wal.NodeRecord, allocationPages []wal.AllocationRecord, encodedMeta []byte, allocation *allocationChanges) (bool, error) {
-	if db.options.DisableWAL {
-		return false, db.writeDirectPages(meta, nodes, allocationPages, encodedMeta, meta.DataPageChecksums())
-	}
 	var retired map[page.ID]struct{}
 	if allocation != nil {
 		retired = allocation.walRetiredPages()

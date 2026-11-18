@@ -147,17 +147,12 @@ func TestDBCheckpointNoOpAndHandleErrors(t *testing.T) {
 		t.Fatalf("closed memory checkpoint: %v", err)
 	}
 	path := filepath.Join(t.TempDir(), "db")
-	db, err := Open(path, 0600, &Options{Synchronous: SyncNone, DisableWAL: true})
+	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	createBucket(t, db, testBucketName)
-	before := db.wal.Stats()
-	db.wal.SetSyncFileForTesting(func() error { t.Error("DisableWAL checkpoint synchronized the WAL"); return nil })
-	if err := db.Checkpoint(); err != nil || db.wal.Stats() != before {
-		t.Fatalf("DisableWAL checkpoint was not a no-op: %v", err)
-	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}

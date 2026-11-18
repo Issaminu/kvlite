@@ -74,8 +74,7 @@ func (db *DB) endOperation() {
 // Open opens the database at path. It returns [ErrPathRequired] for an empty path. It selects the valid metadata copy with the highest generation. It also recovers committed write-ahead log data before it returns. If options is nil, Open uses KVLite's fixed defaults.
 //
 // A writable Open creates the database when it does not exist. The new file uses mode subject to the process umask, and a new write-ahead log uses the resulting database permissions.
-// With the WAL enabled, Open commits a new database to the WAL and checkpoints it. In [SyncFull] and [SyncNormal], a crash during creation leaves an empty file or a database that the next Open recovers.
-// With [SyncNone] and [Options.DisableWAL] enabled, Open writes the new database directly. A process crash during creation can leave a corrupt file. Existing WAL data is recovered before direct writes start.
+// Open commits a new database to the WAL and checkpoints it. In [SyncFull] and [SyncNormal], a crash during creation leaves an empty file or a database that the next Open recovers.
 // A read-only Open requires an existing database and does not create either file. An empty file returns an error that matches [os.ErrNotExist].
 // With [SyncFull] or [SyncNormal], the first write-ahead log sync of a writable handle also syncs the parent directory.
 // That sync runs before a commit or a checkpoint depends on the file names, so a handle that does not write does not sync the directory.
@@ -271,8 +270,7 @@ func open(path string, mode os.FileMode, options *Options, fsys fileio.FS) (*DB,
 }
 
 // initializeNewDatabase writes the metadata, bitmap, and root of an empty database.
-// With the WAL enabled, it commits them to the WAL before the main file.
-// Otherwise it writes the main file directly and can leave partial data after a crash.
+// It commits them to the WAL before the main file.
 func (db *DB) initializeNewDatabase() error {
 	allocation := newAllocationBitmap(db.meta.PageSize())
 	root := btree.NewLeafNode(db.meta.Root())
@@ -281,16 +279,6 @@ func (db *DB) initializeNewDatabase() error {
 	pages := make([]wal.AllocationRecord, len(allocation.segments))
 	for i := range allocation.segments {
 		pages[i] = wal.AllocationRecord{PageID: allocation.segmentPageID(i), Payload: allocation.encodeSegment(i)}
-	}
-	if db.options.DisableWAL {
-		size, err := db.logicalFileSize()
-		if err != nil {
-			return err
-		}
-		if err := db.wal.WriteDirect(db.file, size, db.meta.DataPageChecksums(), nodes, pages, page.EncodeMeta(db.meta)); err != nil {
-			return fmt.Errorf("%w: initialize database: %w", ErrDatabaseWriteFailed, err)
-		}
-		return nil
 	}
 	if _, err := db.wal.Commit(nodes, pages, page.EncodeMeta(db.meta), nil); err != nil {
 		return fmt.Errorf("commit new database: %w", err)
@@ -334,7 +322,7 @@ func (db *DB) failOpen(err error) (*DB, error) {
 
 // Sync flushes committed database and WAL data to storage without closing the database or forcing a checkpoint. It also syncs their directory, except on Windows.
 // Sync works in [SyncFull], [SyncNormal], and [SyncNone], regardless of when the configured mode normally synchronizes writes.
-// It does not change the synchronization mode for later writes. In SyncNone it makes completed writes durable, but a later unsynchronized checkpoint or direct write can still corrupt earlier data if it crashes halfway through.
+// It does not change the synchronization mode for later writes. In SyncNone it makes completed writes durable, but a later unsynchronized checkpoint can still corrupt earlier data if it crashes halfway through.
 // A memory database has nothing to flush and returns nil.
 //
 // Sync waits for active transaction callbacks. Do not call it from a View or Update callback.
@@ -402,8 +390,8 @@ func (db *DB) close() error {
 		return nil
 	}
 	// A read-only handle only closes its files.
-	// After a failed WAL or direct main-file write, the saved state is unknown, so Close must not write more pages.
-	// A retained WAL can be recovered on the next Open. A direct write has no repair log.
+	// After a failed WAL or main-file write, the saved state is unknown, so Close must not write more pages.
+	// A retained WAL can be recovered on the next Open.
 	if db.options.ReadOnly || db.writeFailure() != nil {
 		if err := db.unmapMainFile(); err != nil {
 			return err
@@ -438,14 +426,9 @@ func (db *DB) close() error {
 	return nil
 }
 
-// syncMainFile flushes a writable mapping before syncing the file and its directory.
+// syncMainFile syncs the main file and its directory.
 // The caller holds operationMu and handles failures according to its operation.
 func (db *DB) syncMainFile() error {
-	if db.mappedWritable {
-		if err := systemSyncMainFile(db.mappedFile); err != nil {
-			return fmt.Errorf("sync mapped database pages: %w", err)
-		}
-	}
 	if err := fileio.SyncData(db.file); err != nil {
 		return fmt.Errorf("sync database file: %w", err)
 	}
@@ -473,9 +456,6 @@ func (db *DB) Path() string {
 // empty value. If key names a nested bucket, Put returns
 // [ErrIncompatibleValue] instead of replacing the bucket.
 func (db *DB) Put(bucketName, key, value []byte) error {
-	if db.options != nil && db.options.DisableWAL && db.memoryNodes == nil {
-		return db.putMapped(bucketName, []KeyValue{{Key: key, Value: value}})
-	}
 	return db.Update(func(tx *Tx) error { return tx.putManaged(bucketName, key, value) })
 }
 
@@ -493,9 +473,6 @@ func (db *DB) PutBatch(bucketName []byte, entries []KeyValue) error {
 	if len(entries) == 1 {
 		return db.Put(bucketName, entries[0].Key, entries[0].Value)
 	}
-	if db.options != nil && db.options.DisableWAL && db.memoryNodes == nil {
-		return db.putMapped(bucketName, entries)
-	}
 	return db.Update(func(tx *Tx) error {
 		bucket, err := tx.Bucket(bucketName)
 		if err != nil {
@@ -503,202 +480,6 @@ func (db *DB) PutBatch(bucketName []byte, entries []KeyValue) error {
 		}
 		return bucket.putBatch(entries, true)
 	})
-}
-
-// putMapped owns the operation lifetime, write lock and backup exclusion for scalar and batch writes.
-// Scalar writes retain their existing mapped insert support; batches preflight every replacement before changing bytes.
-func (db *DB) putMapped(bucketName []byte, entries []KeyValue) error {
-	if err := db.beginWriteOperation(); err != nil {
-		return err
-	}
-	defer db.endOperation()
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if err := db.prepareDirectWrite(); err != nil {
-		return err
-	}
-	if _, osFile := db.file.(*os.File); len(entries) != 0 && osFile && db.mappedWritable && db.wal.Stats().CommittedRecordCount == 0 {
-		var handled bool
-		var err error
-		if len(entries) == 1 {
-			entry := entries[0]
-			if len(entry.Key) != 0 && len(entry.Key) <= MaxKeySize && len(entry.Value) <= MaxValueSize {
-				handled, err = db.putMappedEntry(bucketName, entry.Key, entry.Value)
-			}
-		} else {
-			handled, err = db.replaceMappedBatch(bucketName, entries)
-		}
-		if handled || err != nil {
-			return err
-		}
-	}
-	return db.updateDirect(func(tx *Tx) error {
-		if len(entries) == 1 {
-			return tx.putManaged(bucketName, entries[0].Key, entries[0].Value)
-		}
-		bucket, err := tx.Bucket(bucketName)
-		if err != nil {
-			return err
-		}
-		return bucket.putBatch(entries, true)
-	})
-}
-
-// replaceMappedBatch checks every request before the first mapped value changes.
-// Same-size replacements keep every key, descriptor, separator and page span in place.
-// The copy pass uses the checked destinations in caller order, so repeated keys keep their last value.
-func (db *DB) replaceMappedBatch(bucketName []byte, entries []KeyValue) (bool, error) {
-	root, err := db.mappedBucketRoot(bucketName)
-	if err != nil {
-		return true, err
-	}
-	if root == 0 {
-		return false, nil
-	}
-	for _, entry := range entries {
-		if len(entry.Key) == 0 {
-			return true, ErrKeyRequired
-		}
-		if len(entry.Key) > MaxKeySize {
-			return true, ErrKeyTooLarge
-		}
-		if len(entry.Value) > MaxValueSize {
-			return true, ErrValueTooLarge
-		}
-	}
-	// Group nearby destinations without changing the order in which caller values are applied.
-	order := make([]int, len(entries))
-	for index := range order {
-		order[index] = index
-	}
-	if !slices.IsSortedFunc(entries, func(a, b KeyValue) int { return bytes.Compare(a.Key, b.Key) }) {
-		slices.SortFunc(order, func(a, b int) int { return bytes.Compare(entries[a].Key, entries[b].Key) })
-	}
-	pageSize, checksums := db.meta.PageSize(), db.meta.DataPageChecksums()
-	// Retain checked destinations, not decoded nodes. The operation lock keeps every span stable.
-	values := make([][]byte, len(entries))
-	spans := make([][]byte, len(entries))
-	ids := make([]page.ID, len(entries))
-	var lastSpan []byte
-	var lastID page.ID
-	for _, index := range order {
-		entry := entries[index]
-		if lastSpan != nil {
-			// Nearby requests often share a leaf. Its complete body and checksum are already checked.
-			current, found, _, err := btree.LookupCheckedNodeSpan(lastSpan, entry.Key, false, false)
-			if err != nil {
-				return true, err
-			}
-			if found {
-				if current.Flags() != 0 || len(current.Value()) != len(entry.Value) {
-					return false, nil
-				}
-				values[index], spans[index], ids[index] = current.Value(), lastSpan, lastID
-				continue
-			}
-		}
-		id := root
-		for {
-			data, err := db.readMainNodePage(id)
-			if err != nil {
-				return true, err
-			}
-			if !db.nodeIsMapped(data, id) {
-				return false, nil
-			}
-			// Check the whole span now.
-			// A bad checksum in a later leaf must stop the batch before it changes an earlier leaf.
-			if _, err := btree.ReadCheckedNodeSpan(data, checksums); err != nil {
-				return true, err
-			}
-			var current btree.Entry
-			_, found, child, err := btree.PrepareMappedPut(data, pageSize, entry.Key, len(entry.Value), &current)
-			if err != nil {
-				return true, err
-			}
-			if child != 0 {
-				id = child
-				continue
-			}
-			if !found || current.Flags() != 0 || len(current.Value()) != len(entry.Value) {
-				return false, nil
-			}
-			values[index], spans[index], ids[index] = current.Value(), data, id
-			lastSpan, lastID = data, id
-			break
-		}
-	}
-	// Every request is valid before the first copy. No tree lookup, allocation or mapping change follows.
-	for index, entry := range entries {
-		if !bytes.Equal(values[index], entry.Value) {
-			copy(values[index], entry.Value)
-		}
-	}
-	// Sorted key ranges put each leaf's requests together, so seal and invalidate it once.
-	for position, index := range order {
-		if position+1 < len(order) && ids[index] == ids[order[position+1]] {
-			continue
-		}
-		if err := btree.VerifyNodeIDAndSetChecksum(spans[index], ids[index], checksums); err != nil {
-			// Preflight checked the unchanged header. Treat an unexpected failure after copying as a write failure.
-			db.mainWriteFailure = fmt.Errorf("%w: %w", ErrDatabaseWriteFailed, err)
-			return true, db.mainWriteFailure
-		}
-		db.invalidateWriteNode(ids[index])
-	}
-	return true, nil
-}
-
-// mappedBucketRoot returns the root of a bucket backed by mapped bytes.
-// A zero root requests the normal transaction path when the bucket value is owned memory.
-func (db *DB) mappedBucketRoot(bucketName []byte) (page.ID, error) {
-	if len(bucketName) == 0 {
-		return 0, ErrBucketNameRequired
-	}
-	entry, found, err := db.findCommittedEntry(db.meta.Root(), bucketName)
-	if err != nil {
-		return 0, err
-	}
-	if !found {
-		return 0, ErrBucketNotFound
-	}
-	if entry.ValueIsOwned() {
-		return 0, nil
-	}
-	return decodeBucketRootPageID(entry)
-}
-
-// putMappedEntry changes one entry without changing parent separators or node spans.
-// The caller excludes readers and active backups with the operation write lock.
-func (db *DB) putMappedEntry(bucketName, key, value []byte) (bool, error) {
-	id, err := db.mappedBucketRoot(bucketName)
-	if err != nil {
-		return true, err
-	}
-	if id == 0 {
-		return false, nil
-	}
-	for {
-		data, err := db.readMainNodePage(id)
-		if err != nil {
-			return true, err
-		}
-		if !db.nodeIsMapped(data, id) {
-			return false, nil
-		}
-		handled, child, err := btree.PutMappedEntry(data, id, db.meta.PageSize(), db.meta.DataPageChecksums(), key, value)
-		if err != nil {
-			return true, err
-		}
-		if child != 0 {
-			id = child
-			continue
-		}
-		if handled {
-			db.invalidateWriteNode(id)
-		}
-		return handled, nil
-	}
 }
 
 // Delete removes one plain key from an existing top-level bucket in one write transaction. Other database operations see the change after this method returns successfully.
@@ -975,9 +756,8 @@ func (db *DB) readValidMainMeta() (selected *page.Meta, walPageSize int64, err e
 	)
 }
 
-// putManaged borrows large input values until the main-file write or WAL commit.
+// putManaged borrows large input values until the WAL commit.
 // It runs without caller callbacks. A WAL commit copies values that it retains.
-// A direct commit keeps borrowed values out of the shared cache.
 func (tx *Tx) putManaged(bucketName, key, value []byte) error {
 	bucket, err := tx.Bucket(bucketName)
 	if err != nil {

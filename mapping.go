@@ -9,7 +9,6 @@ import (
 )
 
 // mapMainFile maps the main file for reads.
-// Direct writes use a writable mapping when the operating system supports it.
 // File reads remain available if mapping fails.
 // A file of a test FS is mapped only when it implements [fileio.Mapper]. Otherwise its reads use ReadAt.
 func (db *storage) mapMainFile() error {
@@ -30,15 +29,9 @@ func (db *storage) mapMainFile() error {
 	if isMapper {
 		data, err = mapper.Map(int(info.Size()))
 	} else {
-		db.mappedWritable = db.options.DisableWAL && !db.options.ReadOnly && systemMappingAllowsWrites
-		if db.mappedWritable {
-			data, db.mappedBacking, err = mapDirectFileRegion(osFile, int(info.Size()), systemMapMainFile)
-		} else {
-			data, err = systemMapMainFile(osFile, int(info.Size()), false)
-		}
+		data, err = systemMapMainFile(osFile, int(info.Size()), false)
 	}
 	if err != nil {
-		db.mappedWritable = false
 		return nil
 	}
 	db.mappedFile = data
@@ -47,14 +40,12 @@ func (db *storage) mapMainFile() error {
 
 // unmapMainFile releases the mapped bytes after all readers stop.
 func (db *storage) unmapMainFile() error {
-	if len(db.mappedFile) == 0 && len(db.mappedBacking) == 0 {
+	if len(db.mappedFile) == 0 {
 		db.mappedFile = nil
 		return nil
 	}
 	var err error
-	if len(db.mappedBacking) != 0 {
-		err = systemUnmapMainFile(db.mappedBacking)
-	} else if mapper, ok := db.file.(fileio.Mapper); ok {
+	if mapper, ok := db.file.(fileio.Mapper); ok {
 		err = mapper.Unmap(db.mappedFile)
 	} else {
 		err = systemUnmapMainFile(db.mappedFile)
@@ -63,8 +54,6 @@ func (db *storage) unmapMainFile() error {
 		return err
 	}
 	db.mappedFile = nil
-	db.mappedBacking = nil
-	db.mappedWritable = false
 	return nil
 }
 
@@ -113,43 +102,11 @@ func mapDirectFileRegion(file *os.File, length int, mapFile func(*os.File, int, 
 	return data[:length:length], data, nil
 }
 
-// resizeDirectMappedView changes the visible byte range within a reserved mapping.
-// The caller must grow the file before it accesses added bytes.
-func (db *storage) resizeDirectMappedView(size int64) bool {
-	if _, realFile := db.file.(*os.File); !realFile || !db.mappedWritable || size <= 0 || size > int64(len(db.mappedBacking)) {
-		return false
-	}
-	db.mappedFile = db.mappedBacking[:size:size]
-	return true
-}
-
 func (db *storage) mainFileMappingFollowsWrites() bool {
 	if mapper, ok := db.file.(fileio.Mapper); ok {
 		return mapper.MappingFollowsWrites()
 	}
 	return systemMappingFollowsWrites
-}
-
-// directWriteFile uses a shared mapping for writes that fit its current range.
-// The operation lock excludes readers. File growth still uses ordinary writes.
-func (db *storage) directWriteFile() fileio.File {
-	if _, ok := db.file.(*os.File); ok && db.mappedWritable {
-		db.directWriter.File, db.directWriter.db = db.file, db
-		return &db.directWriter
-	}
-	return db.file
-}
-
-type directMappedFile struct {
-	fileio.File
-	db *storage
-}
-
-func (file directMappedFile) WriteAt(data []byte, offset int64) (int, error) {
-	if offset >= 0 && offset <= int64(len(file.db.mappedFile)) && int64(len(data)) <= int64(len(file.db.mappedFile))-offset {
-		return copy(file.db.mappedFile[offset:offset+int64(len(data))], data), nil
-	}
-	return file.File.WriteAt(data, offset)
 }
 
 const (

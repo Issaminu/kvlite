@@ -184,18 +184,16 @@ func (runner *runner) run() (err error) {
 // safetyStep runs one step of the safety phase: a crash now, or one operation with an optional crash inside it.
 func (runner *runner) safetyStep() {
 	runner.readCorruptions = runner.fsys.Stats().ReadCorruptions
-	if !runner.session.disableWAL {
-		switch event, calls := runner.crash.beforeStep(); event {
-		case crashNow:
-			runner.stats.CrashesNow++
-			runner.event("crash now")
-			runner.fsys.Crash()
-			runner.afterStep()
-			return
-		case crashSchedule:
-			runner.event("schedule a crash after %d mutating calls", calls)
-			runner.fsys.ScheduleCrash(calls)
-		}
+	switch event, calls := runner.crash.beforeStep(); event {
+	case crashNow:
+		runner.stats.CrashesNow++
+		runner.event("crash now")
+		runner.fsys.Crash()
+		runner.afterStep()
+		return
+	case crashSchedule:
+		runner.event("schedule a crash after %d mutating calls", calls)
+		runner.fsys.ScheduleCrash(calls)
 	}
 	runner.runOperation(runner.work.nextOperation(runner.config.OperationWeights))
 	runner.afterStep()
@@ -346,7 +344,7 @@ func (runner *runner) closeDB() bool {
 
 // recoverCrash drops the crashed handle, restarts the simulated process, and checks the recovered state.
 func (runner *runner) recoverCrash() {
-	if runner.session.sync == kvlite.SyncNone && !runner.session.disableWAL {
+	if runner.session.sync == kvlite.SyncNone {
 		runner.stats.UnsyncedWALCrashes++
 	}
 	_, event := runner.fsys.Crashed()
@@ -395,7 +393,7 @@ func (runner *runner) openAndVerify(afterCrash bool) {
 			runner.fsys.SetFaults(false)
 			runner.fsys.CancelCrash()
 			defer runner.fsys.SetFaults(runner.faults)
-		} else if afterCrash && !runner.session.disableWAL {
+		} else if afterCrash {
 			if crash, calls := runner.crash.duringRecovery(); crash {
 				runner.fsys.ScheduleCrash(calls)
 			}
@@ -433,14 +431,11 @@ func (runner *runner) openAndVerify(afterCrash bool) {
 	if runner.failure == nil {
 		runner.resetMemory()
 		if runner.session.sync == kvlite.SyncNone {
-			walMode, checksumMode := 0, 0
-			if runner.session.disableWAL {
-				walMode = 1
-			}
+			checksumMode := 0
 			if runner.target.DataPageChecksums(runner.db) {
 				checksumMode = 1
 			}
-			runner.stats.SyncNoneSessions[walMode][checksumMode]++
+			runner.stats.SyncNoneSessions[checksumMode]++
 		}
 	}
 }

@@ -50,10 +50,8 @@ func MissingCoverage(results []Result) []string {
 			require(name, reached[name])
 		}
 	}
-	for walMode := range total.SyncNoneSessions {
-		for checksums, count := range total.SyncNoneSessions[walMode] {
-			require(fmt.Sprintf("SyncNone with DisableWAL=%t checksums=%t", walMode == 1, checksums == 1), count > 0)
-		}
+	for checksums, count := range total.SyncNoneSessions {
+		require(fmt.Sprintf("SyncNone with checksums=%t", checksums == 1), count > 0)
 	}
 	for _, sync := range []kvlite.Sync{kvlite.SyncFull, kvlite.SyncNormal} {
 		name := fmt.Sprintf("sync=%s with power failures", syncNames[sync])
@@ -130,7 +128,6 @@ func MissingCoverage(results []Result) []string {
 		{"Open with zero options", total.Forms[formZero]},
 		{"a SyncNone session that a later syncing session made durable", total.TaintsCleared},
 		{"Open that refused invalid options", total.InvalidOpens},
-		{"Open that refused DisableWAL outside SyncNone", total.InvalidWALOpens},
 		{"process crash with WAL-backed SyncNone", total.UnsyncedWALCrashes},
 		{"a session without an automatic checkpoint (a large WAL)", total.LargeWALSessions},
 		{"a session with MaxWriteBatchSize 1", total.BatchSizeOneSessions},

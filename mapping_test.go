@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -257,54 +256,13 @@ func TestCheckpoint_PreservesChangedAndUnchangedMappedEntries(t *testing.T) {
 	}
 }
 
-type directStatsMappingFile struct {
-	fileio.File
-	follows             bool
-	stats, maps, unmaps int
-	mapping             []byte
-	statErr             error
-}
-
-func (file *directStatsMappingFile) Stat() (os.FileInfo, error) {
-	file.stats++
-	if file.statErr != nil {
-		return nil, file.statErr
-	}
-	return file.File.Stat()
-}
-
-func (file *directStatsMappingFile) WriteAt(data []byte, offset int64) (int, error) {
-	n, err := file.File.WriteAt(data, offset)
-	if file.follows && offset >= 0 && offset <= int64(len(file.mapping)) && int64(n) <= int64(len(file.mapping))-offset {
-		copy(file.mapping[offset:offset+int64(n)], data[:n])
-	}
-	return n, err
-}
-
-func (file *directStatsMappingFile) Map(length int) ([]byte, error) {
-	file.maps++
-	file.mapping = make([]byte, length)
-	if _, err := io.ReadFull(io.NewSectionReader(file.File, 0, int64(length)), file.mapping); err != nil {
-		return nil, err
-	}
-	return file.mapping, nil
-}
-
-func (file *directStatsMappingFile) Unmap([]byte) error {
-	file.unmaps++
-	file.mapping = nil
-	return nil
-}
-
-func (file *directStatsMappingFile) MappingFollowsWrites() bool { return file.follows }
-
-func TestDirectMappingReserveFallbackAndBounds(t *testing.T) {
+func TestMapDirectFileRegionFallbackAndBounds(t *testing.T) {
 	failure := errors.New("reserve failed")
 	var calls []int
 	view, backing, err := mapDirectFileRegion(nil, 97, func(_ *os.File, length int, writable bool) ([]byte, error) {
 		calls = append(calls, length)
 		if !writable {
-			t.Fatal("direct mapping did not request writes")
+			t.Fatal("WAL mapping did not request writes")
 		}
 		if length != 97 {
 			return nil, failure
@@ -324,105 +282,6 @@ func TestDirectMappingReserveFallbackAndBounds(t *testing.T) {
 		} else if !errors.Is(err, failure) || len(calls) != 1 || calls[0] != length {
 			t.Fatal("large map length wrapped during rounding")
 		}
-	}
-	file, err := os.CreateTemp(t.TempDir(), "mapper")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	if err := file.Truncate(4096); err != nil {
-		t.Fatal(err)
-	}
-	fake := &directStatsMappingFile{File: file, follows: true}
-	db := &DB{storage: storage{file: fake, options: &Options{Synchronous: SyncNone, DisableWAL: true}}}
-	if err := db.mapMainFile(); err != nil {
-		t.Fatal(err)
-	}
-	defer db.unmapMainFile()
-	if db.mappedBacking != nil || db.mappedWritable || len(db.mappedFile) != 4096 || db.resizeDirectMappedView(4097) {
-		t.Fatal("test mapper used reserved OS mapping rules")
-	}
-}
-
-func TestDirectMappingReserveUnmapsFullBacking(t *testing.T) {
-	if !systemMappingAllowsWrites {
-		t.Skip("writable mappings are unavailable")
-	}
-	db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone, DisableWAL: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	full := db.mappedBacking
-	if len(full) < 2 {
-		t.Skip("no direct OS mapping")
-	}
-	view := db.mappedFile
-	// The Unix map registry rejects a slice that omits part of the original map.
-	db.mappedBacking = full[:len(full)-1]
-	if err := db.unmapMainFile(); err == nil || len(db.mappedFile) != len(view) || &db.mappedFile[0] != &view[0] {
-		t.Fatal("failed unmap discarded a live view")
-	}
-	db.mappedBacking = full
-	if err := db.unmapMainFile(); err != nil {
-		t.Fatal(err)
-	}
-	if db.mappedFile != nil || db.mappedBacking != nil || db.mappedWritable {
-		t.Fatal("full unmap kept mapping state")
-	}
-}
-
-func TestDirectMappedFileWrites(t *testing.T) {
-	if !systemMappingAllowsWrites {
-		t.Skip("writable mapping is unavailable")
-	}
-	file, err := os.CreateTemp(t.TempDir(), "mapped")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	const length = 4096
-	if err := file.Truncate(length); err != nil {
-		t.Fatal(err)
-	}
-	db := &DB{storage: storage{file: file, options: &Options{Synchronous: SyncNone, DisableWAL: true}}}
-	if err := db.mapMainFile(); err != nil {
-		t.Fatal(err)
-	}
-	defer db.unmapMainFile()
-	if !db.mappedWritable {
-		t.Fatal("mapping is not writable")
-	}
-	writer := db.directWriteFile().(*directMappedFile)
-	failure := errors.New("unexpected file write")
-	guard := &directWriteGuard{File: file, err: failure}
-	writer.File = guard
-	if n, err := writer.WriteAt([]byte("mapped"), 64); err != nil || n != 6 || guard.writes != 0 {
-		t.Fatalf("mapped write: n=%d error=%v file writes=%d", n, err, guard.writes)
-	}
-	data := make([]byte, 6)
-	if _, err := file.ReadAt(data, 64); err != nil || string(data) != "mapped" {
-		t.Fatalf("file after mapped write: %q, %v", data, err)
-	}
-	// Bytes past the visible range must use the file, even inside the reservation.
-	writer.File = file
-	if n, err := writer.WriteAt([]byte("grown"), length); err != nil || n != 5 {
-		t.Fatalf("growth write: n=%d error=%v", n, err)
-	}
-	data = make([]byte, 5)
-	if _, err := file.ReadAt(data, length); err != nil || string(data) != "grown" {
-		t.Fatalf("file after growth: %q, %v", data, err)
-	}
-	if len(db.mappedFile) != length {
-		t.Fatal("writer exposed bytes before the caller updated the view")
-	}
-	if _, err := writer.WriteAt([]byte("invalid"), -1); err == nil {
-		t.Fatal("negative offset succeeded")
-	}
-	// File wrappers must retain their fault-injection behavior.
-	db.file = guard
-	if db.directWriteFile() != guard {
-		t.Fatal("file wrapper was bypassed by the mapped writer")
 	}
 }
 

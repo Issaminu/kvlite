@@ -10085,9 +10085,8 @@ func TestSyncModesSelectWAL(t *testing.T) {
 		{Synchronous: SyncFull},
 		{Synchronous: SyncNormal},
 		{Synchronous: SyncNone},
-		{Synchronous: SyncNone, DisableWAL: true},
 	} {
-		t.Run(fmt.Sprintf("mode=%d/disable-wal=%t", options.Synchronous, options.DisableWAL), func(t *testing.T) {
+		t.Run(fmt.Sprintf("mode=%d", options.Synchronous), func(t *testing.T) {
 			db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &options)
 			if err != nil {
 				t.Fatal(err)
@@ -10111,434 +10110,15 @@ func TestSyncModesSelectWAL(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !options.DisableWAL {
-				if db.mappedWritable || !bytes.Equal(mainBefore, mainAfter) {
-					t.Fatal("WAL writes enabled or changed the writable main-file mapping")
-				}
+			if !bytes.Equal(mainBefore, mainAfter) {
+				t.Fatal("WAL writes changed the main file")
 			}
 			stats, err := db.Stats()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if options.DisableWAL {
-				if stats.WALCommitCount != 0 || stats.WALBytesWritten != 0 || stats.WALPageCount != 0 {
-					t.Fatalf("DisableWAL still used the WAL: %+v", stats)
-				}
-			} else if stats.WALCommitCount == 0 || stats.WALBytesWritten == 0 {
+			if stats.WALCommitCount == 0 || stats.WALBytesWritten == 0 {
 				t.Fatalf("options %+v did not use the WAL: %+v", options, stats)
-			}
-		})
-	}
-}
-
-func TestDisableWALWritesMainBeforeReturn(t *testing.T) {
-	for _, checksums := range []bool{false, true} {
-		t.Run(fmt.Sprint(checksums), func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "db")
-			db, err := Open(path, 0600, &Options{Synchronous: SyncNone, DisableWAL: true, DataPageChecksums: checksums})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			guard := &directWriteGuard{File: db.wal.FileForTesting(), err: errors.New("unexpected WAL write")}
-			db.wal.ReplaceFileForTesting(guard)
-			value := bytes.Repeat([]byte("a"), 64<<10)
-			want := bytes.Clone(value)
-			if err := db.Update(func(tx *Tx) error {
-				bucket, err := tx.CreateBucket(testBucketName)
-				if err != nil {
-					return err
-				}
-				nested, err := bucket.CreateBucket([]byte("nested"))
-				if err != nil {
-					return err
-				}
-				if err := nested.Put([]byte("inner"), []byte("nested-value")); err != nil {
-					return err
-				}
-				return bucket.Put([]byte("key"), value)
-			}); err != nil {
-				t.Fatal(err)
-			}
-			value[0] = 'z'
-			before, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := db.Update(func(tx *Tx) error {
-				if err := mustBucket(t, tx, testBucketName).Put([]byte("key"), []byte("rollback")); err != nil {
-					return err
-				}
-				return errDiscardTx
-			}); !errors.Is(err, errDiscardTx) {
-				t.Fatal(err)
-			}
-			after, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(before, after) {
-				t.Fatal("failed callback changed main file")
-			}
-			for _, mode := range []Sync{SyncFull, SyncNormal, SyncNone} {
-				copyPath := filepath.Join(t.TempDir(), "copy")
-				if err := os.WriteFile(copyPath, before, 0600); err != nil {
-					t.Fatal(err)
-				}
-				copyDB, err := Open(copyPath, 0600, &Options{Synchronous: mode})
-				if err != nil {
-					t.Fatal(err)
-				}
-				got, err := copyDB.Get(testBucketName, []byte("key"))
-				if err != nil || !bytes.Equal(got, want) {
-					t.Fatalf("mode %d main bytes: %v", mode, err)
-				}
-				if err := copyDB.View(func(tx *Tx) error {
-					nested, err := mustBucket(t, tx, testBucketName).Bucket([]byte("nested"))
-					if err != nil {
-						return err
-					}
-					got, err := nested.Get([]byte("inner"))
-					if err != nil {
-						return err
-					}
-					if string(got) != "nested-value" {
-						return fmt.Errorf("nested value %q", got)
-					}
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
-				if err := copyDB.Close(); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := db.SetDataPageChecksums(!checksums); err != nil {
-				t.Fatal(err)
-			}
-			if err := db.SetDataPageChecksums(checksums); err != nil {
-				t.Fatal(err)
-			}
-			if err := db.Put(testBucketName, []byte("key"), []byte("small")); err != nil {
-				t.Fatal(err)
-			}
-			stats, err := db.Stats()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if stats.WALSize != 0 || stats.WALBytesWritten != 0 || stats.WALCommitCount != 0 || stats.WALPageCount != 0 {
-				t.Fatalf("WAL used: %+v", stats)
-			}
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			if guard.writes != 0 || guard.truncates != 0 {
-				t.Fatalf("WAL calls: %+v", guard)
-			}
-			reopened, err := Open(path, 0600, &Options{Synchronous: SyncFull})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer reopened.Close()
-			got, err := reopened.Get(testBucketName, []byte("key"))
-			if err != nil || string(got) != "small" {
-				t.Fatalf("reopen: %q %v", got, err)
-			}
-		})
-	}
-}
-
-func TestDisableWALPartialWriteStopsHandle(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "db")
-	db, err := Open(path, 0600, &Options{Synchronous: SyncNone, DisableWAL: true, DataPageChecksums: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	createBucket(t, db, testBucketName)
-	if err := db.Put(testBucketName, []byte("key"), bytes.Repeat([]byte("a"), 64<<10)); err != nil {
-		t.Fatal(err)
-	}
-	failure := errors.New("partial main write")
-	guard := &directWriteGuard{File: db.file, err: failure, partial: true}
-	db.file = guard
-	err = db.Put(testBucketName, []byte("key"), bytes.Repeat([]byte("b"), 64<<10))
-	if !errors.Is(err, ErrDatabaseWriteFailed) || !errors.Is(err, failure) {
-		t.Fatalf("write: %v", err)
-	}
-	if _, err := db.Get(testBucketName, []byte("key")); !errors.Is(err, ErrDatabaseWriteFailed) {
-		t.Fatalf("Get: %v", err)
-	}
-	called := false
-	if err := db.Update(func(*Tx) error { called = true; return nil }); !errors.Is(err, ErrDatabaseWriteFailed) || called {
-		t.Fatalf("Update ran=%t: %v", called, err)
-	}
-	if err := db.Backup(filepath.Join(t.TempDir(), "backup")); !errors.Is(err, ErrDatabaseWriteFailed) {
-		t.Fatalf("Backup: %v", err)
-	}
-	if err := db.SetDataPageChecksums(false); !errors.Is(err, ErrDatabaseWriteFailed) {
-		t.Fatalf("checksums: %v", err)
-	}
-	if _, err := db.Stats(); err != nil {
-		t.Fatal(err)
-	}
-	writes := guard.writes
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if guard.writes != writes || guard.truncates != 0 {
-		t.Fatal("Close retried a partial commit")
-	}
-}
-
-func TestDisableWALRecoversPriorLog(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "db")
-	db, err := Open(path, 0600, &Options{Synchronous: SyncNormal})
-	if err != nil {
-		t.Fatal(err)
-	}
-	createBucket(t, db, testBucketName)
-	if err := db.Put(testBucketName, []byte("key"), []byte("logged")); err != nil {
-		t.Fatal(err)
-	}
-	closeWithoutCheckpoint(t, db)
-	db, err = Open(path, 0600, &Options{Synchronous: SyncNone, DisableWAL: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	got, err := db.Get(testBucketName, []byte("key"))
-	if err != nil || string(got) != "logged" {
-		t.Fatalf("recovery: %q %v", got, err)
-	}
-	if err := db.Put(testBucketName, []byte("key"), []byte("direct")); err != nil {
-		t.Fatal(err)
-	}
-	stats, err := db.Stats()
-	if err != nil || stats.WALSize != 0 {
-		t.Fatalf("stats: %+v %v", stats, err)
-	}
-}
-
-func TestDisableWALBackupWaitsBeforeCallback(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "db")
-	db, err := Open(path, 0600, &Options{Synchronous: SyncNone, DisableWAL: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	createBucket(t, db, testBucketName)
-	if err := db.Put(testBucketName, []byte("key"), []byte("old")); err != nil {
-		t.Fatal(err)
-	}
-	entered, release := make(chan struct{}), make(chan struct{})
-	releaseCopy := sync.OnceFunc(func() { close(release) })
-	defer releaseCopy()
-	backupPath := filepath.Join(t.TempDir(), "backup")
-	backupDone := make(chan error, 1)
-	go func() {
-		backupDone <- db.backup(backupPath, func(dst io.Writer, src io.Reader) (int64, error) { close(entered); <-release; return io.Copy(dst, src) }, func(*os.File) error { return nil })
-	}()
-	<-entered
-	callback, updated := make(chan struct{}), make(chan error, 1)
-	go func() {
-		updated <- db.Update(func(tx *Tx) error {
-			close(callback)
-			return mustBucket(t, tx, testBucketName).Put([]byte("key"), []byte("new"))
-		})
-	}()
-	select {
-	case <-callback:
-		t.Fatal("write callback ran during backup")
-	case <-time.After(20 * time.Millisecond):
-	}
-	releaseCopy()
-	if err := <-backupDone; err != nil {
-		t.Fatal(err)
-	}
-	if err := <-updated; err != nil {
-		t.Fatal(err)
-	}
-	backup, err := Open(backupPath, 0600, &Options{ReadOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer backup.Close()
-	got, err := backup.Get(testBucketName, []byte("key"))
-	if err != nil || string(got) != "old" {
-		t.Fatalf("backup: %q %v", got, err)
-	}
-	got, err = db.Get(testBucketName, []byte("key"))
-	if err != nil || string(got) != "new" {
-		t.Fatalf("source: %q %v", got, err)
-	}
-}
-
-func TestDirectMappingReserveGrowthShrink(t *testing.T) {
-	if !systemMappingAllowsWrites || strconv.IntSize < 64 {
-		t.Skip("reserved writable mapping needs a 64-bit Unix process")
-	}
-	for _, checksums := range []bool{false, true} {
-		t.Run(fmt.Sprint(checksums), func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "db")
-			db, err := Open(path, 0600, &Options{Synchronous: SyncNone, DisableWAL: true, DataPageChecksums: checksums})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			if len(db.mappedBacking) < mappingReservationChunkSize {
-				t.Skip("the OS used the exact-size mapping fallback")
-			}
-			base := &db.mappedBacking[0]
-			checkView := func() {
-				t.Helper()
-				info, err := db.file.Stat()
-				if err != nil {
-					t.Fatal(err)
-				}
-				if int64(len(db.mappedFile)) != info.Size() || cap(db.mappedFile) != len(db.mappedFile) || &db.mappedFile[0] != base {
-					t.Fatal("visible mapping differs from the real file or changed its base address")
-				}
-				if info.Size() >= mappingReservationChunkSize {
-					t.Fatal("fixture physically reserved one GiB")
-				}
-			}
-			createBucket(t, db, testBucketName)
-			if err := db.Put(testBucketName, []byte("keep"), []byte("stable")); err != nil {
-				t.Fatal(err)
-			}
-			initial := len(db.mappedFile)
-			if err := db.Update(func(tx *Tx) error {
-				if err := mustBucket(t, tx, testBucketName).Put([]byte("rollback"), make([]byte, 1<<20)); err != nil {
-					return err
-				}
-				if len(db.mappedFile) != initial {
-					return errors.New("callback changed the visible file before commit")
-				}
-				return errDiscardTx
-			}); !errors.Is(err, errDiscardTx) {
-				t.Fatal(err)
-			}
-			if len(db.mappedFile) != initial {
-				t.Fatal("rollback changed visible EOF")
-			}
-			var keys [][]byte
-			for index := range 8 {
-				key := fmt.Appendf(nil, "large-%02d", index)
-				keys = append(keys, key)
-				if err := db.Put(testBucketName, key, bytes.Repeat([]byte{byte(index + 1)}, 64<<10)); err != nil {
-					t.Fatal(err)
-				}
-				checkView()
-			}
-			grown := len(db.mappedFile)
-			if grown <= initial {
-				t.Fatal("fixture did not grow the main file")
-			}
-			if err := db.Update(func(tx *Tx) error { return mustBucket(t, tx, testBucketName).DeleteBatch(keys) }); err != nil {
-				t.Fatal(err)
-			}
-			checkView()
-			if len(db.mappedFile) >= grown {
-				t.Fatal("fixture did not shrink the file")
-			}
-			eof := page.ID(int64(len(db.mappedFile)) / db.meta.PageSize())
-			if _, err := db.readMainPage(eof); !errors.Is(err, io.EOF) {
-				t.Fatalf("read at visible EOF: %v", err)
-			}
-			checkView()
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			if db.mappedBacking != nil || db.mappedFile != nil {
-				t.Fatal("Close retained the full reserved map")
-			}
-			for _, options := range []*Options{{Synchronous: SyncNone}, {Synchronous: SyncNone, DisableWAL: true}, {Synchronous: SyncFull}, {ReadOnly: true}} {
-				reopened, err := Open(path, 0600, options)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if value, err := reopened.Get(testBucketName, []byte("keep")); err != nil || string(value) != "stable" {
-					t.Fatalf("reopened value: %q, %v", value, err)
-				}
-				if !options.DisableWAL && reopened.mappedBacking != nil {
-					t.Fatal("WAL or read-only handle reserved a writable span")
-				}
-				if err := reopened.Close(); err != nil {
-					t.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
-func TestDirectWriteMappingChecksSizeChanges(t *testing.T) {
-	const pageSize int64 = 4096
-	for _, follows := range []bool{false, true} {
-		t.Run(fmt.Sprintf("follows=%t", follows), func(t *testing.T) {
-			main, err := os.CreateTemp(t.TempDir(), "main")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer main.Close()
-			if err := main.Truncate(64 * pageSize); err != nil {
-				t.Fatal(err)
-			}
-			walFile, err := os.CreateTemp(t.TempDir(), "wal")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer walFile.Close()
-			log := wal.New(wal.Config{File: walFile, PageSize: pageSize})
-			if _, err := log.ReadRecords(); err != nil {
-				t.Fatal(err)
-			}
-			file := &directStatsMappingFile{File: main, follows: follows}
-			db := &DB{storage: storage{file: file, wal: log, options: &Options{Synchronous: SyncNone, DisableWAL: true}}}
-			if err := db.mapMainFile(); err != nil {
-				t.Fatal(err)
-			}
-			defer db.unmapMainFile()
-			file.stats, file.maps, file.unmaps = 0, 0, 0
-			meta := page.NewMeta(pageSize)
-			for index, step := range []struct {
-				head                    page.ID
-				pages                   int64
-				followStats, staleStats int
-			}{{50, 64, 1, 3}, {50, 64, 0, 2}, {64, 65, 3, 3}, {64, 65, 0, 2}, {50, 51, 3, 3}, {50, 51, 0, 2}} {
-				node := btree.NewLeafNode(step.head)
-				value := fmt.Appendf(nil, "value-%d", index)
-				if err := node.InsertEntry(btree.NewEntry(0, []byte("key"), value)); err != nil {
-					t.Fatal(err)
-				}
-				meta.SetLastPage(page.ID(step.pages - 1))
-				before := file.stats
-				if err := db.writeDirectPages(meta, []wal.NodeRecord{{Final: node}}, nil, nil, false); err != nil {
-					t.Fatal(err)
-				}
-				want := step.staleStats
-				if follows {
-					want = step.followStats
-				}
-				if got := file.stats - before; got != want {
-					t.Fatalf("step %d: Stat calls=%d want=%d", index, got, want)
-				}
-				if int64(len(db.mappedFile)) != step.pages*pageSize {
-					t.Fatal("mapping length differs from the committed target")
-				}
-				data := db.mappedFile[int64(step.head)*pageSize : int64(step.head+1)*pageSize]
-				decoded, err := btree.DecodeNode(data, step.head, pageSize, nil, false)
-				if err != nil || !bytes.Equal(decoded.EntryAt(0).Value(), value) {
-					t.Fatalf("mapped value after step %d: %v", index, err)
-				}
-			}
-			if !follows {
-				failure := errors.New("injected stale-map Stat error")
-				file.statErr = failure
-				err := db.writeDirectPages(meta, []wal.NodeRecord{{Final: btree.NewLeafNode(50)}}, nil, nil, false)
-				if !errors.Is(err, failure) || len(db.mappedFile) != 0 || db.mainWriteFailure == nil {
-					t.Fatalf("stale-map failure: error=%v mapping=%d stopped=%v", err, len(db.mappedFile), db.mainWriteFailure)
-				}
 			}
 		})
 	}
@@ -10663,14 +10243,13 @@ func TestMappedWALProcessExit(t *testing.T) {
 }
 
 // Fixture damage must cut at a record boundary, not the unused allocation tail.
-func TestWALMappingSelectedByMode(t *testing.T) {
+func TestWALMappingInEverySyncMode(t *testing.T) {
 	for _, options := range []Options{
 		{Synchronous: SyncNone},
-		{Synchronous: SyncNone, DisableWAL: true},
 		{Synchronous: SyncNormal},
 		{Synchronous: SyncFull},
 	} {
-		t.Run(fmt.Sprintf("sync=%d/disable-wal=%t", options.Synchronous, options.DisableWAL), func(t *testing.T) {
+		t.Run(fmt.Sprintf("sync=%d", options.Synchronous), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "db")
 			db, err := Open(path, 0600, &options)
 			if err != nil {
@@ -10682,9 +10261,8 @@ func TestWALMappingSelectedByMode(t *testing.T) {
 				t.Fatal(err)
 			}
 			writer, mapped := db.wal.FileForTesting().(*mappedWALFile)
-			wantMapped := !options.DisableWAL && systemMappingAllowsWrites
-			if mapped != wantMapped {
-				t.Fatalf("options %+v: mapped writer=%t, want %t", options, mapped, wantMapped)
+			if mapped != systemMappingAllowsWrites {
+				t.Fatalf("options %+v: mapped writer=%t, want %t", options, mapped, systemMappingAllowsWrites)
 			}
 			if mapped && len(writer.backing) == 0 {
 				t.Fatal("small transaction did not use the mapped writer")
@@ -10706,138 +10284,6 @@ func TestWALMappingSelectedByMode(t *testing.T) {
 			got, err := reader.Get(testBucketName, []byte("key"))
 			if err != nil || !bytes.Equal(got, []byte("mapped value")) {
 				t.Fatalf("reopen: %q, %v", got, err)
-			}
-		})
-	}
-}
-
-func TestDirectMappedNodeEncoding(t *testing.T) {
-	if !systemMappingAllowsWrites {
-		t.Skip("writable mapping is not used on this platform")
-	}
-	const pageSize int64 = 4096
-	for _, checksums := range []bool{false, true} {
-		t.Run(fmt.Sprint(checksums), func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "mapped")
-			file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer file.Close()
-			if err = file.Truncate(24 * pageSize); err != nil {
-				t.Fatal(err)
-			}
-			db := &DB{storage: storage{file: file, options: &Options{Synchronous: SyncNone, DisableWAL: true}}}
-			if err = db.mapMainFile(); err != nil {
-				t.Fatal(err)
-			}
-			defer db.unmapMainFile()
-			if !db.mappedWritable {
-				t.Fatal("mapping is not writable")
-			}
-			writer := db.directWriteFile().(*directMappedFile)
-			node := btree.NewLeafNode(2)
-			value := bytes.Repeat([]byte{0x5a}, 64<<10)
-			if err = node.InsertEntry(btree.NewEntry(0, []byte("key"), value)); err != nil {
-				t.Fatal(err)
-			}
-			count := btree.NodePageCount(node, pageSize)
-			node.SetStoragePageCount(count)
-			handled, err := writer.WriteNode(node, pageSize, checksums)
-			if err != nil || !handled {
-				t.Fatalf("WriteNode=(%v,%v)", handled, err)
-			}
-			data := make([]byte, count*int(pageSize))
-			if _, err = file.ReadAt(data, 2*pageSize); err != nil {
-				t.Fatal(err)
-			}
-			decoded, err := btree.DecodeNode(data, 2, pageSize, nil, checksums)
-			if err != nil {
-				t.Fatal(err)
-			}
-			entry, found, err := decoded.FindEntryRef([]byte("key"))
-			if err != nil || !found || !bytes.Equal(entry.Value(), value) {
-				t.Fatalf("decoded entry: found=%v err=%v", found, err)
-			}
-			if checksums {
-				if err = btree.CheckNodeChecksum(data, 2); err != nil {
-					t.Fatal(err)
-				}
-			}
-			unchanged := bytes.Clone(db.mappedFile)
-			node.SetPageID(23)
-			handled, err = writer.WriteNode(node, pageSize, checksums)
-			if err != nil || handled || !bytes.Equal(unchanged, db.mappedFile) {
-				t.Fatalf("out-of-map node: handled=%v err=%v", handled, err)
-			}
-		})
-	}
-}
-
-func TestDisableWALMappedEncodingKeepsPrivateEntries(t *testing.T) {
-	if !systemMappingAllowsWrites {
-		t.Skip("writable mapping is not used on this platform")
-	}
-	for _, checksums := range []bool{false, true} {
-		t.Run(fmt.Sprint(checksums), func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "db")
-			db, err := Open(path, 0600, &Options{Synchronous: SyncNone, DisableWAL: true, DataPageChecksums: checksums})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			createBucket(t, db, testBucketName)
-			values := map[string][]byte{"a": []byte("first"), "m": bytes.Repeat([]byte("x"), 64<<10), "z": []byte("last")}
-			for _, key := range []string{"a", "m", "z"} {
-				if err := db.Put(testBucketName, []byte(key), values[key]); err != nil {
-					t.Fatal(err)
-				}
-			}
-			// Reopen so the next write reads committed file bytes, rather than
-			// only nodes produced by this handle's earlier transactions.
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			db, err = Open(path, 0600, &Options{Synchronous: SyncNone, DisableWAL: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			before := bytes.Clone(db.mappedFile)
-			err = db.Update(func(tx *Tx) error {
-				if err := mustBucket(t, tx, testBucketName).Put([]byte("m"), []byte("discard")); err != nil {
-					return err
-				}
-				return errDiscardTx
-			})
-			if !errors.Is(err, errDiscardTx) || !bytes.Equal(before, db.mappedFile) {
-				t.Fatalf("aborted update changed mapped file: %v", err)
-			}
-			for _, size := range []int{64 << 10, 96 << 10, 8} {
-				values["m"] = bytes.Repeat([]byte("y"), size)
-				if err := db.Put(testBucketName, []byte("m"), values["m"]); err != nil {
-					t.Fatal(err)
-				}
-				for _, key := range []string{"a", "m", "z"} {
-					got, err := db.Get(testBucketName, []byte(key))
-					if err != nil || !bytes.Equal(got, values[key]) {
-						t.Fatalf("key %s after size %d: %v", key, size, err)
-					}
-				}
-			}
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			reader, err := Open(path, 0600, &Options{ReadOnly: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer reader.Close()
-			for key, want := range values {
-				got, err := reader.Get(testBucketName, []byte(key))
-				if err != nil || !bytes.Equal(got, want) {
-					t.Fatalf("reopen key %s: %v", key, err)
-				}
 			}
 		})
 	}
@@ -11532,419 +10978,6 @@ func TestNeighborInsertBatchRepairsCurrentParent(t *testing.T) {
 	}
 }
 
-func TestManagedPutMappedSameLength(t *testing.T) {
-	for _, test := range []struct {
-		checksums bool
-		valueSize int
-	}{{false, 128}, {true, 128}, {false, 64 << 10}, {true, 64 << 10}} {
-		checksums, valueSize := test.checksums, test.valueSize
-		for _, branch := range []bool{false, true} {
-			t.Run(fmt.Sprintf("bytes=%d/checksums=%t/branch=%t", valueSize, checksums, branch), func(t *testing.T) {
-				path := filepath.Join(t.TempDir(), "db")
-				db, err := Open(path, 0600, &Options{Synchronous: SyncNone, DisableWAL: true, DataPageChecksums: checksums})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer db.Close()
-				createBucket(t, db, testBucketName)
-				if err := db.Update(func(tx *Tx) error {
-					bucket := mustBucket(t, tx, testBucketName)
-					count := 1
-					if branch {
-						count = 12
-						if int64(valueSize) <= db.meta.PageSize() {
-							count = int(db.meta.PageSize()) / 64
-						}
-					}
-					for index := range count {
-						if err := bucket.Put(fmt.Appendf(nil, "key-%02d", index), bytes.Repeat([]byte("a"), valueSize)); err != nil {
-							return err
-						}
-					}
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
-				key := []byte("key-00")
-				var old *btree.MutableNode
-				if err := db.View(func(tx *Tx) error {
-					bucket := mustBucket(t, tx, testBucketName)
-					if err := testLoadRoot(bucket); err != nil {
-						return err
-					}
-					node := testBucketRoot(t, bucket)
-					if branch && node.IsLeaf() {
-						return fmt.Errorf("fixture has no branch")
-					}
-					for !node.IsLeaf() {
-						index, err := node.FindChildIndex(key)
-						if err != nil {
-							return err
-						}
-						node, err = db.committedNode(node.Children[index])
-						if err != nil {
-							return err
-						}
-					}
-					old = node
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
-				oldValue := bytes.Clone(old.EntryAt(0).Value())
-				before, err := db.Stats()
-				if err != nil {
-					t.Fatal(err)
-				}
-				generation := db.meta.Generation()
-				mappedWritable := db.mappedWritable
-				value := bytes.Repeat([]byte("a"), valueSize)
-				value[len(value)-1] = 'b'
-				if err := db.Put(testBucketName, key, value); err != nil {
-					t.Fatal(err)
-				}
-				if cached := db.writeNodes[old.PageID()]; mappedWritable && (cached == nil || cached.node != nil) {
-					t.Fatal("mapped write did not invalidate the owned cache node")
-				}
-				if !bytes.Equal(old.EntryAt(0).Value(), oldValue) {
-					t.Fatal("mapped write changed the old owned cache node")
-				}
-				want := bytes.Clone(value)
-				value[0] = 'z'
-				key[0] = 'z'
-				got, err := db.Get(testBucketName, []byte("key-00"))
-				if err != nil || !bytes.Equal(got, want) {
-					t.Fatalf("Get after caller mutation: %v", err)
-				}
-				if err := db.View(func(tx *Tx) error {
-					bucket := mustBucket(t, tx, testBucketName)
-					return bucket.ScanPrefix([]byte("key-00"), func(_, value []byte) error {
-						if !bytes.Equal(value, want) {
-							return page.ErrInvalid
-						}
-						return nil
-					})
-				}); err != nil {
-					t.Fatal(err)
-				}
-				after, err := db.Stats()
-				if err != nil {
-					t.Fatal(err)
-				}
-				if generation != db.meta.Generation() || before.FileSize != after.FileSize || before.AllocatedPageCount != after.AllocatedPageCount || after.WALBytesWritten != 0 {
-					t.Fatal("same-length mapped write changed tree storage")
-				}
-				backupPath := filepath.Join(t.TempDir(), "backup")
-				if err := db.Backup(backupPath); err != nil {
-					t.Fatal(err)
-				}
-				if err := db.Close(); err != nil {
-					t.Fatal(err)
-				}
-				for _, name := range []string{path, backupPath} {
-					reopened, err := Open(name, 0600, &Options{Synchronous: SyncFull})
-					if err != nil {
-						t.Fatal(err)
-					}
-					got, err := reopened.Get(testBucketName, []byte("key-00"))
-					if err != nil || !bytes.Equal(got, want) {
-						t.Fatalf("reopen: %v", err)
-					}
-					if err := reopened.Close(); err != nil {
-						t.Fatal(err)
-					}
-				}
-			})
-		}
-	}
-}
-
-func TestManagedPutMappedDoesNotAllocate(t *testing.T) {
-	for _, valueSize := range []int{128, 64 << 10} {
-		t.Run(fmt.Sprint(valueSize), func(t *testing.T) {
-			db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone, DisableWAL: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			if !db.mappedWritable {
-				t.Skip("a writable OS mapping is required")
-			}
-			createBucket(t, db, testBucketName)
-			key, value := []byte("key"), bytes.Repeat([]byte("a"), valueSize)
-			if err := db.Put(testBucketName, key, value); err != nil {
-				t.Fatal(err)
-			}
-			var putErr error
-			allocs := testing.AllocsPerRun(100, func() { value[len(value)-1] ^= 1; putErr = db.Put(testBucketName, key, value) })
-			if putErr != nil {
-				t.Fatal(putErr)
-			}
-			if allocs != 0 {
-				t.Fatalf("same-length mapped Put allocated %g objects", allocs)
-			}
-		})
-	}
-}
-
-func TestManagedPutMappedValidatesBeforeWrite(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone, DisableWAL: true, DataPageChecksums: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if !db.mappedWritable {
-		t.Skip("a writable OS mapping is required")
-	}
-	createBucket(t, db, testBucketName)
-	value := bytes.Repeat([]byte("a"), 64<<10)
-	if err := db.Put(testBucketName, []byte("key"), value); err != nil {
-		t.Fatal(err)
-	}
-	root := mustBucketRoot(t, db, testBucketName)
-	data, err := db.readMainNodePage(root.PageID())
-	if err != nil {
-		t.Fatal(err)
-	}
-	data[len(data)-1] ^= 1
-	before := bytes.Clone(data)
-	value[len(value)-1] = 'b'
-	if err := db.Put(testBucketName, []byte("key"), value); !errors.Is(err, page.ErrChecksum) {
-		t.Fatalf("bad CRC: %v", err)
-	}
-	if !bytes.Equal(before, data) {
-		t.Fatal("validation failure changed the span")
-	}
-	data[len(data)-1] ^= 1
-	if err := db.Put(testBucketName, []byte("key"), value); err != nil {
-		t.Fatal(err)
-	}
-	before = bytes.Clone(data)
-	failure := fmt.Errorf("%w: stopped fixture", ErrDatabaseWriteFailed)
-	db.mainWriteFailure = failure
-	value[0] = 'z'
-	if err := db.Put(testBucketName, []byte("key"), value); !errors.Is(err, ErrDatabaseWriteFailed) {
-		t.Fatalf("stopped handle: %v", err)
-	}
-	if !bytes.Equal(before, data) {
-		t.Fatal("stopped handle changed the span")
-	}
-}
-
-func TestManagedPutMappedWaitsForBackup(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone, DisableWAL: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	createBucket(t, db, testBucketName)
-	value := bytes.Repeat([]byte("a"), 64<<10)
-	if err := db.Put(testBucketName, []byte("key"), value); err != nil {
-		t.Fatal(err)
-	}
-	entered, release := make(chan struct{}), make(chan struct{})
-	releaseCopy := sync.OnceFunc(func() { close(release) })
-	defer releaseCopy()
-	backupPath := filepath.Join(t.TempDir(), "backup")
-	backupDone := make(chan error, 1)
-	go func() {
-		backupDone <- db.backup(backupPath, func(dst io.Writer, src io.Reader) (int64, error) { close(entered); <-release; return io.Copy(dst, src) }, func(*os.File) error { return nil })
-	}()
-	<-entered
-	value[len(value)-1] = 'b'
-	putDone := make(chan error, 1)
-	go func() { putDone <- db.Put(testBucketName, []byte("key"), value) }()
-	select {
-	case err := <-putDone:
-		t.Fatalf("Put returned during backup: %v", err)
-	case <-time.After(20 * time.Millisecond):
-	}
-	releaseCopy()
-	if err := <-backupDone; err != nil {
-		t.Fatal(err)
-	}
-	if err := <-putDone; err != nil {
-		t.Fatal(err)
-	}
-	backup, err := Open(backupPath, 0600, &Options{ReadOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer backup.Close()
-	got, err := backup.Get(testBucketName, []byte("key"))
-	if err != nil || got[len(got)-1] != 'a' {
-		t.Fatalf("backup changed: %v", err)
-	}
-}
-
-func TestDBPutMappedInsert(t *testing.T) {
-	if !systemMappingAllowsWrites {
-		t.Skip("test needs a writable operating-system mapping")
-	}
-	for _, checksums := range []bool{false, true} {
-		t.Run(fmt.Sprint(checksums), func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "db")
-			db, err := Open(path, 0600, &Options{Synchronous: SyncNone, DisableWAL: true, DataPageChecksums: checksums})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			createBucket(t, db, testBucketName)
-			if err := db.Update(func(tx *Tx) error {
-				bucket := mustBucket(t, tx, testBucketName)
-				for index := range 512 {
-					if err := bucket.Put(fmt.Appendf(nil, "key-%04d", index*2), bytes.Repeat([]byte("v"), 128)); err != nil {
-						return err
-					}
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-
-			if !db.mappedWritable {
-				t.Skip("operating-system mapping is unavailable")
-			}
-			var root page.ID
-			if err := db.View(func(tx *Tx) error {
-				bucket, err := tx.Bucket(testBucketName)
-				if err != nil {
-					return err
-				}
-				root = bucket.rootPageID
-				cursor, err := bucket.Cursor()
-				if err != nil {
-					return err
-				}
-				_, _, err = cursor.First()
-				return err
-			}); err != nil {
-				t.Fatal(err)
-			}
-			parent, err := db.readMainNodePage(root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			before := bytes.Clone(parent)
-			db.operationMu.Lock()
-			handled, err := db.putMappedEntry(testBucketName, []byte("key-0001"), []byte("inserted"))
-			db.operationMu.Unlock()
-			if err != nil || !handled {
-				t.Fatalf("mapped insert: handled=%t error=%v", handled, err)
-			}
-			if !bytes.Equal(parent, before) {
-				t.Fatal("mapped insert changed its parent")
-			}
-			if err := db.View(func(tx *Tx) error {
-				bucket, err := tx.Bucket(testBucketName)
-				if err != nil {
-					return err
-				}
-				cursor, err := bucket.Cursor()
-				if err != nil {
-					return err
-				}
-				key, value, err := cursor.Seek([]byte("key-0001"))
-				if err != nil || string(key) != "key-0001" || string(value) != "inserted" {
-					t.Fatalf("cursor kept an old leaf: %q=%q error=%v", key, value, err)
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			key, value := []byte("key-0003"), []byte("owned")
-			if err := db.Put(testBucketName, key, value); err != nil {
-				t.Fatal(err)
-			}
-			key[0], value[0] = 'x', 'x'
-			if got, err := db.Get(testBucketName, []byte("key-0003")); err != nil || string(got) != "owned" {
-				t.Fatalf("insert retained caller bytes: %q error=%v", got, err)
-			}
-			// Later inserts include first-key changes and page splits.
-			for index := range 512 {
-				key := fmt.Appendf(nil, "later-%04d", 511-index)
-				if err := db.Put(testBucketName, key, bytes.Repeat([]byte("n"), 128)); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if stats := db.wal.Stats(); stats.CommitCount != 0 {
-				t.Fatalf("direct inserts wrote WAL commits: %d", stats.CommitCount)
-			}
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			reopened, err := Open(path, 0600, &Options{Synchronous: SyncFull})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer reopened.Close()
-			for key, want := range map[string]string{"key-0001": "inserted", "key-0003": "owned"} {
-				if got, err := reopened.Get(testBucketName, []byte(key)); err != nil || string(got) != want {
-					t.Fatalf("reopened %q: %q error=%v", key, got, err)
-				}
-			}
-			if err := reopened.View(func(tx *Tx) error {
-				bucket, err := tx.Bucket(testBucketName)
-				if err != nil {
-					return err
-				}
-				cursor, err := bucket.Cursor()
-				if err != nil {
-					return err
-				}
-				count := 0
-				for key, _, err := cursor.First(); key != nil || err != nil; key, _, err = cursor.Next() {
-					if err != nil {
-						return err
-					}
-					count++
-				}
-				if count != 1026 {
-					t.Fatalf("reopened count: got %d, want 1026", count)
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-}
-
-type managedRootProbe struct {
-	fileio.File
-	db            *DB
-	head          page.ID
-	seen, decoded bool
-}
-
-func (file *managedRootProbe) WriteNode(node *btree.MutableNode, _ int64, _ bool) (bool, error) {
-	if node.HasBorrowedValues() {
-		file.seen = true
-		if cached := file.db.writeNodes[file.head]; cached != nil && cached.node != nil {
-			file.decoded = true
-		}
-	}
-	return false, nil
-}
-
-type borrowedValueProbe struct {
-	fileio.File
-	value []byte
-	seen  bool
-}
-
-func (file *borrowedValueProbe) WriteNode(node *btree.MutableNode, _ int64, _ bool) (bool, error) {
-	if node.HasBorrowedValues() {
-		for index := range node.EntryCount() {
-			value := node.EntryAt(index).Value()
-			if len(value) == len(file.value) && &value[0] == &file.value[0] {
-				file.seen = true
-			}
-		}
-	}
-	return false, nil
-}
-
 func assertNoBorrowedCommittedNodes(t *testing.T, db *DB) {
 	t.Helper()
 	for id, cached := range db.writeNodes {
@@ -11965,7 +10998,7 @@ func TestManagedPutReplacesEncodedBucketRoot(t *testing.T) {
 	for _, checksums := range []bool{false, true} {
 		t.Run(fmt.Sprint(checksums), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "db")
-			db, err := Open(path, 0600, &Options{Synchronous: SyncNone, DisableWAL: true, DataPageChecksums: checksums})
+			db, err := Open(path, 0600, &Options{Synchronous: SyncNone, DataPageChecksums: checksums})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -11989,37 +11022,22 @@ func TestManagedPutReplacesEncodedBucketRoot(t *testing.T) {
 			}
 			oldHead := rootID()
 			createBucket(t, db, []byte("blocker"))
-			probe := &managedRootProbe{File: db.file, db: db, head: oldHead}
-			db.file = probe
 			grown := bytes.Repeat([]byte("b"), 128<<10)
 			if err := db.Put(testBucketName, []byte("key"), grown); err != nil {
 				t.Fatal(err)
-			}
-			if !probe.seen || probe.decoded {
-				t.Fatalf("encoded grow path: %+v", probe)
 			}
 			if rootID() == oldHead {
 				t.Fatal("blocked root did not move on growth")
 			}
 			grown[0] = 'z'
-			probe.head = rootID()
-			probe.seen = false
-			probe.decoded = false
 			smallValueSize := 2 * int(db.meta.PageSize())
 			value := bytes.Repeat([]byte("c"), smallValueSize)
 			if err := db.Put(testBucketName, []byte("key"), value); err != nil {
 				t.Fatal(err)
 			}
-			if !probe.seen || probe.decoded {
-				t.Fatalf("encoded shrink path: %+v", probe)
-			}
 			value[0] = 'z'
-			probe.seen = false
 			if err := db.Put(testBucketName, []byte("key"), bytes.Repeat([]byte("c"), smallValueSize)); err != nil {
 				t.Fatal(err)
-			}
-			if probe.seen {
-				t.Fatal("identical encoded root was written")
 			}
 			if err := db.Put([]byte("blocker"), []byte("reuse"), bytes.Repeat([]byte("r"), 64<<10)); err != nil {
 				t.Fatal(err)
@@ -12062,7 +11080,7 @@ func TestManagedPutReplacesEncodedBucketRoot(t *testing.T) {
 }
 
 func TestManagedPutEncodedRootKeepsLookupErrors(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone, DisableWAL: true})
+	db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -12099,31 +11117,6 @@ func TestManagedPutEncodedRootKeepsLookupErrors(t *testing.T) {
 	got, err := db.Get(testBucketName, []byte("key"))
 	if err != nil || got[0] != 'w' {
 		t.Fatalf("checksum mode: %v", err)
-	}
-}
-
-func TestManagedPutBorrowsOnlyUntilMainWrite(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "db")
-	db, err := Open(path, 0600, &Options{Synchronous: SyncNone, DisableWAL: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	createBucket(t, db, testBucketName)
-	value := bytes.Repeat([]byte("a"), 64<<10)
-	probe := &borrowedValueProbe{File: db.file, value: value}
-	db.file = probe
-	if err := db.Put(testBucketName, []byte("key"), value); err != nil {
-		t.Fatal(err)
-	}
-	if !probe.seen {
-		t.Fatal("managed Put copied the large value before the main write")
-	}
-	assertNoBorrowedCommittedNodes(t, db)
-	value[0] = 'z'
-	got, err := db.Get(testBucketName, []byte("key"))
-	if err != nil || got[0] != 'a' {
-		t.Fatalf("caller changed committed value: %v", err)
 	}
 }
 
@@ -12480,12 +11473,11 @@ func TestIdenticalPutKeepsPrivateStateClean(t *testing.T) {
 func TestSyncDurabilityAcrossModes(t *testing.T) {
 	for _, options := range []Options{
 		{Synchronous: SyncNone},
-		{Synchronous: SyncNone, DisableWAL: true},
 		{Synchronous: SyncNormal},
 		{Synchronous: SyncFull},
 	} {
 		for _, inheritNone := range []bool{false, true} {
-			t.Run(fmt.Sprintf("mode=%d/disable-wal=%t/inheritNone=%t", options.Synchronous, options.DisableWAL, inheritNone), func(t *testing.T) {
+			t.Run(fmt.Sprintf("mode=%d/inheritNone=%t", options.Synchronous, inheritNone), func(t *testing.T) {
 				fsys := disk.New(1, disk.Config{KeepChange: disk.Ratio{Num: 0, Den: 1}})
 				db, err := open(simulatedPath, 0600, &Options{Synchronous: SyncFull}, fsys)
 				if err != nil {
@@ -12530,17 +11522,16 @@ func TestSyncDurabilityAcrossModes(t *testing.T) {
 	}
 }
 
-func TestSyncNativeMappedAndWALWrites(t *testing.T) {
+func TestSyncNativeWALWrites(t *testing.T) {
 	previous := fileio.SkipDriveCacheFlushForTesting
 	fileio.SkipDriveCacheFlushForTesting = false
 	defer func() { fileio.SkipDriveCacheFlushForTesting = previous }()
 	for _, options := range []Options{
 		{Synchronous: SyncNone},
-		{Synchronous: SyncNone, DisableWAL: true},
 		{Synchronous: SyncNormal},
 		{Synchronous: SyncFull},
 	} {
-		t.Run(fmt.Sprintf("mode=%d/disable-wal=%t", options.Synchronous, options.DisableWAL), func(t *testing.T) {
+		t.Run(fmt.Sprintf("mode=%d", options.Synchronous), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "db")
 			db, err := Open(path, 0600, &options)
 			if err != nil {
@@ -12557,9 +11548,6 @@ func TestSyncNativeMappedAndWALWrites(t *testing.T) {
 			}
 			if err := db.Sync(); err != nil {
 				t.Fatal(err)
-			}
-			if options.DisableWAL && db.wal.Stats().CommitCount != 0 {
-				t.Fatal("SyncNone gained WAL commits")
 			}
 			// Close only the descriptors, leaving the durable WAL available for recovery.
 			if err := db.unmapMainFile(); err != nil {
@@ -13346,355 +12334,6 @@ func ExampleDB_PutBatch() {
 	// Output: Ada true
 }
 
-func TestDBPutBatchMappedReplacements(t *testing.T) {
-	if !systemMappingAllowsWrites {
-		t.Skip("mapped writes are unavailable")
-	}
-	for _, checksums := range []bool{false, true} {
-		t.Run(fmt.Sprint(checksums), func(t *testing.T) {
-			db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone, DisableWAL: true, DataPageChecksums: checksums})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			createBucket(t, db, testBucketName)
-			entries := []KeyValue{{Key: []byte("a"), Value: bytes.Repeat([]byte("a"), 128)}, {Key: []byte("b"), Value: bytes.Repeat([]byte("b"), 128)}}
-			if err := db.PutBatch(testBucketName, entries); err != nil {
-				t.Fatal(err)
-			}
-			var id page.ID
-			if err := db.View(func(tx *Tx) error {
-				bucket, err := tx.Bucket(testBucketName)
-				if err != nil {
-					return err
-				}
-				if err := testLoadRoot(bucket); err != nil {
-					return err
-				}
-				id = testBucketRoot(t, bucket).PageID()
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if cached := db.writeNodes[id]; cached == nil || cached.node == nil {
-				t.Fatal("fixture has no cached leaf")
-			}
-			writes := []KeyValue{{Key: entries[1].Key, Value: bytes.Repeat([]byte("c"), 128)}, {Key: entries[0].Key, Value: bytes.Repeat([]byte("d"), 128)}, {Key: entries[1].Key, Value: bytes.Repeat([]byte("e"), 128)}}
-			if err := db.PutBatch(testBucketName, writes); err != nil {
-				t.Fatal(err)
-			}
-			if cached := db.writeNodes[id]; cached != nil && cached.node != nil {
-				t.Fatal("mapped batch retained a stale decoded leaf")
-			}
-			for _, pair := range []KeyValue{writes[1], writes[2]} {
-				got, err := db.Get(testBucketName, pair.Key)
-				if err != nil || !bytes.Equal(got, pair.Value) {
-					t.Fatalf("replacement %q: %v", pair.Key, err)
-				}
-			}
-			before, err := db.Get(testBucketName, entries[0].Key)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, bad := range []KeyValue{{Key: nil, Value: nil}, {Key: bytes.Repeat([]byte("x"), MaxKeySize+1)}, {Key: []byte("nested"), Value: []byte("conflict")}} {
-				if string(bad.Key) == "nested" {
-					if err := db.Update(func(tx *Tx) error {
-						bucket, err := tx.Bucket(testBucketName)
-						if err != nil {
-							return err
-						}
-						_, err = bucket.CreateBucket(bad.Key)
-						return err
-					}); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if err := db.PutBatch(testBucketName, []KeyValue{{Key: entries[0].Key, Value: bytes.Repeat([]byte("z"), 128)}, bad}); err == nil {
-					t.Fatal("invalid batch succeeded")
-				}
-				got, err := db.Get(testBucketName, entries[0].Key)
-				if err != nil || !bytes.Equal(got, before) {
-					t.Fatalf("failed batch changed earlier value: %v", err)
-				}
-			}
-			// A missing key or size change uses the private transaction path for the entire batch.
-			if err := db.PutBatch(testBucketName, []KeyValue{{Key: []byte("a"), Value: []byte("short")}, {Key: []byte("new"), Value: bytes.Repeat([]byte("n"), 64<<10)}}); err != nil {
-				t.Fatal(err)
-			}
-			if got, err := db.Get(testBucketName, []byte("a")); err != nil || string(got) != "short" {
-				t.Fatalf("fallback replacement: %q %v", got, err)
-			}
-			if got, err := db.Get(testBucketName, []byte("new")); err != nil || len(got) != 64<<10 {
-				t.Fatalf("fallback insertion: %d %v", len(got), err)
-			}
-		})
-	}
-}
-
-func TestDBPutBatchMappedPreflightChecksLaterLeaves(t *testing.T) {
-	if !systemMappingAllowsWrites {
-		t.Skip("mapped writes are unavailable")
-	}
-	for _, checksums := range []bool{false, true} {
-		t.Run(fmt.Sprint(checksums), func(t *testing.T) {
-			db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone, DisableWAL: true, DataPageChecksums: checksums})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			createBucket(t, db, testBucketName)
-			setup := make([]KeyValue, 200)
-			for i := range setup {
-				setup[i] = KeyValue{Key: fmt.Appendf(nil, "key%04d", i), Value: bytes.Repeat([]byte("a"), 128)}
-			}
-			if err := db.PutBatch(testBucketName, setup); err != nil {
-				t.Fatal(err)
-			}
-			bucketEntry, found, err := db.findCommittedEntry(db.meta.Root(), testBucketName)
-			if err != nil || !found {
-				t.Fatalf("bucket: %v", err)
-			}
-			id, err := decodeBucketRootPageID(bucketEntry)
-			if err != nil {
-				t.Fatal(err)
-			}
-			last := setup[len(setup)-1]
-			for {
-				_, _, child, err := db.lookupCommittedPage(id, last.Key, false)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if child == 0 {
-					break
-				}
-				id = child
-			}
-			span, err := db.readMainNodePage(id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			original := bytes.Clone(span)
-			span[0] = 255
-			defer copy(span, original)
-			if err := db.PutBatch(testBucketName, []KeyValue{{Key: setup[0].Key, Value: bytes.Repeat([]byte("z"), 128)}, {Key: last.Key, Value: bytes.Repeat([]byte("z"), 128)}}); err == nil {
-				t.Fatal("corrupt later leaf was accepted")
-			}
-			got, err := db.Get(testBucketName, setup[0].Key)
-			if err != nil || !bytes.Equal(got, setup[0].Value) {
-				t.Fatalf("preflight failure changed an earlier leaf: %v", err)
-			}
-			copy(span, original)
-			if checksums {
-				bodyEnd := btree.NodeHeaderSize + int(binary.LittleEndian.Uint32(span[18:22]))
-				span[bodyEnd-1] ^= 1
-				if err := db.PutBatch(testBucketName, []KeyValue{{Key: setup[0].Key, Value: bytes.Repeat([]byte("z"), 128)}, {Key: last.Key, Value: bytes.Repeat([]byte("z"), 128)}}); !errors.Is(err, page.ErrChecksum) {
-					t.Fatalf("later leaf checksum was ignored: %v", err)
-				}
-				if got, err := db.Get(testBucketName, setup[0].Key); err != nil || !bytes.Equal(got, setup[0].Value) {
-					t.Fatalf("checksum failure changed an earlier value: %v", err)
-				}
-				copy(span, original)
-			}
-		})
-	}
-}
-
-func TestDBPutBatchMappedWaitsForBackup(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone, DisableWAL: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	createBucket(t, db, testBucketName)
-	value := bytes.Repeat([]byte("a"), 128)
-	if err := db.PutBatch(testBucketName, []KeyValue{{Key: []byte("key"), Value: value}, {Key: []byte("other"), Value: value}}); err != nil {
-		t.Fatal(err)
-	}
-	entered, release := make(chan struct{}), make(chan struct{})
-	releaseCopy := sync.OnceFunc(func() { close(release) })
-	defer releaseCopy()
-	backupPath := filepath.Join(t.TempDir(), "backup")
-	backupDone := make(chan error, 1)
-	go func() {
-		backupDone <- db.backup(backupPath, func(dst io.Writer, src io.Reader) (int64, error) { close(entered); <-release; return io.Copy(dst, src) }, func(*os.File) error { return nil })
-	}()
-	<-entered
-	value[len(value)-1] = 'b'
-	putDone := make(chan error, 1)
-	go func() {
-		putDone <- db.PutBatch(testBucketName, []KeyValue{{Key: []byte("key"), Value: value}, {Key: []byte("other"), Value: value}})
-	}()
-	select {
-	case err := <-putDone:
-		t.Fatalf("PutBatch returned during backup: %v", err)
-	case <-time.After(20 * time.Millisecond):
-	}
-	releaseCopy()
-	if err := <-backupDone; err != nil {
-		t.Fatal(err)
-	}
-	if err := <-putDone; err != nil {
-		t.Fatal(err)
-	}
-	backup, err := Open(backupPath, 0600, &Options{ReadOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer backup.Close()
-	got, err := backup.Get(testBucketName, []byte("key"))
-	if err != nil || got[len(got)-1] != 'a' {
-		t.Fatalf("backup changed: %v", err)
-	}
-}
-
-func TestDBPutBatchMappedContinuedReplacements(t *testing.T) {
-	if !systemMappingAllowsWrites {
-		t.Skip("mapped writes are unavailable")
-	}
-	for _, size := range []int{64 << 10, 1 << 20} {
-		for _, checksums := range []bool{false, true} {
-			t.Run(fmt.Sprintf("size=%d/checksums=%t", size, checksums), func(t *testing.T) {
-				db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone, DisableWAL: true, DataPageChecksums: checksums})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer db.Close()
-				createBucket(t, db, testBucketName)
-				setup := []KeyValue{{Key: []byte("a"), Value: bytes.Repeat([]byte("a"), size)}, {Key: []byte("b"), Value: bytes.Repeat([]byte("b"), size)}}
-				if err := db.PutBatch(testBucketName, setup); err != nil {
-					t.Fatal(err)
-				}
-				bucketEntry, found, err := db.findCommittedEntry(db.meta.Root(), testBucketName)
-				if err != nil || !found {
-					t.Fatalf("bucket: %v", err)
-				}
-				root, err := decodeBucketRootPageID(bucketEntry)
-				if err != nil {
-					t.Fatal(err)
-				}
-				leafID := func(key []byte) page.ID {
-					id := root
-					for {
-						_, _, child, err := db.lookupCommittedPage(id, key, false)
-						if err != nil {
-							t.Fatal(err)
-						}
-						if child == 0 {
-							return id
-						}
-						id = child
-					}
-				}
-				firstID, lastID := leafID(setup[0].Key), leafID(setup[1].Key)
-				if firstID == lastID {
-					t.Fatal("large fixture has only one leaf")
-				}
-				if _, err := db.committedNode(firstID); err != nil {
-					t.Fatal(err)
-				}
-				writes := []KeyValue{{Key: setup[1].Key, Value: bytes.Repeat([]byte("c"), size)}, {Key: setup[0].Key, Value: bytes.Repeat([]byte("d"), size)}, {Key: setup[1].Key, Value: bytes.Repeat([]byte("e"), size)}}
-				if err := db.PutBatch(testBucketName, writes); err != nil {
-					t.Fatal(err)
-				}
-				if cached := db.writeNodes[firstID]; cached != nil && cached.node != nil {
-					t.Fatal("continued batch retained a stale decoded leaf")
-				}
-				for _, pair := range []KeyValue{writes[1], writes[2]} {
-					got, err := db.Get(testBucketName, pair.Key)
-					if err != nil || !bytes.Equal(got, pair.Value) {
-						t.Fatalf("continued replacement %q: %v", pair.Key, err)
-					}
-				}
-				writes[2].Value[0] = '!'
-				if got, err := db.Get(testBucketName, setup[1].Key); err != nil || got[0] != 'e' {
-					t.Fatalf("continued batch retained caller bytes: %v", err)
-				}
-				before, err := db.Get(testBucketName, setup[0].Key)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := db.PutBatch(testBucketName, []KeyValue{{Key: setup[0].Key, Value: bytes.Repeat([]byte("z"), size)}, {Key: nil}}); !errors.Is(err, ErrKeyRequired) {
-					t.Fatalf("invalid large batch: %v", err)
-				}
-				if got, err := db.Get(testBucketName, setup[0].Key); err != nil || !bytes.Equal(got, before) {
-					t.Fatalf("invalid large batch changed earlier value: %v", err)
-				}
-				// Corruption in a later continued leaf must be found before any earlier value is copied.
-				span, err := db.readMainNodePage(lastID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				original := bytes.Clone(span)
-				binary.LittleEndian.PutUint32(span[btree.NodeHeaderSize+4:btree.NodeHeaderSize+8], ^uint32(0))
-				if err := db.PutBatch(testBucketName, []KeyValue{{Key: setup[0].Key, Value: bytes.Repeat([]byte("z"), size)}, {Key: setup[1].Key, Value: bytes.Repeat([]byte("z"), size)}}); err == nil {
-					t.Fatal("corrupt continued leaf was accepted")
-				}
-				copy(span, original)
-				if got, err := db.Get(testBucketName, setup[0].Key); err != nil || !bytes.Equal(got, before) {
-					t.Fatalf("continued preflight failure changed an earlier leaf: %v", err)
-				}
-				// Shrinking changes the span layout and uses the private transaction fallback for the complete batch.
-				if err := db.PutBatch(testBucketName, []KeyValue{{Key: setup[0].Key, Value: []byte("short")}, {Key: setup[1].Key, Value: bytes.Repeat([]byte("f"), size)}}); err != nil {
-					t.Fatal(err)
-				}
-				if got, err := db.Get(testBucketName, setup[0].Key); err != nil || string(got) != "short" {
-					t.Fatalf("continued fallback shrink: %q %v", got, err)
-				}
-				if got, err := db.Get(testBucketName, setup[1].Key); err != nil || got[0] != 'f' || len(got) != size {
-					t.Fatalf("continued fallback replacement: %d %v", len(got), err)
-				}
-			})
-		}
-	}
-}
-
-func TestDBPutBatchMappedDuplicateOrder(t *testing.T) {
-	if !systemMappingAllowsWrites {
-		t.Skip("mapped writes are unavailable")
-	}
-	for _, size := range []int{128, 64 << 10} {
-		for _, checksums := range []bool{false, true} {
-			t.Run(fmt.Sprintf("size=%d/checksums=%t", size, checksums), func(t *testing.T) {
-				db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone, DisableWAL: true, DataPageChecksums: checksums})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer db.Close()
-				createBucket(t, db, testBucketName)
-				setup := make([]KeyValue, 8)
-				for index := range setup {
-					setup[index] = KeyValue{Key: fmt.Appendf(nil, "key%d", index), Value: bytes.Repeat([]byte("x"), size)}
-				}
-				if err := db.PutBatch(testBucketName, setup); err != nil {
-					t.Fatal(err)
-				}
-				writes := make([]KeyValue, 256)
-				want := make([][]byte, len(setup))
-				for index := range writes {
-					keyIndex := (index*5 + 3) % len(setup)
-					// Equal keys have independent backing arrays and different values at every occurrence.
-					writes[index] = KeyValue{Key: bytes.Clone(setup[keyIndex].Key), Value: bytes.Repeat([]byte{byte(index)}, size)}
-					want[keyIndex] = writes[index].Value
-				}
-				if err := db.PutBatch(testBucketName, writes); err != nil {
-					t.Fatal(err)
-				}
-				for index, entry := range setup {
-					got, err := db.Get(testBucketName, entry.Key)
-					if err != nil || !bytes.Equal(got, want[index]) {
-						t.Fatalf("last caller value for %q: %v", entry.Key, err)
-					}
-				}
-				for index, entry := range writes {
-					if !bytes.Equal(entry.Key, setup[(index*5+3)%len(setup)].Key) || len(entry.Value) != size || entry.Value[0] != byte(index) {
-						t.Fatalf("caller entry %d changed", index)
-					}
-				}
-			})
-		}
-	}
-}
-
 func TestCloseWaitsForBlockedGet(t *testing.T) {
 	for _, readOnly := range []bool{false, true} {
 		t.Run(fmt.Sprintf("readOnly=%t", readOnly), func(t *testing.T) {
@@ -14095,7 +12734,7 @@ func TestSeparatorRecoveryAndMappedReads(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			recovered, err := Open(crashPath, 0600, &Options{Synchronous: SyncNone, DisableWAL: true})
+			recovered, err := Open(crashPath, 0600, &Options{Synchronous: SyncNone})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -65,9 +65,8 @@ type WAL struct {
 	encodingBuffer           []byte                    // reusable transaction encoding buffer; capacity may be cleared after large commits
 	largeEncodingBuffers     sync.Pool                 // *[]byte encoding buffers larger than maxRetainedEncodingBufferBytes
 	checkpointBuffers        checkpointBuffers         // reusable checkpoint storage; never shared with backup
-	directTargetSize         int64                     // last complete direct-write file size; zero means unknown
 	patchBuffer              []byte                    // reusable byte patch or entry patch; copied into encodingBuffer before reuse
-	pending                  []CommittedPage           // temporary page images for Commit and WriteDirect; cleared on return
+	pending                  []CommittedPage           // temporary page images for Commit; cleared on return
 	appendFailure            error                     // set when an append fails after it starts to write; blocks every later commit on this WAL
 	salt                     uint64                    // salt of the current generation; written in the file header
 	checksumSeed             uint32                    // CRC32C checksum of salt; every record checksum starts from it
@@ -154,7 +153,7 @@ func (wal *WAL) Commit(nodes []NodeRecord, allocationPages []AllocationRecord, e
 	return needsCheckpoint, nil
 }
 
-// releaseEncodingBuffer clears the pending pages and moves an oversized transaction encoding buffer to the pool after Commit or WriteDirect returns.
+// releaseEncodingBuffer clears the pending pages and moves an oversized transaction encoding buffer to the pool after Commit returns.
 // The overlay holds the published pages, and a failed append publishes none, so the list keeps only its storage.
 func (wal *WAL) releaseEncodingBuffer() {
 	clear(wal.pending)
