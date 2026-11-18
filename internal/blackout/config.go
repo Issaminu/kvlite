@@ -19,7 +19,6 @@ const (
 	opView                 // point reads and one scan
 	opCheckpoint           // copy the WAL into the main file now
 	opReopen               // a clean Close and Open
-	opChecksums            // turn data-page checksums on or off
 	opContracts            // one check of an API promise, such as an error for misuse
 	opBackup               // DB.Backup, then a check of the backup file
 	opReadOnly             // a clean Close, a read-only handle, and then a writable handle again
@@ -27,7 +26,7 @@ const (
 	operationCount
 )
 
-var operationNames = [operationCount]string{"update", "batch", "get", "view", "checkpoint", "reopen", "checksums", "contracts", "backup", "read-only", "readers"}
+var operationNames = [operationCount]string{"update", "batch", "get", "view", "checkpoint", "reopen", "contracts", "backup", "read-only", "readers"}
 
 const (
 	pathAbsolute = iota // Open gets the absolute path of the main file
@@ -99,10 +98,11 @@ type Config struct {
 	Disk disk.Config
 }
 
-// fixedChecksums reports whether every data page has a checksum for the whole run: the option is on, and no step turns it off.
-// Only then can KVLite find damaged key and value bytes.
+// fixedChecksums reports whether every data page has a checksum for the whole run.
+// A file keeps the checksum mode of its creation, and the run creates its file with the Checksums option.
+// Only with checksums can KVLite find damaged key and value bytes.
 func (config Config) fixedChecksums() bool {
-	return config.Checksums && config.OperationWeights[opChecksums] == 0
+	return config.Checksums
 }
 
 // syncNames are the short names of the sync modes in reports.

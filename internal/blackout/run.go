@@ -214,8 +214,6 @@ func (runner *runner) runOperation(op operation) {
 		runner.reopen()
 	case opBatch:
 		runner.batch()
-	case opChecksums:
-		runner.toggleChecksums()
 	case opContracts:
 		runner.contracts()
 	case opBackup:

@@ -227,7 +227,7 @@ func (runner *runner) checkMemory() {
 // applyMutation runs one model change in tx, without checks.
 func applyMutation(tx *kvlite.Tx, mutation txMutation) error {
 	switch mutation.kind {
-	case mutationGet, mutationScan, mutationChecksums:
+	case mutationGet, mutationScan:
 		return nil
 	case mutationCreateBucket, mutationDeleteBucket:
 		parent, name := parentPath(mutation.path)

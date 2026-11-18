@@ -10291,9 +10291,15 @@ func TestWALMappingInEverySyncMode(t *testing.T) {
 
 func copyReplacementFixture(t *testing.T) (string, page.ID, []byte) {
 	t.Helper()
+	return copyReplacementFixtureWithChecksums(t, true)
+}
+
+// copyReplacementFixtureWithChecksums creates the replacement fixture in the given data-page checksum mode.
+func copyReplacementFixtureWithChecksums(t *testing.T, checksums bool) (string, page.ID, []byte) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "db")
 	value := bytes.Repeat([]byte("a"), 64<<10)
-	db, err := Open(path, 0o600, &Options{Synchronous: SyncFull, DataPageChecksums: true})
+	db, err := Open(path, 0o600, &Options{Synchronous: SyncFull, DataPageChecksums: checksums})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -10579,24 +10585,12 @@ func TestNeighborInsertKeepsOldLargeLeaf(t *testing.T) {
 			for _, checksums := range []bool{false, true} {
 				for _, newKey := range []string{"0", "b"} {
 					t.Run(fmt.Sprintf("checksums=%t/key=%s", checksums, newKey), func(t *testing.T) {
-						path, oldID, oldValue := copyReplacementFixture(t)
+						path, oldID, oldValue := copyReplacementFixtureWithChecksums(t, checksums)
 						db, err := Open(path, 0600, &Options{Synchronous: mode})
 						if err != nil {
 							t.Fatal(err)
 						}
 						defer func() { db.Close() }()
-						if !checksums {
-							if err := db.SetDataPageChecksums(false); err != nil {
-								t.Fatal(err)
-							}
-							if err := db.Close(); err != nil {
-								t.Fatal(err)
-							}
-							db, err = Open(path, 0600, &Options{Synchronous: mode})
-							if err != nil {
-								t.Fatal(err)
-							}
-						}
 						span, err := db.readMainNodePage(oldID)
 						if err != nil {
 							t.Fatal(err)
@@ -11080,7 +11074,7 @@ func TestManagedPutReplacesEncodedBucketRoot(t *testing.T) {
 }
 
 func TestManagedPutEncodedRootKeepsLookupErrors(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone})
+	db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone, DataPageChecksums: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -11103,20 +11097,14 @@ func TestManagedPutEncodedRootKeepsLookupErrors(t *testing.T) {
 	if err := db.Put(testBucketName, []byte("key"), value); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SetDataPageChecksums(true); err != nil {
-		t.Fatal(err)
-	}
 	value = bytes.Repeat([]byte("w"), 16<<10)
 	if err := db.Put(testBucketName, []byte("key"), value); err != nil {
 		t.Fatal(err)
 	}
 	value[0] = 'z'
-	if err := db.SetDataPageChecksums(false); err != nil {
-		t.Fatal(err)
-	}
 	got, err := db.Get(testBucketName, []byte("key"))
 	if err != nil || got[0] != 'w' {
-		t.Fatalf("checksum mode: %v", err)
+		t.Fatalf("replacement value: %v", err)
 	}
 }
 

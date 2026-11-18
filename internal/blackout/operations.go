@@ -607,31 +607,6 @@ func (runner *runner) checkpoint() {
 	_ = runner.checkCallError("checkpoint", err)
 }
 
-// toggleChecksums turns data-page checksums on or off.
-// The mode is model state: SetDataPageChecksums commits it through the WAL like data.
-func (runner *runner) toggleChecksums() {
-	current := runner.target.DataPageChecksums(runner.db)
-	if current != runner.model.checksums() {
-		runner.fail("data-page checksum mode is %t, want %t", current, runner.model.checksums())
-		return
-	}
-	enabled := !current
-	mark := runner.model.mark()
-	err := runner.db.SetDataPageChecksums(enabled)
-	runner.event("SetDataPageChecksums(%t): %v", enabled, err)
-	// SetDataPageChecksums checkpoints before it commits the new mode.
-	// So in SyncNormal, a checkpoint inside the call makes only the earlier state durable.
-	runner.updateFloor()
-	var applied []txMutation
-	if err == nil || errors.Is(err, kvlite.ErrWALWriteFailed) {
-		mutation := txMutation{kind: mutationChecksums, path: metaPath, key: checksumsKey, value: checksumsValue(enabled)}
-		if runner.model.apply(mutation) {
-			applied = append(applied, mutation)
-		}
-	}
-	runner.finishCommit("SetDataPageChecksums", mark, err, applied)
-}
-
 // reopen closes the handle cleanly and opens the file again.
 // The reopened state must be exactly the latest state.
 func (runner *runner) reopen() {

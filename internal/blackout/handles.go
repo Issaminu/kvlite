@@ -187,7 +187,6 @@ func (runner *runner) checkReadOnly() {
 		{"Put", runner.db.Put(bucket, key, []byte("value"))},
 		{"Delete", runner.db.Delete(bucket, key)},
 		{"DeleteBucket", runner.db.DeleteBucket(bucket)},
-		{"SetDataPageChecksums", runner.db.SetDataPageChecksums(!runner.model.checksums())},
 	} {
 		if !errors.Is(write.err, kvlite.ErrDatabaseReadOnly) {
 			runner.fail("%s on a read-only handle returned %v, want ErrDatabaseReadOnly", write.name, write.err)

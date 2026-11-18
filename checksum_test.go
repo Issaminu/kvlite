@@ -9,9 +9,48 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Issaminu/kvlite/internal/btree"
 	"github.com/Issaminu/kvlite/internal/page"
 	"github.com/Issaminu/kvlite/internal/wal"
 )
+
+func checkpointChecksumTest(t *testing.T, db *DB) {
+	t.Helper()
+	db.operationMu.Lock()
+	err := db.checkpointWAL()
+	db.operationMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkDataPageFields(t *testing.T, db *DB, enabled bool) {
+	t.Helper()
+	for id := firstTreePageID; id <= db.meta.LastPage(); id++ {
+		if !db.allocation.allocated(id) || db.allocation.isSegmentPage(id) {
+			continue
+		}
+		data, err := db.readMainNodePage(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if enabled {
+			if err := btree.CheckNodeChecksum(data, id); err != nil {
+				t.Fatalf("page %d: %v", id, err)
+			}
+		} else {
+			offset := 14
+			if sum := binary.LittleEndian.Uint32(data[offset : offset+4]); sum != 0 {
+				t.Fatalf("page %d: checksum %x, want zero", id, sum)
+			}
+		}
+		count, err := btree.NodeSpan(data, id, db.meta.PageSize())
+		if err != nil {
+			t.Fatal(err)
+		}
+		id += page.ID(count - 1)
+	}
+}
 
 func TestDataPageChecksums_DefaultOff(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "database")

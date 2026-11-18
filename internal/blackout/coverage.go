@@ -88,8 +88,7 @@ func MissingCoverage(results []Result) []string {
 		require("operation "+operationNames[op], count > 0)
 	}
 	for kind, count := range total.Mutations {
-		// SetDataPageChecksums is an operation, not a change inside a callback.
-		require("change "+mutationNames[kind], count > 0 || mutationKind(kind) == mutationChecksums)
+		require("change "+mutationNames[kind], count > 0)
 	}
 	for kind, count := range total.Scans {
 		require("scan "+scanNames[kind], count > 0)

@@ -44,14 +44,13 @@ const (
 	mutationGet
 	mutationDeleteBatch
 	mutationScan
-	mutationChecksums // SetDataPageChecksums; the workload never picks it as a change inside a callback
 	mutationKindCount
 )
 
-var mutationNames = [mutationKindCount]string{"put", "delete", "create-bucket", "delete-bucket", "get", "delete-batch", "scan", "checksums"}
+var mutationNames = [mutationKindCount]string{"put", "delete", "create-bucket", "delete-bucket", "get", "delete-batch", "scan"}
 
-// metaPath is the path of a pseudo-bucket for database settings that commits change.
-// The settings are model state, so the floor and branch rules cover them like data.
+// metaPath is the path of a pseudo-bucket for database settings.
+// The settings are model state, so every state check compares them like data.
 // Generated bucket names never start with a zero byte.
 const metaPath = "\x00meta"
 
@@ -141,11 +140,6 @@ func (model *stateModel) bucketPaths() []string {
 	}
 	slices.Sort(paths)
 	return paths
-}
-
-// checksums reports the data-page checksum mode of the latest state.
-func (model *stateModel) checksums() bool {
-	return bytes.Equal(model.state[metaPath][checksumsKey], checksumsValue(true))
 }
 
 const (
@@ -253,14 +247,6 @@ func applyChange(state dbState, mutation txMutation) (undoRecord, uint64, bool) 
 			return undoRecord{}, 0, false
 		}
 		return undoRecord{buckets: map[string]map[string][]byte{mutation.path: saved}}, hash, true
-	case mutationChecksums:
-		old := content[mutation.key]
-		if bytes.Equal(old, mutation.value) {
-			return undoRecord{}, 0, false
-		}
-		content[mutation.key] = mutation.value
-		undo := undoRecord{path: mutation.path, key: mutation.key, existed: true, value: old}
-		return undo, valueHash(mutation.path, mutation.key, old) ^ valueHash(mutation.path, mutation.key, mutation.value), true
 	case mutationCreateBucket:
 		parent, name := parentPath(mutation.path)
 		state[mutation.path] = map[string][]byte{}

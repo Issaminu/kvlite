@@ -36,7 +36,7 @@ type Options struct {
 	// DataPageChecksums enables a checksum over each complete leaf or branch node, including its tail pages, in a new file.
 	// The default is false. The DB file stores this choice.
 	// Open uses the stored choice for an existing file and ignores this option.
-	// Use [DB.SetDataPageChecksums] to change an existing file.
+	// A file cannot change this mode after it is created.
 	// Without these checks, damaged key and value bytes can pass unnoticed. Metadata, allocation pages, and WAL records always retain their checksums.
 	DataPageChecksums bool
 

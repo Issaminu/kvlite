@@ -52,13 +52,6 @@ func (db *DB) Checkpoint() error {
 //
 // The caller must hold the exclusive database operation lock.
 func (db *storage) checkpointWAL() (err error) {
-	return db.checkpointWALWithChecksums(db.meta.DataPageChecksums())
-}
-
-// checkpointWALWithChecksums selects data-page protection for this checkpoint.
-// Checksum conversion uses true while the committed file mode remains disabled.
-// The caller must hold the exclusive database operation lock.
-func (db *storage) checkpointWALWithChecksums(enabled bool) (err error) {
 	if db.activeBackups > 0 {
 		return nil
 	}
@@ -83,7 +76,7 @@ func (db *storage) checkpointWALWithChecksums(enabled bool) (err error) {
 			return err
 		}
 	}
-	checkpointErr := db.wal.Checkpoint(db.file, targetSize, enabled)
+	checkpointErr := db.wal.Checkpoint(db.file, targetSize, db.meta.DataPageChecksums())
 	mapErr := db.refreshMainFileMapping()
 	return errors.Join(checkpointErr, mapErr)
 }

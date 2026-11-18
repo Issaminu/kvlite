@@ -203,8 +203,8 @@ func stressCommit(value []byte, client, key int) (int64, error) {
 func (run *stressRun) client(client, operations int) {
 	rand := disk.NewRand(streamSeed(run.seed, 1000+uint64(client)))
 	lastSeen := make([]int64, run.clients)
-	// write, own read, bucket read, DB.Get, Stats, checkpoint, Backup, checksum mode
-	weights := []uint64{40, 15, 20, 10, 4, 3, 2, 2}
+	// write, own read, bucket read, DB.Get, Stats, checkpoint, Backup
+	weights := []uint64{40, 15, 20, 10, 4, 3, 2}
 	for operation := 0; operation < operations && run.err() == nil; operation++ {
 		switch rand.Weighted(weights) {
 		case 0:
@@ -227,10 +227,6 @@ func (run *stressRun) client(client, operations int) {
 			}
 		case 6:
 			run.backup(client, operation)
-		case 7:
-			if err := run.db.SetDataPageChecksums(rand.Bool()); err != nil {
-				run.fail("client %d: SetDataPageChecksums: %v", client, err)
-			}
 		}
 	}
 }

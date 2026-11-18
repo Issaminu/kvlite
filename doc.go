@@ -56,9 +56,7 @@
 //
 // Data-page checksum calculation and checks are off by default. Set [Options.DataPageChecksums] when creating a file to enable them.
 // The file keeps this mode on reopen and backup.
-// Use [DB.SetDataPageChecksums] to change an existing file.
-// Disabling changes metadata without scanning data pages.
-// Enabling checks and protects allocated data pages before it commits the new mode.
+// A file cannot change this mode after it is created.
 // Metadata, allocation pages, and log records always retain their checksums.
 // Without data-page checksums, damaged key and value bytes can pass unnoticed.
 package kvlite
