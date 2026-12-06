@@ -44,18 +44,19 @@ type storage struct {
 	allocation *allocationBitmap
 }
 
-// readMainPage returns one complete main-file page.
+// readMainPages returns count consecutive main-file pages from pageID, through the mapping, or with ReadAt when the mapping does not hold them.
 // Mapped bytes stay valid while the caller holds the database operation lock.
-func (db *storage) readMainPage(pageID page.ID) ([]byte, error) {
+func (db *storage) readMainPages(pageID page.ID, count int) ([]byte, error) {
 	pageSize := db.meta.PageSize()
 	if pageSize <= 0 || uint64(pageID) > uint64(math.MaxInt64)/uint64(pageSize) {
 		return nil, fmt.Errorf("read page %d offset: %w", pageID, page.ErrInvalid)
 	}
 	offset := int64(pageID) * pageSize
-	if data, ok := db.mappedBytes(offset, pageSize); ok {
+	size := int64(count) * pageSize
+	if data, ok := db.mappedBytes(offset, size); ok {
 		return data, nil
 	}
-	data := make([]byte, int(pageSize))
+	data := make([]byte, int(size))
 	if err := db.readFileAt(data, offset); err != nil {
 		return nil, err
 	}
@@ -87,45 +88,28 @@ func (db *storage) readFileAt(data []byte, offset int64) error {
 	return nil
 }
 
-// readMainNodePage returns the complete consecutive span of one node.
-// Mapped spans borrow the main-file mapping. A large unmapped node needs a head read, then one full-span read.
-func (db *storage) readMainNodePage(pageID page.ID) ([]byte, error) {
-	data, err := db.readMainPage(pageID)
+// readNodePages returns the pages of the node at pageID.
+// A node takes one or more consecutive pages, and only the header in its first page gives the count.
+// So it reads the first page, checks that the node is in the file and allocated, and then gets all its pages.
+// Through a mapping, the second step only makes a longer slice. Without one, it is a second read, which can return a different header.
+// The caller checks the header again (see [btree.ReadNodeImage]), so it finds such a change.
+func (db *storage) readNodePages(pageID page.ID) ([]byte, error) {
+	data, err := db.readMainPages(pageID, 1)
 	if err != nil {
 		return nil, err
 	}
-	count, err := btree.NodeSpan(data, pageID, db.meta.PageSize())
+	count, err := btree.EncodedNodePageCount(data, pageID, db.meta.PageSize())
 	if err != nil {
 		return nil, fmt.Errorf("read node %d: %w", pageID, err)
 	}
 	if pageID > db.meta.LastPage() || uint64(count) > uint64(db.meta.LastPage())+1-uint64(pageID) {
 		return nil, ErrInvalid
 	}
-	if !db.allocation.ownsNodeSpan(pageID, count) {
+	if !db.allocation.ownsNodePages(pageID, count) {
 		return nil, fmt.Errorf("node %d has free or reserved storage: %w", pageID, ErrInvalid)
 	}
 	if count > 1 {
-		size := int64(count) * db.meta.PageSize()
-		offset := int64(pageID) * db.meta.PageSize()
-		if mapped, ok := db.mappedBytes(offset, size); ok {
-			data = mapped
-		} else {
-			data = make([]byte, int(size))
-			if err := db.readFileAt(data, offset); err != nil {
-				return nil, err
-			}
-			// Check the returned header too. This read can return different bytes from the head read.
-			actualCount, err := btree.NodeSpan(data, pageID, db.meta.PageSize())
-			if err != nil {
-				return nil, fmt.Errorf("read node %d: %w", pageID, err)
-			}
-			if actualCount != count {
-				return nil, fmt.Errorf("node %d span changed during read: %w", pageID, ErrInvalid)
-			}
-		}
-	}
-	if err := btree.CheckNodeChecksumMode(data, db.meta.DataPageChecksums()); err != nil {
-		return nil, fmt.Errorf("read data node %d: %w", pageID, err)
+		return db.readMainPages(pageID, count)
 	}
 	return data, nil
 }
@@ -246,11 +230,15 @@ func (reader memoryNodeReader) ReadNode(id page.ID) (btree.Node, error) {
 type fileNodeReader struct{ store *storage }
 
 func (reader fileNodeReader) ReadNode(id page.ID) (btree.Node, error) {
-	data, err := reader.store.readMainNodePage(id)
+	data, err := reader.store.readNodePages(id)
 	if err != nil {
 		return btree.Node{}, err
 	}
-	return btree.ReadCheckedNodeSpan(data, reader.store.meta.DataPageChecksums())
+	node, err := btree.ReadNodeImage(data, id, reader.store.meta.PageSize(), false, reader.store.meta.DataPageChecksums())
+	if err != nil {
+		return btree.Node{}, fmt.Errorf("read node %d: %w", id, err)
+	}
+	return node, nil
 }
 
 type walNodeReader struct{ store *storage }

@@ -202,7 +202,7 @@ func mappedLeafImage(data []byte, id page.ID, checksums bool, readPage func(page
 }
 
 // checkedLeafImage accepts a complete padded span after its header was checked.
-// The caller must first use NodeSpan and CheckNodeChecksumMode.
+// The caller must first use EncodedNodePageCount and checkNodeChecksumMode.
 func checkedLeafImage(data []byte, checksums bool) ([]byte, error) {
 	kind := mappedNodeType(data)
 	if kind == NodeTypeBranch {
@@ -304,7 +304,7 @@ func visitLeafReverse(image []byte, visit func(uint32, []byte, []byte) error) er
 }
 
 // VisitCheckedLeafRange visits entries in [start, end) from a checked complete span.
-// The caller must first check the header with NodeSpan and CheckNodeChecksumMode.
+// The caller must first check the header with EncodedNodePageCount and checkNodeChecksumMode.
 // The data length must equal the page count times the database page size.
 // It checks the same descriptors as VisitMappedLeafRange. checksums also checks the span checksum.
 // Results borrow data. A callback error stops the visit and is returned unchanged.
@@ -318,7 +318,7 @@ func VisitCheckedLeafRange(data, start, end []byte, visit func(uint32, []byte, [
 }
 
 // VisitCheckedLeafReverse visits a checked complete span from its largest key to its smallest key.
-// The caller must first check the header with NodeSpan and CheckNodeChecksumMode.
+// The caller must first check the header with EncodedNodePageCount and checkNodeChecksumMode.
 // The data length must equal the page count times the database page size.
 // It checks the same descriptors as VisitMappedLeafReverse. checksums also checks the span checksum.
 // Results borrow data. A callback error stops the visit and is returned unchanged.

@@ -799,9 +799,10 @@ func (bitmap *allocationBitmap) highestAllocated() page.ID {
 	return page.Meta1ID
 }
 
-// ownsNodeSpan checks all allocation bits without a page-by-page ID walk.
+// ownsNodePages reports whether the count pages from head are all allocated to tree nodes.
+// It checks the allocation bits without a page-by-page ID walk.
 // A node must stay within one allocation region and exclude its bitmap span.
-func (bitmap *allocationBitmap) ownsNodeSpan(head page.ID, count int) bool {
+func (bitmap *allocationBitmap) ownsNodePages(head page.ID, count int) bool {
 	if count <= 0 || head < firstTreePageID || page.ID(count)-1 > ^page.ID(0)-head {
 		return false
 	}

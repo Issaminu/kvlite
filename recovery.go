@@ -279,7 +279,7 @@ func (db *DB) visibleWALNodeSpans(records []wal.WALRecord) ([]wal.WALRecord, err
 				continue
 			}
 			if db.allocation != nil {
-				count, _ := btree.NodeSpan(record.Payload, record.Header.PageID, db.meta.PageSize())
+				count, _ := btree.EncodedNodePageCount(record.Payload, record.Header.PageID, db.meta.PageSize())
 				last := record.Header.PageID + page.ID(count) - 1
 				if last > db.meta.LastPage() {
 					return nil, page.ErrInvalid

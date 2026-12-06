@@ -30,7 +30,7 @@ func checkDataPageFields(t *testing.T, db *DB, enabled bool) {
 		if !db.allocation.allocated(id) || db.allocation.isSegmentPage(id) {
 			continue
 		}
-		data, err := db.readMainNodePage(id)
+		data, err := db.readNodePages(id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -44,7 +44,7 @@ func checkDataPageFields(t *testing.T, db *DB, enabled bool) {
 				t.Fatalf("page %d: checksum %x, want zero", id, sum)
 			}
 		}
-		count, err := btree.NodeSpan(data, id, db.meta.PageSize())
+		count, err := btree.EncodedNodePageCount(data, id, db.meta.PageSize())
 		if err != nil {
 			t.Fatal(err)
 		}

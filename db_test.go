@@ -108,7 +108,7 @@ func TestContinuedMainFileReads(t *testing.T) {
 				ids := []page.ID{db.meta.Root()}
 				walkNodes(t, db, mustBucketRoot(t, db, bucketName), func(node *btree.MutableNode) { ids = append(ids, node.PageID()) })
 				for _, id := range ids {
-					data, err := db.readMainNodePage(id)
+					data, err := db.readNodePages(id)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -10591,7 +10591,7 @@ func TestNeighborInsertKeepsOldLargeLeaf(t *testing.T) {
 							t.Fatal(err)
 						}
 						defer func() { db.Close() }()
-						span, err := db.readMainNodePage(oldID)
+						span, err := db.readNodePages(oldID)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -10625,7 +10625,7 @@ func TestNeighborInsertKeepsOldLargeLeaf(t *testing.T) {
 						}); err != nil {
 							t.Fatal(err)
 						}
-						after, err := db.readMainNodePage(oldID)
+						after, err := db.readNodePages(oldID)
 						if err != nil || !bytes.Equal(after, before) {
 							t.Fatalf("old span changed: %v", err)
 						}

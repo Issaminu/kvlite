@@ -56,7 +56,7 @@ func ValidateNodeImage(image []byte, id page.ID, pageSize int64) (int, error) {
 	if err := btree.ValidateWALNode(image, id); err != nil {
 		return 0, err
 	}
-	count, err := btree.NodeSpan(image, id, pageSize)
+	count, err := btree.EncodedNodePageCount(image, id, pageSize)
 	if err != nil {
 		return 0, err
 	}

@@ -1993,7 +1993,7 @@ func TestNodeSpanReaderRejectsInvalidHeader(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			data, id := test.change(slices.Clone(header))
-			if _, err := NodeSpan(data, id, 4096); !errors.Is(err, ErrInvalid) {
+			if _, err := EncodedNodePageCount(data, id, 4096); !errors.Is(err, ErrInvalid) {
 				t.Fatalf("header accepted: %v", err)
 			}
 		})
@@ -2287,6 +2287,32 @@ func TestNodeChildrenValidateOnlyRequiredMetadata(t *testing.T) {
 	}
 }
 
+// TestReadNodeImage_RejectsOtherPageCount checks that a main-file node is rejected when its header gives another page count than the bytes hold.
+// Without a mapping, the reader gets the first page, and then all the pages in a second read, which can return another header.
+func TestReadNodeImage_RejectsOtherPageCount(t *testing.T) {
+	const pageSize = 128
+	leaf := NewLeafNode(20)
+	if err := leaf.InsertEntry(NewEntry(0, []byte("k"), bytes.Repeat([]byte("v"), 200))); err != nil {
+		t.Fatal(err)
+	}
+	count := NodePageCount(leaf, pageSize)
+	if count < 2 {
+		t.Fatalf("the node takes %d pages, want at least 2", count)
+	}
+	data := make([]byte, count*pageSize)
+	if err := EncodeNodeInto(data, leaf, pageSize, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadNodeImage(data, 20, pageSize, false, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, pages := range [][]byte{data[:(count-1)*pageSize], append(slices.Clone(data), make([]byte, pageSize)...)} {
+		if _, err := ReadNodeImage(pages, 20, pageSize, false, false); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("ReadNodeImage accepted %d pages for a node of %d pages: %v", len(pages)/pageSize, count, err)
+		}
+	}
+}
+
 // TestReadNodeRejectsOversizedDirectory checks that both node readers reject an entry count that the image cannot hold.
 // The 0x80000000 count is negative as a 32-bit int, so a later EntryCount would make a damaged node look empty there.
 func TestReadNodeRejectsOversizedDirectory(t *testing.T) {
@@ -2316,9 +2342,6 @@ func TestReadNodeRejectsOversizedDirectory(t *testing.T) {
 				binary.LittleEndian.PutUint32(image[nodeEntryCountOffset:nodeChecksumOffset], count)
 				if _, err := ReadNodeImage(image[:size], 20, pageSize, false, false); !errors.Is(err, ErrInvalid) {
 					t.Fatalf("ReadNodeImage accepted the directory: %v", err)
-				}
-				if _, err := ReadCheckedNodeSpan(image, false); !errors.Is(err, ErrInvalid) {
-					t.Fatalf("ReadCheckedNodeSpan accepted the directory: %v", err)
 				}
 			})
 		}

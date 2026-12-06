@@ -1989,14 +1989,14 @@ func TestAllocationBitmapOwnsNodeSpanChecksAllBits(t *testing.T) {
 			for i := range count {
 				bitmap.markAllocated(head + page.ID(i))
 			}
-			if !bitmap.ownsNodeSpan(head, count) {
+			if !bitmap.ownsNodePages(head, count) {
 				t.Fatalf("allocated span %d+%d was rejected", head, count)
 			}
 			for i := range count {
 				id := head + page.ID(i)
 				segment := bitmap.writableSegment(bitmap.segmentIndex(id))
 				clearAllocationBit(segment.bitmapBits(), id%bitmap.pagesPerSegment())
-				if bitmap.ownsNodeSpan(head, count) {
+				if bitmap.ownsNodePages(head, count) {
 					t.Fatalf("span accepted free tail page %d", id)
 				}
 				setAllocationBit(segment.bitmapBits(), id%bitmap.pagesPerSegment())
@@ -2007,7 +2007,7 @@ func TestAllocationBitmapOwnsNodeSpanChecksAllBits(t *testing.T) {
 		head  page.ID
 		count int
 	}{{0, 1}, {firstAllocationSegmentID, 1}, {firstAllocationSegmentID + 1, 1}, {bitmap.pagesPerGroup(), 1}, {start, 0}, {^page.ID(0), 1}, {^page.ID(0), 2}, {bitmap.pagesPerGroup() - 1, 2}} {
-		if bitmap.ownsNodeSpan(test.head, test.count) {
+		if bitmap.ownsNodePages(test.head, test.count) {
 			t.Fatalf("invalid span %+v was accepted", test)
 		}
 	}
@@ -2020,13 +2020,13 @@ func TestAllocationBitmapOwnsNodeSpanAcrossFrames(t *testing.T) {
 	for i := range 20 {
 		bitmap.markAllocated(head + page.ID(i))
 	}
-	if !bitmap.ownsNodeSpan(head, 20) {
+	if !bitmap.ownsNodePages(head, 20) {
 		t.Fatal("span across bitmap frames was rejected")
 	}
 	middle := bitmap.pagesPerSegment() + 3
 	segment := bitmap.writableSegment(bitmap.segmentIndex(middle))
 	clearAllocationBit(segment.bitmapBits(), middle%bitmap.pagesPerSegment())
-	if bitmap.ownsNodeSpan(head, 20) {
+	if bitmap.ownsNodePages(head, 20) {
 		t.Fatal("missing bit in second frame was ignored")
 	}
 }

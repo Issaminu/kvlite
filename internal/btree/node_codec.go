@@ -45,9 +45,10 @@ func pageChecksum(data []byte, pageSize int64, checksumOffset int) uint32 {
 	return sum
 }
 
-// NodeSpan calculates the storage page count from the header and body length.
-// It checks the header, node type, size limit, and page ID range before a caller reads the span.
-func NodeSpan(data []byte, id page.ID, pageSize int64) (int, error) {
+// EncodedNodePageCount returns the number of pages that an encoded node takes, from the body length in its header.
+// It checks the header, node type, size limit, and page ID range, so a caller can use the count to read the other pages of the node.
+// [NodePageCount] returns the same count for a decoded node.
+func EncodedNodePageCount(data []byte, id page.ID, pageSize int64) (int, error) {
 	if pageSize < NodeHeaderSize || len(data) < NodeHeaderSize {
 		return 0, ErrInvalid
 	}
@@ -66,9 +67,9 @@ func NodeSpan(data []byte, id page.ID, pageSize int64) (int, error) {
 	return int(count), nil
 }
 
-// CheckNodeChecksumMode checks the head type and checksum field.
+// checkNodeChecksumMode checks the head type and checksum field.
 // Enabled mode requires a stored checksum. It does not calculate the checksum.
-func CheckNodeChecksumMode(data []byte, enabled bool) error {
+func checkNodeChecksumMode(data []byte, enabled bool) error {
 	kind := mappedNodeType(data)
 	if len(data) < NodeHeaderSize || kind != NodeTypeLeaf && kind != NodeTypeBranch {
 		return ErrInvalid
@@ -81,7 +82,7 @@ func CheckNodeChecksumMode(data []byte, enabled bool) error {
 
 // CheckNodeChecksum verifies the checksum of a complete padded node span.
 func CheckNodeChecksum(data []byte, id page.ID) error {
-	if err := CheckNodeChecksumMode(data, true); err != nil {
+	if err := checkNodeChecksumMode(data, true); err != nil {
 		return err
 	}
 	if page.ID(binary.LittleEndian.Uint64(data[2:10])) != id {
@@ -102,7 +103,7 @@ func checkPageChecksum(data []byte, pageSize int64, offset int, checksums bool) 
 }
 
 func readNodeHeader(data []byte, id page.ID, pageSize int64, forWAL bool) (NodeHeader, error) {
-	_, err := NodeSpan(data, id, pageSize)
+	_, err := EncodedNodePageCount(data, id, pageSize)
 	if err != nil {
 		return NodeHeader{}, err
 	}
@@ -231,44 +232,6 @@ func ValidateWALNode(data []byte, id page.ID) error {
 // Its entry borrows the span. The caller must keep the span unchanged while it uses the entry.
 func LookupMappedNode(data []byte, id page.ID, key []byte, readPage func(page.ID) ([]byte, error), includeKey, checksums bool) (entry Entry, found bool, child page.ID, err error) {
 	found, child, err = lookupNode(data, id, key, int64(len(data)), readPage, false, includeKey, checksums, &entry)
-	return
-}
-
-// ReadCheckedNodeSpan borrows a main-file node after storage checked its span.
-// data must be the complete padded span returned after NodeSpan and CheckNodeChecksumMode. checksums still verifies the actual stored bytes.
-func ReadCheckedNodeSpan(data []byte, checksums bool) (Node, error) {
-	if checksums {
-		if err := checkPageChecksum(data, int64(len(data)), nodeChecksumOffset, true); err != nil {
-			return Node{}, err
-		}
-	}
-	size := NodeHeaderSize + int(binary.LittleEndian.Uint32(data[18:22]))
-	return nodeFromImage(data[:size:len(data)])
-}
-
-// LookupCheckedNodeSpan searches a complete padded span with a checked header.
-// The caller must first use NodeSpan and CheckNodeChecksumMode to check the header.
-// The data length must equal the page count times the database page size.
-// This function checks the key and each descriptor used by the search.
-// checksums also checks the checksum of the complete span.
-// The result borrows data. The caller must keep data unchanged while it uses the result.
-func LookupCheckedNodeSpan(data, key []byte, includeKey, checksums bool) (entry Entry, found bool, child page.ID, err error) {
-	if err = validateLookupKey(key); err != nil {
-		return
-	}
-	if checksums {
-		if err = checkPageChecksum(data, int64(len(data)), nodeChecksumOffset, true); err != nil {
-			return
-		}
-	}
-	size := NodeHeaderSize + int(binary.LittleEndian.Uint32(data[18:22]))
-	image := data[:size:size]
-	count := binary.LittleEndian.Uint32(data[10:14])
-	if mappedNodeType(data) == NodeTypeBranch {
-		child, err = lookupBranchBody(image, count, key)
-		return
-	}
-	_, found, err = lookupLeafBody(image, count, key, includeKey, &entry)
 	return
 }
 

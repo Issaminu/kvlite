@@ -255,9 +255,15 @@ func (view Node) VisitReferences(pageSize int64, visit, visitContinuation func(p
 
 // ReadNodeImage checks the encoded header and borrows its logical image.
 // Node operations check the directories and entries they use.
-// data contains the complete padded main-file span or compact WAL payload.
-// wal selects the compact format; checksums applies only to main-file spans.
+// data contains all the pages of a main-file node, or a compact WAL payload.
+// wal selects the compact format.
+// checksums applies only to main-file nodes: the node must then hold a stored checksum, and the checksum must match.
 func ReadNodeImage(data []byte, id page.ID, pageSize int64, wal, checksums bool) (Node, error) {
+	if checksums && !wal {
+		if err := checkNodeChecksumMode(data, true); err != nil {
+			return Node{}, err
+		}
+	}
 	var image []byte
 	if _, _, ok := plainNodeHeader(data, id, pageSize, wal, checksums); ok {
 		size := NodeHeaderSize + int(binary.LittleEndian.Uint32(data[18:22]))

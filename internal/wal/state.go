@@ -388,7 +388,7 @@ func (wal *WAL) CommittedPageCount() int {
 		case RecordTypeNode:
 			if record.Node != nil {
 				count += btree.NodePageCount(record.Node, wal.pageSize)
-			} else if pages, err := btree.NodeSpan(record.Payload, record.Header.PageID, wal.pageSize); err == nil {
+			} else if pages, err := btree.EncodedNodePageCount(record.Payload, record.Header.PageID, wal.pageSize); err == nil {
 				count += pages
 			}
 		case RecordTypeAllocation, RecordTypeMeta:
