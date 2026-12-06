@@ -237,7 +237,7 @@ func TestReadAllocationBitmapReadsOnlySegmentPages(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	db := &DB{storage: storage{file: file, meta: meta}}
+	db := &DB{main: mainFile{file: file}, meta: meta}
 	loaded, err := db.readAllocationBitmap(meta, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -269,7 +269,7 @@ func TestReadAllocationBitmapRejectsMissingTail(t *testing.T) {
 	defer file.Close()
 
 	meta := page.NewMeta(512)
-	db := &DB{storage: storage{file: file, meta: meta}}
+	db := &DB{main: mainFile{file: file}, meta: meta}
 	if _, err := db.readAllocationBitmap(meta, nil); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("missing allocation page: got %v, want invalid file error", err)
 	}
@@ -356,7 +356,7 @@ func TestAllocationBitmapUsesCommittedWALOnReadOnlyOpen(t *testing.T) {
 	if _, found := db.wal.Lookup(firstAllocationSegmentID); !found {
 		t.Fatal("write did not put the allocation page in the WAL")
 	}
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.closeFiles(); err != nil {
@@ -389,7 +389,7 @@ func TestOpenRejectsDamagedWALAllocationBeforeCheckpoint(t *testing.T) {
 	if _, err := db.wal.Commit(nil, []wal.AllocationRecord{{PageID: firstAllocationSegmentID, Payload: damaged}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.closeFiles(); err != nil {
@@ -488,7 +488,7 @@ func TestDeleteReusesRetiredPageAfterReopen(t *testing.T) {
 				if db.wal.Stats().CommittedRecordCount == 0 {
 					t.Fatal("delete did not leave committed WAL pages for recovery")
 				}
-				if err := db.unmapMainFile(); err != nil {
+				if err := db.main.unmapAll(); err != nil {
 					t.Fatal(err)
 				}
 				if err := db.closeFiles(); err != nil {
@@ -1915,7 +1915,7 @@ func TestNativeNodeSpanBatchParentChanges(t *testing.T) {
 			} else if err != nil || !bytes.Equal(got, updated) {
 				t.Fatalf("relocated leaf through its new parent: %v", err)
 			}
-			view := &DB{storage: storage{meta: prepared.meta, allocation: prepared.allocation.publish()}}
+			view := &DB{meta: prepared.meta, allocation: prepared.allocation.publish()}
 			if err := view.validatePageOwnershipWith(probe.store.decodedNode); err != nil {
 				t.Fatal(err)
 			}
@@ -1973,7 +1973,7 @@ func TestNativeNodeSpanBatchCatalogRootCollapse(t *testing.T) {
 	if _, err := probe.Bucket(remaining); err != nil {
 		t.Fatal(err)
 	}
-	view := &DB{storage: storage{meta: prepared.meta, allocation: prepared.allocation.publish()}}
+	view := &DB{meta: prepared.meta, allocation: prepared.allocation.publish()}
 	if err := view.validatePageOwnershipWith(probe.store.decodedNode); err != nil {
 		t.Fatal(err)
 	}

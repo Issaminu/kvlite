@@ -78,7 +78,7 @@ func (db *DB) backup(path string, copyFile func(io.Writer, io.Reader) (int64, er
 		db.operationMu.Unlock()
 		return err
 	}
-	info, err := db.file.Stat()
+	info, err := db.main.file.Stat()
 	if err != nil {
 		db.operationMu.Unlock()
 		return err
@@ -116,7 +116,7 @@ func (db *DB) backup(path string, copyFile func(io.Writer, io.Reader) (int64, er
 	// The main file stays unchanged until this backup releases activeBackups.
 	// New pages can exist only in the saved WAL images.
 	length := min(info.Size(), size)
-	n, err := copyFile(io.NewOffsetWriter(temp, 0), io.NewSectionReader(db.file, 0, length))
+	n, err := copyFile(io.NewOffsetWriter(temp, 0), io.NewSectionReader(db.main.file, 0, length))
 	if err != nil {
 		return err
 	}

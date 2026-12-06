@@ -47,7 +47,7 @@ func TestCheckpoint_ReturnsFreeTailPagesToOS(t *testing.T) {
 			if err := db.checkpointWAL(); err != nil {
 				t.Fatal(err)
 			}
-			before, err := db.file.Stat()
+			before, err := db.main.file.Stat()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -80,7 +80,7 @@ func TestCheckpoint_ReturnsFreeTailPagesToOS(t *testing.T) {
 			if err := db.checkpointWAL(); err != nil {
 				t.Fatal(err)
 			}
-			after, err := db.file.Stat()
+			after, err := db.main.file.Stat()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -88,7 +88,7 @@ func TestCheckpoint_ReturnsFreeTailPagesToOS(t *testing.T) {
 			if after.Size() >= before.Size() || after.Size() != wantSize {
 				t.Fatalf("file size: before=%d after=%d want=%d", before.Size(), after.Size(), wantSize)
 			}
-			if got := int64(len(db.mappedFile)); got != wantSize {
+			if got := int64(len(db.main.mapping)); got != wantSize {
 				t.Fatalf("mapped size: got %d, want %d", got, wantSize)
 			}
 			if err := db.Close(); err != nil {
@@ -140,7 +140,7 @@ func TestOpen_MapsTheCompleteMainFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := len(db.mappedFile), int(info.Size()); got != want {
+	if got, want := len(db.main.mapping), int(info.Size()); got != want {
 		t.Fatalf("mapped length: got %d, want %d", got, want)
 	}
 }
@@ -156,7 +156,7 @@ func TestCheckpoint_ReplacesTheMappingAfterTheMainFileGrows(t *testing.T) {
 	}
 	defer db.Close()
 
-	before := len(db.mappedFile)
+	before := len(db.main.mapping)
 	if err := db.Update(func(tx *Tx) error {
 		bucket, err := tx.CreateBucket([]byte("bucket"))
 		if err != nil {
@@ -172,14 +172,14 @@ func TestCheckpoint_ReplacesTheMappingAfterTheMainFileGrows(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	info, err := db.file.Stat()
+	info, err := db.main.file.Stat()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(db.mappedFile) <= before {
-		t.Fatalf("mapped length did not grow: before=%d after=%d", before, len(db.mappedFile))
+	if len(db.main.mapping) <= before {
+		t.Fatalf("mapped length did not grow: before=%d after=%d", before, len(db.main.mapping))
 	}
-	if got, want := len(db.mappedFile), int(info.Size()); got != want {
+	if got, want := len(db.main.mapping), int(info.Size()); got != want {
 		t.Fatalf("mapped length after checkpoint: got %d, want %d", got, want)
 	}
 	if value, err := db.Get([]byte("bucket"), []byte{128}); err != nil || len(value) != 256 {
@@ -196,15 +196,15 @@ func TestClose_UnmapsTheMainFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(db.mappedFile) == 0 {
+	if len(db.main.mapping) == 0 {
 		t.Fatal("Open did not map the main file")
 	}
 
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if db.mappedFile != nil {
-		t.Fatalf("mapped bytes remain after Close: %d", len(db.mappedFile))
+	if db.main.mapping != nil {
+		t.Fatalf("mapped bytes remain after Close: %d", len(db.main.mapping))
 	}
 }
 

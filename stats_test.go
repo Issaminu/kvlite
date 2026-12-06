@@ -278,14 +278,14 @@ func TestStatsAutomaticCheckpointFailure(t *testing.T) {
 			db := openStatsDB(t, &Options{Synchronous: mode, CheckpointThresholdBytes: 1})
 			createBucket(t, db, []byte("data"))
 			before := readStats(t, db)
-			writableMain := db.file
+			writableMain := db.main.file
 			readOnlyMain, err := os.Open(db.Path())
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer readOnlyMain.Close()
-			db.file = readOnlyMain
-			defer func() { db.file = writableMain }()
+			db.main.file = readOnlyMain
+			defer func() { db.main.file = writableMain }()
 			if err := db.Put([]byte("data"), []byte("key"), []byte("value")); err != nil {
 				t.Fatalf("checkpoint failure failed the committed write: %v", err)
 			}
@@ -304,7 +304,7 @@ func TestStatsAutomaticCheckpointFailure(t *testing.T) {
 			if failed.CheckpointFailureCount != before.CheckpointFailureCount+2 {
 				t.Fatalf("Close failure count: %+v", failed)
 			}
-			db.file = writableMain
+			db.main.file = writableMain
 			db.operationMu.Lock()
 			err = db.checkpointWAL()
 			db.operationMu.Unlock()

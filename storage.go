@@ -1,124 +1,29 @@
 package kvlite
 
 import (
-	"errors"
 	"fmt"
-	"io"
-	"math"
 
 	"github.com/Issaminu/kvlite/internal/btree"
-	"github.com/Issaminu/kvlite/internal/fileio"
 	"github.com/Issaminu/kvlite/internal/page"
-	"github.com/Issaminu/kvlite/internal/wal"
 )
-
-// storage owns committed node images and their physical storage.
-// Database operations pin this state with operationMu: writers, checkpoints,
-// and remapping wait until all read operations and View callbacks finish.
-type storage struct {
-	activeBackups int           // Protected by operationMu. A backup keeps the main file unchanged.
-	backupsDone   chan struct{} // Closed under operationMu when the last active backup finishes.
-
-	fs               fileio.FS // the file system of the database files; nil for a memory database
-	file             fileio.File
-	meta             *page.Meta
-	memoryNodes      map[page.ID]*btree.MutableNode // A non-nil map owns all committed nodes of a memory database. It never evicts a live node.
-	mappedFile       []byte
-	mainWriteFailure error // A failed main-file write or explicit sync stops later data operations.
-	options          *Options
-	wal              *wal.WAL
-
-	stats      Stats
-	allocation *allocationBitmap
-}
-
-// readMainPages returns count consecutive main-file pages from pageID, through the mapping, or with ReadAt when the mapping does not hold them.
-// Mapped bytes stay valid while the caller holds the database operation lock.
-func (db *storage) readMainPages(pageID page.ID, count int) ([]byte, error) {
-	pageSize := db.meta.PageSize()
-	if pageSize <= 0 || uint64(pageID) > uint64(math.MaxInt64)/uint64(pageSize) {
-		return nil, fmt.Errorf("read page %d offset: %w", pageID, page.ErrInvalid)
-	}
-	offset := int64(pageID) * pageSize
-	size := int64(count) * pageSize
-	if data, ok := db.mappedBytes(offset, size); ok {
-		return data, nil
-	}
-	data := make([]byte, int(size))
-	if err := db.readFileAt(data, offset); err != nil {
-		return nil, err
-	}
-	return data, nil
-}
-
-// mappedBytes returns size bytes of the main-file mapping at offset.
-// It returns false when the mapping does not hold all of those bytes.
-func (db *storage) mappedBytes(offset, size int64) ([]byte, bool) {
-	if offset > int64(len(db.mappedFile)) || size > int64(len(db.mappedFile))-offset {
-		return nil, false
-	}
-	return db.mappedFile[offset : offset+size : offset+size], true
-}
-
-// readFileAt fills data from the main file at offset.
-// A read that ends before data is full returns [io.ErrUnexpectedEOF].
-func (db *storage) readFileAt(data []byte, offset int64) error {
-	n, err := db.file.ReadAt(data, offset)
-	if err != nil {
-		if errors.Is(err, io.EOF) && n > 0 {
-			return io.ErrUnexpectedEOF
-		}
-		return err
-	}
-	if n != len(data) {
-		return io.ErrUnexpectedEOF
-	}
-	return nil
-}
-
-// readNodePages returns the pages of the node at pageID.
-// A node takes one or more consecutive pages, and only the header in its first page gives the count.
-// So it reads the first page, checks that the node is in the file and allocated, and then gets all its pages.
-// Through a mapping, the second step only makes a longer slice. Without one, it is a second read, which can return a different header.
-// The caller checks the header again (see [btree.ReadNodeImage]), so it finds such a change.
-func (db *storage) readNodePages(pageID page.ID) ([]byte, error) {
-	data, err := db.readMainPages(pageID, 1)
-	if err != nil {
-		return nil, err
-	}
-	count, err := btree.EncodedNodePageCount(data, pageID, db.meta.PageSize())
-	if err != nil {
-		return nil, fmt.Errorf("read node %d: %w", pageID, err)
-	}
-	if pageID > db.meta.LastPage() || uint64(count) > uint64(db.meta.LastPage())+1-uint64(pageID) {
-		return nil, ErrInvalid
-	}
-	if !db.allocation.ownsNodePages(pageID, count) {
-		return nil, fmt.Errorf("node %d has free or reserved storage: %w", pageID, ErrInvalid)
-	}
-	if count > 1 {
-		return db.readMainPages(pageID, count)
-	}
-	return data, nil
-}
 
 // nodeReader selects committed storage once for an operation's pinned state.
 // The caller must keep the operation lock for the reader's entire lifetime.
-func (db *storage) nodeReader() btree.NodeReader {
+func (db *DB) nodeReader() btree.NodeReader {
 	if db.memoryNodes != nil {
 		return memoryNodeReader{nodes: db.memoryNodes}
 	}
 	if db.wal.Stats().CommittedRecordCount != 0 {
-		return walNodeReader{store: db}
+		return walNodeReader{db: db}
 	}
-	return fileNodeReader{store: db}
+	return fileNodeReader{db: db}
 }
 
 // checkNode reads a committed node and checks every entry and child reference.
 // Open uses it to reject a damaged catalog root before the first transaction.
 // A main-file page or a recovered WAL image also gets its stored bytes and checksum checked.
 // A memory node or a WAL node from this process has no stored bytes, so only the decoded node is checked.
-func (db *storage) checkNode(id page.ID) (btree.Node, error) {
+func (db *DB) checkNode(id page.ID) (btree.Node, error) {
 	node, err := db.nodeReader().ReadNode(id)
 	if err != nil {
 		return btree.Node{}, err
@@ -132,21 +37,8 @@ func (db *storage) checkNode(id page.ID) (btree.Node, error) {
 // findCommittedEntry searches one committed tree for Get without cursor state.
 // It omits encoded keys because Get needs only the value and flags.
 // The value borrows the node bytes from the reader. They stay valid while the caller holds the operation lock.
-func (db *storage) findCommittedEntry(id page.ID, key []byte) (btree.Entry, bool, error) {
+func (db *DB) findCommittedEntry(id page.ID, key []byte) (btree.Entry, bool, error) {
 	return btree.FindEntry(db.nodeReader(), id, key, false)
-}
-
-// writeFailure returns the WAL or main-file error that stopped this handle, or nil.
-// After that failure, data operations must stop because the saved state is unknown.
-// The caller must hold operationMu.
-func (db *storage) writeFailure() error {
-	if db.mainWriteFailure != nil {
-		return db.mainWriteFailure
-	}
-	if db.wal == nil {
-		return nil
-	}
-	return db.wal.AppendFailure()
 }
 
 // These readers keep the exported tree method off DB's public interface.
@@ -163,77 +55,26 @@ func (reader memoryNodeReader) ReadNode(id page.ID) (btree.Node, error) {
 	return node.ReadOnly(), nil
 }
 
-type fileNodeReader struct{ store *storage }
+type fileNodeReader struct{ db *DB }
 
 func (reader fileNodeReader) ReadNode(id page.ID) (btree.Node, error) {
-	data, err := reader.store.readNodePages(id)
+	db := reader.db
+	data, err := db.main.readNodePages(db.meta, db.allocation, id)
 	if err != nil {
 		return btree.Node{}, err
 	}
-	node, err := btree.ReadNodeImage(data, id, reader.store.meta.PageSize(), false, reader.store.meta.DataPageChecksums())
+	node, err := btree.ReadNodeImage(data, id, db.meta.PageSize(), false, db.meta.DataPageChecksums())
 	if err != nil {
 		return btree.Node{}, fmt.Errorf("read node %d: %w", id, err)
 	}
 	return node, nil
 }
 
-type walNodeReader struct{ store *storage }
+type walNodeReader struct{ db *DB }
 
 func (reader walNodeReader) ReadNode(id page.ID) (btree.Node, error) {
-	if record, ok := reader.store.wal.Lookup(id); ok {
-		return record.ReadNode(reader.store.meta.PageSize())
+	if record, ok := reader.db.wal.Lookup(id); ok {
+		return record.ReadNode(reader.db.meta.PageSize())
 	}
-	return fileNodeReader{store: reader.store}.ReadNode(id)
-}
-
-// cloneNode returns a private copy of one committed node for editing.
-// It also returns the original that a WAL patch compares against.
-// original is nil for a file page without a WAL image, because persistence then writes a complete image.
-// A private copy of an encoded page borrows its unchanged bytes until commit makes the transaction own them.
-func (db *storage) cloneNode(id page.ID) (original, private *btree.MutableNode, err error) {
-	original, logged := db.decodedOriginal(id)
-	keepOriginal := db.memoryNodes != nil || logged
-	if original == nil {
-		view, err := db.nodeReader().ReadNode(id)
-		if err != nil {
-			return nil, nil, err
-		}
-		decoded, err := view.Clone(db.meta.PageSize())
-		if err != nil {
-			return nil, nil, err
-		}
-		if !keepOriginal {
-			// No WAL patch needs the old node, so the decoded copy is the private copy.
-			return nil, decoded, nil
-		}
-		original = decoded
-	}
-	private = original.Clone()
-	if !keepOriginal {
-		original = nil
-	}
-	return original, private, nil
-}
-
-// decodedOriginal returns a decoded committed node that storage already owns, or nil.
-// It checks the memory nodes and the nodes of WAL commits from this process.
-// logged reports whether the WAL holds an image of the page.
-// The caller must not change the returned node.
-func (db *storage) decodedOriginal(id page.ID) (node *btree.MutableNode, logged bool) {
-	if db.memoryNodes != nil {
-		return db.memoryNodes[id], false
-	}
-	record, logged := db.wal.Lookup(id)
-	return record.Node, logged
-}
-
-// persist writes a prepared transaction through the configured storage backend.
-// allocation is nil when the transaction did not change page ownership.
-// The caller publishes its private metadata and nodes only after this succeeds.
-func (db *storage) persist(meta *page.Meta, nodes []wal.NodeRecord, allocationPages []wal.AllocationRecord, encodedMeta []byte, allocation *allocationChanges) (bool, error) {
-	var retired map[page.ID]struct{}
-	if allocation != nil {
-		retired = allocation.walRetiredPages()
-	}
-	return db.wal.Commit(nodes, allocationPages, encodedMeta, retired)
+	return fileNodeReader{db: reader.db}.ReadNode(id)
 }

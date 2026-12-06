@@ -90,7 +90,7 @@ func (db *DB) readAllocationBitmap(meta *page.Meta, records []wal.WALRecord) (*a
 	if err := validateMeta(meta); err != nil {
 		return nil, err
 	}
-	info, err := db.file.Stat()
+	info, err := db.main.file.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +133,7 @@ func (db *DB) readAllocationBitmap(meta *page.Meta, records []wal.WALRecord) (*a
 			}
 			if !overlay {
 				groupData = make([]byte, int64(bitmap.segmentsPerGroup())*meta.PageSize())
-				if err := fileio.ReadFull(io.NewSectionReader(db.file, int64(pageID)*meta.PageSize(), int64(len(groupData))), groupData); err != nil {
+				if err := fileio.ReadFull(io.NewSectionReader(db.main.file, int64(pageID)*meta.PageSize(), int64(len(groupData))), groupData); err != nil {
 					return nil, fmt.Errorf("read allocation group at page %d: %w", pageID, err)
 				}
 			}
@@ -154,7 +154,7 @@ func (db *DB) readAllocationBitmap(meta *page.Meta, records []wal.WALRecord) (*a
 			data = groupData[start:end:end]
 		} else {
 			data = make([]byte, meta.PageSize())
-			err = fileio.ReadFull(io.NewSectionReader(db.file, int64(pageID)*meta.PageSize(), int64(len(data))), data)
+			err = fileio.ReadFull(io.NewSectionReader(db.main.file, int64(pageID)*meta.PageSize(), int64(len(data))), data)
 			if err != nil {
 				return nil, fmt.Errorf("read allocation page %d: %w", pageID, err)
 			}

@@ -14,7 +14,7 @@ import (
 // The file must already hold length bytes.
 // A read-only mapping cannot extend a file.
 // Windows rejects a mapping of an empty file.
-// [DB.mapMainFile] maps the current file length, so it meets these conditions.
+// [mainFile.mapWholeFile] maps the current file length, so it meets these conditions.
 //
 // A mapped view keeps its own reference to the mapping object.
 // This function closes the mapping handle before it returns.

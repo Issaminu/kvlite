@@ -344,10 +344,10 @@ func TestReadNodeAndCheckNodeIgnoreDecodedMainFileCache(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Damage the stored type of the committed node.
-			if _, err := db.file.WriteAt([]byte{99, 0}, int64(id)*db.meta.PageSize()); err != nil {
+			if _, err := db.main.file.WriteAt([]byte{99, 0}, int64(id)*db.meta.PageSize()); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.storage.nodeReader().ReadNode(id); !errors.Is(err, ErrInvalid) {
+			if _, err := db.nodeReader().ReadNode(id); !errors.Is(err, ErrInvalid) {
 				t.Fatalf("ReadNode hid corrupt storage: %v", err)
 			}
 			if _, err := db.checkNode(id); !errors.Is(err, ErrInvalid) {

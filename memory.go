@@ -25,11 +25,9 @@ func OpenMemory() *DB {
 	root := btree.NewLeafNode(meta.Root())
 	options := defaultOptions(meta.PageSize())
 	return &DB{
-		storage: storage{
-			meta:        meta,
-			memoryNodes: map[page.ID]*btree.MutableNode{root.PageID(): root},
-			options:     &options,
-			allocation:  newAllocationBitmap(meta.PageSize()),
-		},
+		meta:        meta,
+		memoryNodes: map[page.ID]*btree.MutableNode{root.PageID(): root},
+		options:     &options,
+		allocation:  newAllocationBitmap(meta.PageSize()),
 	}
 }

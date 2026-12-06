@@ -58,7 +58,7 @@ func (db *DB) readOrCreateWal(fsys fileio.FS, path string, pageSize int64, syncD
 		walFile, err = fsys.OpenFile(walPath, os.O_RDONLY, 0)
 		found = err == nil
 	} else {
-		info, statErr := db.file.Stat()
+		info, statErr := db.main.file.Stat()
 		if statErr != nil {
 			return nil, nil, false, statErr
 		}
@@ -122,7 +122,7 @@ func (db *DB) ingestWalRecords(committed []wal.WALRecord) error {
 	if err != nil {
 		return err
 	}
-	return db.wal.Checkpoint(db.file, targetSize, db.meta.DataPageChecksums())
+	return db.wal.Checkpoint(db.main.file, targetSize, db.meta.DataPageChecksums())
 }
 
 func committedWALRecords(records []wal.WALRecord) []wal.WALRecord {

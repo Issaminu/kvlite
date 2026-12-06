@@ -157,7 +157,7 @@ func TestBackupReadOnlyWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Keep the main file and WAL as they are after a process exit.
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.closeFiles(); err != nil {

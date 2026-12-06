@@ -478,7 +478,7 @@ func TestRecovery_UsesSyncMode(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() {
-				_ = db.unmapMainFile()
+				_ = db.main.unmapAll()
 				_ = db.closeFiles()
 			}()
 			createBucket(t, db, testBucketName)
@@ -519,7 +519,7 @@ func TestRecovery_UsesSyncMode(t *testing.T) {
 				// A failed WAL sync stops this WAL, so a new Open recovers again.
 				db.wal.SetSyncFileForTesting(nil)
 				// On Linux, the mapping keeps the main file and its lock after the descriptor closes.
-				if err := db.unmapMainFile(); err != nil {
+				if err := db.main.unmapAll(); err != nil {
 					t.Fatal(err)
 				}
 				if err := db.closeFiles(); err != nil {
@@ -923,10 +923,10 @@ func TestMixedPatchChainRecoversInReadOnlyAndWritableModes(t *testing.T) {
 	if err := db.wal.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.file.Close(); err != nil {
+	if err := db.main.file.Close(); err != nil {
 		t.Fatal(err)
 	}
 	check := func(db *DB) {
@@ -1018,10 +1018,10 @@ func TestEntryPatchWALRecoversInReadOnlyAndWritableModes(t *testing.T) {
 	if err := db.wal.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.file.Close(); err != nil {
+	if err := db.main.file.Close(); err != nil {
 		t.Fatal(err)
 	}
 	check := func(db *DB) {
@@ -1118,10 +1118,10 @@ func TestEntryPatchWALReplayAfterCheckpointWrite(t *testing.T) {
 	if err := db.wal.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.file.Close(); err != nil {
+	if err := db.main.file.Close(); err != nil {
 		t.Fatal(err)
 	}
 	recovered, err := Open(path, 0600, &Options{Synchronous: SyncNormal})
@@ -1186,10 +1186,10 @@ func TestEntryPatchWALReplayAfterFailedCleanupAndMoreWrites(t *testing.T) {
 	if err := db.wal.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.file.Close(); err != nil {
+	if err := db.main.file.Close(); err != nil {
 		t.Fatal(err)
 	}
 	recovered, err := Open(path, 0600, &Options{Synchronous: SyncNormal})
@@ -1282,7 +1282,7 @@ func TestLoadCommittedIntoOverlay_RejectsInvalidLeafDescriptor(t *testing.T) {
 		},
 		{Header: wal.RecordHeader{Type: wal.RecordTypeCommit, TxID: txID}},
 	}
-	db := &DB{storage: storage{meta: meta, allocation: newAllocationBitmap(4096), wal: wal.New(wal.Config{PageSize: 4096})}}
+	db := &DB{meta: meta, allocation: newAllocationBitmap(4096), wal: wal.New(wal.Config{PageSize: 4096})}
 	committed := committedWALRecords(records)
 
 	if err := db.loadCommittedIntoOverlay(committed); !errors.Is(err, ErrInvalid) {
@@ -1299,10 +1299,10 @@ func closeWithoutCheckpoint(t *testing.T, db *DB) {
 	if err := db.wal.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.file.Close(); err != nil {
+	if err := db.main.file.Close(); err != nil {
 		t.Fatal(err)
 	}
 }

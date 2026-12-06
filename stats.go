@@ -84,7 +84,7 @@ func (db *DB) Stats() (Stats, error) {
 	}
 	if db.wal != nil {
 		stats := db.wal.Stats()
-		info, err := db.file.Stat()
+		info, err := db.main.file.Stat()
 		if err != nil {
 			return Stats{}, err
 		}

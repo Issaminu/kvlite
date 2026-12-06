@@ -24,8 +24,21 @@ const (
 
 // DB is an open handle to a KVLite database in a file or in memory. Create it with [Open] or [OpenMemory]. Its zero value is not usable, and it must not be copied. Its methods accept concurrent calls. Read-only transaction callbacks can run together, but a write callback runs alone. Callers access named buckets through managed transactions or the [DB.Put], [DB.Get], [DB.Delete], and [DB.DeleteBucket] methods.
 type DB struct {
-	path string
-	storage
+	path    string
+	options *Options
+	fs      fileio.FS // the file system of the database files; nil for a memory database
+	main    mainFile  // the main file; it has no file for a memory database
+	wal     *wal.WAL  // nil for a memory database
+
+	// Writers, checkpoints, and maintenance change the fields below while they hold operationMu exclusively.
+	// Read operations hold operationMu shared, so these fields do not change while they run.
+	meta          *page.Meta
+	allocation    *allocationBitmap
+	memoryNodes   map[page.ID]*btree.MutableNode // A non-nil map owns all committed nodes of a memory database. It never evicts a live node.
+	activeBackups int                            // A backup keeps the main file unchanged.
+	backupsDone   chan struct{}                  // Closed when the last active backup finishes.
+	stats         Stats
+
 	operationMu      sync.RWMutex
 	lifecycleMu      sync.RWMutex
 	activeOperations sync.WaitGroup
@@ -41,6 +54,19 @@ func (db *DB) ensureOpen() error {
 		return ErrDatabaseNotOpen
 	}
 	return nil
+}
+
+// writeFailure returns the WAL or main-file error that stopped this handle, or nil.
+// After that failure, data operations must stop because the saved state is unknown.
+// The caller must hold operationMu.
+func (db *DB) writeFailure() error {
+	if db.main.failure != nil {
+		return db.main.failure
+	}
+	if db.wal == nil {
+		return nil
+	}
+	return db.wal.AppendFailure()
 }
 
 func (db *DB) beginOperation() error {
@@ -125,16 +151,14 @@ func open(path string, mode os.FileMode, options *Options, fsys fileio.FS) (*DB,
 	}
 
 	db := &DB{
-		path: path,
-		storage: storage{
-			fs:      fsys,
-			file:    dbFile,
-			options: resolvedOptions,
-		},
+		path:    path,
+		fs:      fsys,
+		main:    mainFile{file: dbFile},
+		options: resolvedOptions,
 	}
 	// The main file descriptor owns the process lock. failOpen and Close release the lock when they close this file.
 	// A file of a simulated test FS has no descriptor and no lock.
-	if osFile, ok := db.file.(*os.File); ok {
+	if osFile, ok := db.main.file.(*os.File); ok {
 		if err := lockDatabaseFile(osFile, db.options.ReadOnly, db.options.LockTimeout); err != nil {
 			return db.failOpen(err)
 		}
@@ -243,7 +267,7 @@ func open(path string, mode os.FileMode, options *Options, fsys fileio.FS) (*DB,
 	if _, err := db.checkNode(db.meta.Root()); err != nil {
 		return db.failOpen(err)
 	}
-	if err := db.mapMainFile(); err != nil {
+	if err := db.main.mapWholeFile(); err != nil {
 		return db.failOpen(err)
 	}
 
@@ -285,7 +309,7 @@ func (db *DB) initializeNewDatabase() error {
 	if err != nil {
 		return err
 	}
-	if err := db.wal.Checkpoint(db.file, size, db.meta.DataPageChecksums()); err != nil {
+	if err := db.wal.Checkpoint(db.main.file, size, db.meta.DataPageChecksums()); err != nil {
 		return fmt.Errorf("checkpoint new database: %w", err)
 	}
 	return nil
@@ -297,14 +321,14 @@ func (db *DB) closeFiles() error {
 		walErr = db.wal.Close()
 	}
 	var dbErr error
-	if db.file != nil {
-		dbErr = db.file.Close()
+	if db.main.file != nil {
+		dbErr = db.main.file.Close()
 	}
 	return errors.Join(walErr, dbErr)
 }
 
 func (db *DB) failOpen(err error) (*DB, error) {
-	mappingErr := db.unmapMainFile()
+	mappingErr := db.main.unmapAll()
 	closeErr := db.closeFiles()
 	if mappingErr != nil || closeErr != nil {
 		if mappingErr != nil {
@@ -344,8 +368,7 @@ func (db *DB) Sync() error {
 		return err
 	}
 	if err := db.syncMainFile(); err != nil {
-		db.mainWriteFailure = fmt.Errorf("%w: %w", ErrDatabaseWriteFailed, err)
-		return db.mainWriteFailure
+		return db.main.stopWrites(err)
 	}
 	return nil
 }
@@ -391,7 +414,7 @@ func (db *DB) close() error {
 	// After a failed WAL or main-file write, the saved state is unknown, so Close must not write more pages.
 	// A retained WAL can be recovered on the next Open.
 	if db.options.ReadOnly || db.writeFailure() != nil {
-		if err := db.unmapMainFile(); err != nil {
+		if err := db.main.unmapAll(); err != nil {
 			return err
 		}
 		if err := db.closeFiles(); err != nil {
@@ -410,7 +433,7 @@ func (db *DB) close() error {
 			return err
 		}
 	}
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		return err
 	}
 	if db.wal != nil {
@@ -418,7 +441,7 @@ func (db *DB) close() error {
 			return err
 		}
 	}
-	if err := db.file.Close(); err != nil {
+	if err := db.main.file.Close(); err != nil {
 		return err
 	}
 	return nil
@@ -427,7 +450,7 @@ func (db *DB) close() error {
 // syncMainFile syncs the main file and its directory.
 // The caller holds operationMu and handles failures according to its operation.
 func (db *DB) syncMainFile() error {
-	if err := fileio.SyncData(db.file); err != nil {
+	if err := fileio.SyncData(db.main.file); err != nil {
 		return fmt.Errorf("sync database file: %w", err)
 	}
 	// Persist the current names so a removed older WAL cannot return after a power failure.
@@ -621,7 +644,7 @@ func (db *DB) GetBatch(bucketName []byte, keys [][]byte) ([][]byte, error) {
 // hasMeta reports whether the main file holds data.
 // A Stat error is not an empty file: Open would then write a new database over the old one.
 func (db *DB) hasMeta() (bool, error) {
-	fi, err := db.file.Stat()
+	fi, err := db.main.file.Stat()
 	if err != nil {
 		return false, err
 	}
@@ -634,7 +657,7 @@ var errMetaRead = errors.New("read metadata page")
 
 func (db *DB) readMetaAt(offset int64) (*page.Meta, error) {
 	data := make([]byte, page.MetaSize)
-	reader := io.NewSectionReader(db.file, offset, page.MetaSize)
+	reader := io.NewSectionReader(db.main.file, offset, page.MetaSize)
 	if err := fileio.ReadFull(reader, data); err != nil {
 		// A short file has no metadata page at offset.
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {

@@ -128,7 +128,7 @@ func TestContinuedMainFileReads(t *testing.T) {
 				}
 			}
 			if !mapped {
-				if err := db.unmapMainFile(); err != nil {
+				if err := db.main.unmapAll(); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -377,7 +377,7 @@ func TestMakeWALCommitData_EncodesChangedMetadata(t *testing.T) {
 func TestWriteTx_PreservesOriginalNodeAcrossWriteBatchCallbacks(t *testing.T) {
 	meta := page.NewMeta(4096)
 	root := btree.NewLeafNode(meta.Root())
-	db := &DB{storage: storage{meta: meta, memoryNodes: map[page.ID]*btree.MutableNode{root.PageID(): root}}}
+	db := &DB{meta: meta, memoryNodes: map[page.ID]*btree.MutableNode{root.PageID(): root}}
 	base := btree.NewLeafNode(10)
 	if err := base.InsertEntry(btree.NewEntry(0, []byte("key"), []byte("old"))); err != nil {
 		t.Fatal(err)
@@ -443,7 +443,7 @@ func TestOpen_RecoversBytePatch(t *testing.T) {
 	if !foundPatch {
 		t.Fatal("update did not write a byte patch")
 	}
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.closeFiles(); err != nil {
@@ -2356,7 +2356,7 @@ func TestOpen_NewDatabaseUsesOperatingSystemPageSize(t *testing.T) {
 		t.Fatalf("new database file size: got %d, want %d pages of %d bytes", got, pageCount, pageSize)
 	}
 	data := make([]byte, pageSize)
-	if _, err := db.file.ReadAt(data, int64(firstAllocationSegmentID)*pageSize); err != nil {
+	if _, err := db.main.file.ReadAt(data, int64(firstAllocationSegmentID)*pageSize); err != nil {
 		t.Fatal(err)
 	}
 	segment, err := decodeAllocationSegment(data, pageSize, firstAllocationSegmentID)
@@ -3907,13 +3907,13 @@ func TestReadNode_DoesNotChangeMainFileOffset(t *testing.T) {
 		t.Fatal(err)
 	}
 	const offset int64 = 7
-	if _, err := db.file.(*os.File).Seek(offset, io.SeekStart); err != nil {
+	if _, err := db.main.file.(*os.File).Seek(offset, io.SeekStart); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.committedNode(db.meta.Root()); err != nil {
 		t.Fatal(err)
 	}
-	got, err := db.file.(*os.File).Seek(0, io.SeekCurrent)
+	got, err := db.main.file.(*os.File).Seek(0, io.SeekCurrent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3931,13 +3931,13 @@ func TestReadValidMainMeta_DoesNotChangeMainFileOffset(t *testing.T) {
 	defer db.Close()
 
 	const offset int64 = 7
-	if _, err := db.file.(*os.File).Seek(offset, io.SeekStart); err != nil {
+	if _, err := db.main.file.(*os.File).Seek(offset, io.SeekStart); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := db.readValidMainMeta(); err != nil {
 		t.Fatal(err)
 	}
-	got, err := db.file.(*os.File).Seek(0, io.SeekCurrent)
+	got, err := db.main.file.(*os.File).Seek(0, io.SeekCurrent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3958,13 +3958,13 @@ func TestCheckpoint_DoesNotChangeMainFileOffset(t *testing.T) {
 		t.Fatal(err)
 	}
 	const offset int64 = 7
-	if _, err := db.file.(*os.File).Seek(offset, io.SeekStart); err != nil {
+	if _, err := db.main.file.(*os.File).Seek(offset, io.SeekStart); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.checkpointWAL(); err != nil {
 		t.Fatal(err)
 	}
-	got, err := db.file.(*os.File).Seek(0, io.SeekCurrent)
+	got, err := db.main.file.(*os.File).Seek(0, io.SeekCurrent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -6430,7 +6430,7 @@ func TestUpdate_FailedCheckpointDoesNotLeakOverlayData(t *testing.T) {
 	// Simulate the main file failing right when the checkpoint tries to write to
 	// it. wal.file (used for the WAL write itself) stays open, so the write
 	// succeeds and wal.overlay gets updated before the checkpoint step fails.
-	if err := db.file.Close(); err != nil {
+	if err := db.main.file.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -6467,7 +6467,7 @@ func TestPut_FailedCheckpointDoesNotChangeReadableValue(t *testing.T) {
 	}
 
 	db.wal.SetCheckpointThresholdBytes(db.wal.Stats().BytesSinceCheckpoint + 1)
-	if err := db.file.Close(); err != nil {
+	if err := db.main.file.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -6483,7 +6483,7 @@ func TestPut_FailedCheckpointDoesNotChangeReadableValue(t *testing.T) {
 		t.Fatalf("committed Put returned %q, want %q", got, "new")
 	}
 
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.wal.Close(); err != nil {
@@ -6531,7 +6531,7 @@ func TestAudit_TwoWritableHandlesDoNotLoseCommittedData(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = second.Close()
-	_ = second.file.Close()
+	_ = second.main.file.Close()
 
 	reopened, err := openDB(path)
 	if err != nil {
@@ -6614,7 +6614,7 @@ func TestAudit_MidWALChecksumFailureStopsRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = db.wal.Close()
-	_ = db.file.Close()
+	_ = db.main.file.Close()
 
 	if len(walBytes) < wal.HeaderSize {
 		t.Fatalf("WAL is too small: %d bytes", len(walBytes))
@@ -6670,7 +6670,7 @@ func TestAudit_FinalWALChecksumFailureDiscardsTransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = db.wal.Close()
-	_ = db.file.Close()
+	_ = db.main.file.Close()
 
 	if len(walBytes) == 0 {
 		t.Fatal("WAL is empty")
@@ -7718,7 +7718,7 @@ func TestAudit_CommittedWALSurvivesCheckpointFailure(t *testing.T) {
 	if err := db.checkpointWAL(); err != nil {
 		t.Fatal(err)
 	}
-	mainFile := db.file
+	mainFile := db.main.file
 	writeErr := errors.New("injected main-file write failure")
 	db.wal.SetCheckpointThresholdBytes(1)
 	err = db.Update(func(tx *Tx) error {
@@ -7726,7 +7726,7 @@ func TestAudit_CommittedWALSurvivesCheckpointFailure(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		db.file = &directWriteGuard{File: mainFile, err: writeErr}
+		db.main.file = &directWriteGuard{File: mainFile, err: writeErr}
 		return bucket.Put([]byte("key"), []byte("new"))
 	})
 	if err != nil {
@@ -7738,7 +7738,7 @@ func TestAudit_CommittedWALSurvivesCheckpointFailure(t *testing.T) {
 	if got, err := db.Get(testBucketName, []byte("key")); err != nil || !bytes.Equal(got, []byte("new")) {
 		t.Fatalf("committed overlay value: got %q, err %v", got, err)
 	}
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.closeFiles(); err != nil {
@@ -8142,7 +8142,7 @@ func TestAudit_CheckpointFailureRetriesOnNextCommit(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if err := db.file.Close(); err != nil {
+		if err := db.main.file.Close(); err != nil {
 			return err
 		}
 		return bucket.Put([]byte("first"), []byte("one"))
@@ -8163,7 +8163,7 @@ func TestAudit_CheckpointFailureRetriesOnNextCommit(t *testing.T) {
 		t.Fatal("failed checkpoint did not retain the committed WAL")
 	}
 
-	db.file, err = os.OpenFile(path, os.O_RDWR, 0600)
+	db.main.file, err = os.OpenFile(path, os.O_RDWR, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -8215,11 +8215,11 @@ func TestAudit_ValidWALRecoversDamagedMainMeta(t *testing.T) {
 	if err := db.Put(testBucketName, []byte("key"), []byte("value")); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	_ = db.wal.Close()
-	_ = db.file.Close()
+	_ = db.main.file.Close()
 
 	mainBytes, err := os.ReadFile(path)
 	if err != nil {
@@ -8329,11 +8329,11 @@ func TestAudit_CommitMarkerMustMatchRecordTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	_ = db.wal.Close()
-	_ = db.file.Close()
+	_ = db.main.file.Close()
 
 	commitMarkerSize := wal.HeaderSize + wal.ChecksumSize
 	if len(firstWAL) <= commitMarkerSize || len(secondWAL) <= commitMarkerSize {
@@ -8385,7 +8385,7 @@ func TestAudit_RecoveryFailureKeepsCommittedWAL(t *testing.T) {
 	committed := committedWALRecords(records)
 
 	db.wal.ClearCommittedRecordsForTesting()
-	if err := db.file.Close(); err != nil {
+	if err := db.main.file.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.ingestWalRecords(committed); err == nil {
@@ -9017,7 +9017,7 @@ func TestReadNode_ContinuedWALRecordUsesCommittedNode(t *testing.T) {
 	if !ok || record.Node == nil || record.Payload != nil {
 		t.Fatalf("leaf %d WAL record: found %t, decoded %t; want a committed node", leafPageID, ok, record.Node != nil)
 	}
-	reader := db.storage.nodeReader()
+	reader := db.nodeReader()
 	var node btree.Node
 	allocations := testing.AllocsPerRun(10, func() {
 		node, err = reader.ReadNode(leafPageID)
@@ -9461,11 +9461,11 @@ func TestDeleteBucket_ContinuedReadFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	var original [1]byte
-	if _, err := db.file.ReadAt(original[:], offset); err != nil {
+	if _, err := db.main.file.ReadAt(original[:], offset); err != nil {
 		t.Fatal(err)
 	}
 	damaged := []byte{original[0] ^ 1}
-	if _, err := db.file.WriteAt(damaged, offset); err != nil {
+	if _, err := db.main.file.WriteAt(damaged, offset); err != nil {
 		t.Fatal(err)
 	}
 	allocated, retired := db.allocation.allocatedPageCount(), db.stats.PagesRetired
@@ -9483,7 +9483,7 @@ func TestDeleteBucket_ContinuedReadFailure(t *testing.T) {
 	if db.allocation.allocatedPageCount() != allocated || db.stats.PagesRetired != retired {
 		t.Fatal("read failure retired pages")
 	}
-	if _, err := db.file.WriteAt(original[:], offset); err != nil {
+	if _, err := db.main.file.WriteAt(original[:], offset); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.validatePageOwnership(); err != nil {
@@ -9640,7 +9640,7 @@ func TestDelete_CompactPrivateLeafRollback(t *testing.T) {
 func TestDeleteLeafEntries_PreservesWriteBatchImages(t *testing.T) {
 	meta := page.NewMeta(4096)
 	root := btree.NewLeafNode(meta.Root())
-	db := &DB{storage: storage{meta: meta, memoryNodes: map[page.ID]*btree.MutableNode{root.PageID(): root}}}
+	db := &DB{meta: meta, memoryNodes: map[page.ID]*btree.MutableNode{root.PageID(): root}}
 	base := btree.NewLeafNode(10)
 	for _, key := range []string{"a", "b", "c", "d", "e", "f"} {
 		if err := base.InsertEntry(btree.NewEntry(0, []byte(key), []byte(key))); err != nil {
@@ -9672,7 +9672,7 @@ func TestDeleteLeafEntries_PreservesWriteBatchImages(t *testing.T) {
 
 func TestRecoveryWholeNodePatchChain(t *testing.T) {
 	const pageSize = 4096
-	db := &DB{storage: storage{meta: page.NewMeta(pageSize)}}
+	db := &DB{meta: page.NewMeta(pageSize)}
 	base := btree.NewLeafNode(20)
 	value := bytes.Repeat([]byte{'a'}, 3*pageSize)
 	if err := base.InsertEntry(btree.NewEntry(0, []byte("key"), value)); err != nil {
@@ -9786,7 +9786,7 @@ func TestRecoveryWholeNodeSpanReuseAndBounds(t *testing.T) {
 				}
 				records = append(records, wal.WALRecord{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: old.PageID(), TxID: txid}, Payload: btree.EncodeWALNode(old)})
 			}
-			db := &DB{storage: storage{meta: meta, allocation: allocation}}
+			db := &DB{meta: meta, allocation: allocation}
 			got, err := db.materializeWALPages(records)
 			if fault == "stale-head" {
 				if err != nil || len(got) != 1 || got[0].Header.PageID != head {
@@ -9939,11 +9939,11 @@ func TestMainSpanReadChecksReturnedHeader(t *testing.T) {
 			if !root.IsLeaf() || root.StoragePageCount() <= 2 {
 				t.Fatal("fixture has no large leaf")
 			}
-			if err := db.unmapMainFile(); err != nil {
+			if err := db.main.unmapAll(); err != nil {
 				t.Fatal(err)
 			}
-			file := &changedSpanHeaderFile{File: db.file, offset: int64(root.PageID()) * db.meta.PageSize(), pageSize: db.meta.PageSize()}
-			db.file = file
+			file := &changedSpanHeaderFile{File: db.main.file, offset: int64(root.PageID()) * db.meta.PageSize(), pageSize: db.meta.PageSize()}
+			db.main.file = file
 			changes := []struct {
 				name  string
 				apply func([]byte)
@@ -10007,10 +10007,10 @@ func TestMainSpanReadRejectsShortBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		t.Fatal(err)
 	}
-	info, err := db.file.Stat()
+	info, err := db.main.file.Stat()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -10496,7 +10496,7 @@ func TestPutContinuedReplacementRecoversCompleteFirstImage(t *testing.T) {
 		t.Fatalf("first-image pages: got %d, want %d", pageRecords, wantPages)
 	}
 	// Close only the handles. Keep the WAL and skip checkpoint, as a process stop does.
-	if err := db.unmapMainFile(); err != nil {
+	if err := db.main.unmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.closeFiles(); err != nil {
@@ -10836,7 +10836,7 @@ func TestNeighborInsertWALRecovery(t *testing.T) {
 					t.Fatal("neighbor insert wrote an unchanged leaf image")
 				}
 				// Leave the committed WAL in place, without a checkpoint.
-				if err := db.unmapMainFile(); err != nil {
+				if err := db.main.unmapAll(); err != nil {
 					t.Fatal(err)
 				}
 				if err := db.closeFiles(); err != nil {
@@ -11491,7 +11491,7 @@ func TestSyncNativeWALWrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Close only the descriptors, leaving the durable WAL available for recovery.
-			if err := db.unmapMainFile(); err != nil {
+			if err := db.main.unmapAll(); err != nil {
 				t.Fatal(err)
 			}
 			if err := db.closeFiles(); err != nil {
@@ -12297,15 +12297,15 @@ func TestCloseWaitsForBlockedGet(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			if err := db.unmapMainFile(); err != nil {
+			if err := db.main.unmapAll(); err != nil {
 				t.Fatal(err)
 			}
 			readStarted := make(chan struct{})
 			releaseRead := make(chan struct{})
 			var release, block sync.Once
 			defer release.Do(func() { close(releaseRead) })
-			db.file = &changedSpanHeaderFile{
-				File: db.file, offset: int64(root) * db.meta.PageSize(), pageSize: db.meta.PageSize(),
+			db.main.file = &changedSpanHeaderFile{
+				File: db.main.file, offset: int64(root) * db.meta.PageSize(), pageSize: db.meta.PageSize(),
 				change: func([]byte) { block.Do(func() { close(readStarted); <-releaseRead }) },
 			}
 			getDone := make(chan error, 1)
@@ -12775,7 +12775,7 @@ func separatorFileKeys(kind string, count int) [][]byte {
 }
 
 func (db *DB) lookupCommittedPage(id page.ID, key []byte, includeKey bool) (btree.Entry, bool, page.ID, error) {
-	node, err := db.storage.nodeReader().ReadNode(id)
+	node, err := db.nodeReader().ReadNode(id)
 	if err != nil {
 		return btree.Entry{}, false, 0, err
 	}

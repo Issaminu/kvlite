@@ -51,7 +51,7 @@ func (db *DB) Checkpoint() error {
 // The checkpoint refreshes the mapping before another operation can read it.
 //
 // The caller must hold the exclusive database operation lock.
-func (db *storage) checkpointWAL() (err error) {
+func (db *DB) checkpointWAL() (err error) {
 	if db.activeBackups > 0 {
 		return nil
 	}
@@ -71,18 +71,18 @@ func (db *storage) checkpointWAL() (err error) {
 		return err
 	}
 	// A mapping past the new end could become invalid after truncate.
-	if int64(len(db.mappedFile)) > targetSize {
-		if err := db.unmapMainFile(); err != nil {
+	if int64(len(db.main.mapping)) > targetSize {
+		if err := db.main.unmapAll(); err != nil {
 			return err
 		}
 	}
-	checkpointErr := db.wal.Checkpoint(db.file, targetSize, db.meta.DataPageChecksums())
-	mapErr := db.refreshMainFileMapping()
+	checkpointErr := db.wal.Checkpoint(db.main.file, targetSize, db.meta.DataPageChecksums())
+	mapErr := db.main.refreshMapping()
 	return errors.Join(checkpointErr, mapErr)
 }
 
 // logicalFileSize is the byte length through the last allocated page.
-func (db *storage) logicalFileSize() (int64, error) {
+func (db *DB) logicalFileSize() (int64, error) {
 	return fileSizeForMeta(db.meta)
 }
 

@@ -268,3 +268,44 @@ func (tx *Tx) repairMovedNodes(moved map[page.ID]page.ID) error {
 	}
 	return nil
 }
+
+// cloneNode returns a private copy of one committed node for editing.
+// It also returns the original that a WAL patch compares against.
+// original is nil for a file page without a WAL image, because persistence then writes a complete image.
+// A private copy of an encoded page borrows its unchanged bytes until commit makes the transaction own them.
+func (db *DB) cloneNode(id page.ID) (original, private *btree.MutableNode, err error) {
+	original, logged := db.decodedOriginal(id)
+	keepOriginal := db.memoryNodes != nil || logged
+	if original == nil {
+		view, err := db.nodeReader().ReadNode(id)
+		if err != nil {
+			return nil, nil, err
+		}
+		decoded, err := view.Clone(db.meta.PageSize())
+		if err != nil {
+			return nil, nil, err
+		}
+		if !keepOriginal {
+			// No WAL patch needs the old node, so the decoded copy is the private copy.
+			return nil, decoded, nil
+		}
+		original = decoded
+	}
+	private = original.Clone()
+	if !keepOriginal {
+		original = nil
+	}
+	return original, private, nil
+}
+
+// decodedOriginal returns a decoded committed node that the database already owns, or nil.
+// It checks the memory nodes and the nodes of WAL commits from this process.
+// logged reports whether the WAL holds an image of the page.
+// The caller must not change the returned node.
+func (db *DB) decodedOriginal(id page.ID) (node *btree.MutableNode, logged bool) {
+	if db.memoryNodes != nil {
+		return db.memoryNodes[id], false
+	}
+	record, logged := db.wal.Lookup(id)
+	return record.Node, logged
+}

@@ -1,82 +1,11 @@
 package kvlite
 
 import (
-	"errors"
 	"math"
 	"os"
 
 	"github.com/Issaminu/kvlite/internal/fileio"
 )
-
-// mapMainFile maps the main file for reads.
-// File reads remain available if mapping fails.
-// A file of a test FS is mapped only when it implements [fileio.Mapper]. Otherwise its reads use ReadAt.
-func (db *storage) mapMainFile() error {
-	mapper, isMapper := db.file.(fileio.Mapper)
-	osFile, isOSFile := db.file.(*os.File)
-	if !isMapper && !isOSFile {
-		return nil
-	}
-	info, err := db.file.Stat()
-	if err != nil {
-		return err
-	}
-	if info.Size() == 0 || info.Size() > int64(math.MaxInt) {
-		return nil
-	}
-
-	var data []byte
-	if isMapper {
-		data, err = mapper.Map(int(info.Size()))
-	} else {
-		data, err = systemMapMainFile(osFile, int(info.Size()), false)
-	}
-	if err != nil {
-		return nil
-	}
-	db.mappedFile = data
-	return nil
-}
-
-// unmapMainFile releases the mapped bytes after all readers stop.
-func (db *storage) unmapMainFile() error {
-	if len(db.mappedFile) == 0 {
-		db.mappedFile = nil
-		return nil
-	}
-	var err error
-	if mapper, ok := db.file.(fileio.Mapper); ok {
-		err = mapper.Unmap(db.mappedFile)
-	} else {
-		err = systemUnmapMainFile(db.mappedFile)
-	}
-	if err != nil {
-		return err
-	}
-	db.mappedFile = nil
-	return nil
-}
-
-// refreshMainFileMapping replaces a mapping that cannot represent the current main file.
-func (db *storage) refreshMainFileMapping() error {
-	followsWrites := db.mainFileMappingFollowsWrites()
-	info, err := db.file.Stat()
-	if err != nil {
-		// A mapping that does not show later writes can hold old file bytes after a write.
-		// Remove it, so reads use the file until the next refresh.
-		if !followsWrites {
-			err = errors.Join(err, db.unmapMainFile())
-		}
-		return err
-	}
-	if followsWrites && int64(len(db.mappedFile)) == info.Size() {
-		return nil
-	}
-	if err := db.unmapMainFile(); err != nil {
-		return err
-	}
-	return db.mapMainFile()
-}
 
 // mappingReservationChunkSize is the address-space reservation step. It does not extend the file.
 const mappingReservationChunkSize = 1 << 30
@@ -102,13 +31,6 @@ func mapDirectFileRegion(file *os.File, length int, mapFile func(*os.File, int, 
 	return data[:length:length], data, nil
 }
 
-func (db *storage) mainFileMappingFollowsWrites() bool {
-	if mapper, ok := db.file.(fileio.Mapper); ok {
-		return mapper.MappingFollowsWrites()
-	}
-	return systemMappingFollowsWrites
-}
-
 const (
 	// mappedWALWriteLimit applies to a complete encoded transaction buffer.
 	// Larger buffers use ordinary writes, which avoid the cost of large mapped copies.
@@ -128,6 +50,13 @@ func mapWALWrites(file fileio.File) fileio.File {
 }
 
 // mappedWALFile copies small appends into shared file bytes.
+// The mapping makes WAL appends cheaper; it does not serve reads.
+// Only recovery reads the WAL file, and it uses ordinary file reads.
+// Each commit appends its records to the WAL.
+// WriteAt enters the kernel for each commit, and that call can cost more than a complete small commit.
+// A copy into the mapping enters the kernel only on the first write to each new page.
+// After the copy, the bytes are in the OS page cache, the same as after WriteAt.
+// A process crash therefore loses no commit, and a sync of the file makes the bytes durable.
 // The WAL owns record boundaries, append offsets, and storage synchronization.
 // Stat and ReadAt still expose the whole file, including unused allocated space.
 // Calls must be serialized. Truncate and Close release the complete mapping first.

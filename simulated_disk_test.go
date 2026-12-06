@@ -207,7 +207,7 @@ func (file *statFailFile) Stat() (os.FileInfo, error) {
 
 // On Windows a mapping does not show later writes, so a checkpoint must map the main file again.
 // If that fails after the checkpoint cleared the WAL, reads must not use the old mapping.
-// Blackout found this: a Stat error in refreshMainFileMapping kept the old mapping, and the page walk read old pages.
+// Blackout found this: a Stat error in mainFile.refreshMapping kept the old mapping, and the page walk read old pages.
 func TestSimulatedDisk_FailedRemapDropsStaleMapping(t *testing.T) {
 	skipUnlessBlackout(t)
 	fsys := &statFailFS{FS: disk.New(1, disk.Config{StaleMappings: true})}

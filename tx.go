@@ -37,7 +37,7 @@ func newTx(db *DB, readOnly bool) *Tx {
 	tx := &Tx{db: db, meta: db.meta, readOnly: true}
 	tx.store = txTreeStore{
 		tx:        tx,
-		committed: db.storage.nodeReader(),
+		committed: db.nodeReader(),
 	}
 	tx.tree = *btree.NewTree(&tx.store)
 	return tx
@@ -46,7 +46,7 @@ func newTx(db *DB, readOnly bool) *Tx {
 // newWriteTx starts one private write transaction from the committed state or earlier callbacks in the same write batch.
 func newWriteTx(db *DB, state writeBatchState) *Tx {
 	tx := &Tx{db: db, meta: state.meta, allocation: state.allocation}
-	tx.store = txTreeStore{tx: tx, committed: db.storage.nodeReader(), baseDirty: state.dirty, dirty: make(map[page.ID]dirtyNode)}
+	tx.store = txTreeStore{tx: tx, committed: db.nodeReader(), baseDirty: state.dirty, dirty: make(map[page.ID]dirtyNode)}
 	tx.tree = state.tree.Fork(&tx.store)
 	tx.tree.SkipIdenticalPuts = db.memoryNodes != nil || (db.options != nil && db.options.Synchronous != SyncFull)
 	return tx
@@ -56,7 +56,7 @@ func newWriteTx(db *DB, state writeBatchState) *Tx {
 // The state's changes become this transaction's own changes.
 func newCommitTx(db *DB, state writeBatchState) *Tx {
 	tx := &Tx{db: db, meta: state.meta, allocation: state.allocation, allocationOwned: state.allocation != nil, metaDirty: state.metaDirty}
-	tx.store = txTreeStore{tx: tx, committed: db.storage.nodeReader(), dirty: state.dirty}
+	tx.store = txTreeStore{tx: tx, committed: db.nodeReader(), dirty: state.dirty}
 	tx.tree = state.tree.Fork(&tx.store)
 	return tx
 }
@@ -159,7 +159,7 @@ func (tx *Tx) commit() (bool, error) {
 			return false, nil
 		}
 		var err error
-		needsCheckpoint, err = db.persist(tx.meta, nodes, allocationPages, encodedMeta, allocation)
+		needsCheckpoint, err = db.persist(nodes, allocationPages, encodedMeta, allocation)
 		if err != nil {
 			return false, err
 		}
@@ -289,4 +289,15 @@ func (tx *Tx) putCatalogEntry(entry btree.Entry) error {
 		tx.metaDirty = true
 	}
 	return nil
+}
+
+// persist writes a prepared transaction to the WAL.
+// allocation is nil when the transaction did not change page ownership.
+// The caller publishes its private metadata and nodes only after this succeeds.
+func (db *DB) persist(nodes []wal.NodeRecord, allocationPages []wal.AllocationRecord, encodedMeta []byte, allocation *allocationChanges) (bool, error) {
+	var retired map[page.ID]struct{}
+	if allocation != nil {
+		retired = allocation.walRetiredPages()
+	}
+	return db.wal.Commit(nodes, allocationPages, encodedMeta, retired)
 }

@@ -95,8 +95,8 @@ func BlackoutAbandon(db *DB) {
 	db.stopWriteBatcherAndWait()
 	db.operationMu.Lock()
 	// After a simulated restart the mapping is already gone, so an error is expected.
-	_ = db.unmapMainFile()
-	db.mappedFile = nil
+	_ = db.main.unmapAll()
+	db.main.mapping = nil
 	db.operationMu.Unlock()
 }
 
@@ -146,4 +146,10 @@ func BlackoutDataPageChecksums(db *DB) bool {
 	db.operationMu.RLock()
 	defer db.operationMu.RUnlock()
 	return db.meta.DataPageChecksums()
+}
+
+// readNodePages returns the pages of one node in the main file, through the current mapping, in the newest committed state.
+// Tests call it while no write runs, so the mapped bytes stay valid.
+func (db *DB) readNodePages(pageID page.ID) ([]byte, error) {
+	return db.main.readNodePages(db.meta, db.allocation, pageID)
 }
