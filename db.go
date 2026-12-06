@@ -18,9 +18,8 @@ import (
 )
 
 const (
-	MaxKeySize              = btree.MaxKeySize   // MaxKeySize is the largest key length in bytes. A longer key returns ErrKeyTooLarge.
-	MaxValueSize            = btree.MaxValueSize // MaxValueSize is the largest value length in bytes. A longer value returns ErrValueTooLarge.
-	maxCachedWriteNodePages = 1024
+	MaxKeySize   = btree.MaxKeySize   // MaxKeySize is the largest key length in bytes. A longer key returns ErrKeyTooLarge.
+	MaxValueSize = btree.MaxValueSize // MaxValueSize is the largest value length in bytes. A longer value returns ErrValueTooLarge.
 )
 
 // DB is an open handle to a KVLite database in a file or in memory. Create it with [Open] or [OpenMemory]. Its zero value is not usable, and it must not be copied. Its methods accept concurrent calls. Read-only transaction callbacks can run together, but a write callback runs alone. Callers access named buckets through managed transactions or the [DB.Put], [DB.Get], [DB.Delete], and [DB.DeleteBucket] methods.
@@ -128,10 +127,9 @@ func open(path string, mode os.FileMode, options *Options, fsys fileio.FS) (*DB,
 	db := &DB{
 		path: path,
 		storage: storage{
-			fs:         fsys,
-			file:       dbFile,
-			options:    resolvedOptions,
-			writeNodes: make(map[page.ID]*writeNodeCacheEntry),
+			fs:      fsys,
+			file:    dbFile,
+			options: resolvedOptions,
 		},
 	}
 	// The main file descriptor owns the process lock. failOpen and Close release the lock when they close this file.
@@ -764,7 +762,6 @@ func (tx *Tx) putManaged(bucketName, key, value []byte) error {
 		return err
 	}
 	if tx.db.memoryNodes == nil && int64(len(value)) > tx.meta.PageSize() {
-		tx.borrowedValue = true
 		return bucket.putBucketEntry(btree.NewEntryBorrowingValue(key, value))
 	}
 	return bucket.Put(key, value)

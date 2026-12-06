@@ -1093,12 +1093,6 @@ func TestCursorEncodedReadsDoNotPopulateNodeCaches(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				// Start with empty decoded caches so traversal must use the persisted images.
-				db.operationMu.Lock()
-				db.writeNodes = make(map[page.ID]*writeNodeCacheEntry)
-				db.writeNodeSlots = nil
-				db.nextWriteNodeSlot = 0
-				db.operationMu.Unlock()
 				if err := db.View(func(tx *Tx) error {
 					bucket, err := tx.Bucket(testBucketName)
 					if err != nil {
@@ -1113,7 +1107,6 @@ func TestCursorEncodedReadsDoNotPopulateNodeCaches(t *testing.T) {
 							t.Fatal("fixture did not recover an encoded WAL bucket root")
 						}
 					}
-					before := len(db.writeNodes)
 					cursor, err := bucket.Cursor()
 					if err != nil {
 						return err
@@ -1143,8 +1136,8 @@ func TestCursorEncodedReadsDoNotPopulateNodeCaches(t *testing.T) {
 					if err != nil || string(key) != "key-0501" {
 						t.Fatalf("lower bound: %q %v", key, err)
 					}
-					if len(db.writeNodes) != before || len(tx.store.dirty) != 0 {
-						t.Fatal("cursor populated a decoded-node cache")
+					if len(tx.store.dirty) != 0 {
+						t.Fatal("cursor populated private nodes")
 					}
 					return nil
 				}); err != nil {

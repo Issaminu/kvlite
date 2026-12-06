@@ -5,20 +5,12 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"sync"
-	"sync/atomic"
 
 	"github.com/Issaminu/kvlite/internal/btree"
 	"github.com/Issaminu/kvlite/internal/fileio"
 	"github.com/Issaminu/kvlite/internal/page"
 	"github.com/Issaminu/kvlite/internal/wal"
 )
-
-type writeNodeCacheEntry struct {
-	node *btree.MutableNode // Nil means the decoded image was invalidated.
-	// referenced is the CLOCK bit. Read-only lookups set it while they hold only the read lock of writeNodesMu, so it is atomic.
-	referenced atomic.Bool
-}
 
 // storage owns committed node images and their physical storage.
 // Database operations pin this state with operationMu: writers, checkpoints,
@@ -27,18 +19,14 @@ type storage struct {
 	activeBackups int           // Protected by operationMu. A backup keeps the main file unchanged.
 	backupsDone   chan struct{} // Closed under operationMu when the last active backup finishes.
 
-	fs                fileio.FS // the file system of the database files; nil for a memory database
-	file              fileio.File
-	meta              *page.Meta
-	memoryNodes       map[page.ID]*btree.MutableNode   // A non-nil map owns all committed nodes of a memory database. It never evicts a live node.
-	writeNodes        map[page.ID]*writeNodeCacheEntry // Each committed node refers only to stable heap bytes that later write clones can share.
-	writeNodesMu      sync.RWMutex                     // Protects cache access by concurrent readers. Writers already hold operationMu exclusively.
-	writeNodeSlots    []page.ID
-	nextWriteNodeSlot int
-	mappedFile        []byte
-	mainWriteFailure  error // A failed main-file write or explicit sync stops later data operations.
-	options           *Options
-	wal               *wal.WAL
+	fs               fileio.FS // the file system of the database files; nil for a memory database
+	file             fileio.File
+	meta             *page.Meta
+	memoryNodes      map[page.ID]*btree.MutableNode // A non-nil map owns all committed nodes of a memory database. It never evicts a live node.
+	mappedFile       []byte
+	mainWriteFailure error // A failed main-file write or explicit sync stops later data operations.
+	options          *Options
+	wal              *wal.WAL
 
 	stats      Stats
 	allocation *allocationBitmap
@@ -126,7 +114,7 @@ func (db *storage) nodeReader() btree.NodeReader {
 	return fileNodeReader{store: db}
 }
 
-// checkNode reads a committed node without the decoded cache and checks every entry and child reference.
+// checkNode reads a committed node and checks every entry and child reference.
 // Open uses it to reject a damaged catalog root before the first transaction.
 // A main-file page or a recovered WAL image also gets its stored bytes and checksum checked.
 // A memory node or a WAL node from this process has no stored bytes, so only the decoded node is checked.
@@ -139,58 +127,6 @@ func (db *storage) checkNode(id page.ID) (btree.Node, error) {
 		return btree.Node{}, err
 	}
 	return node, nil
-}
-
-// cachedWriteNode returns an immutable committed node. It marks the node as recently used so eviction skips it once.
-// The caller must hold the database operation write lock, or its read lock with writeNodesMu locked for writing. Open can call this before other goroutines can use the handle.
-func (db *storage) cachedWriteNode(pageID page.ID) (*btree.MutableNode, bool) {
-	entry, ok := db.writeNodes[pageID]
-	if !ok || entry.node == nil {
-		return nil, false
-	}
-	entry.referenced.Store(true)
-	return entry.node, true
-}
-
-// invalidateWriteNode discards the decoded image and keeps its existing clock slot.
-// The caller must hold the database operation write lock.
-func (db *storage) invalidateWriteNode(id page.ID) {
-	if cached := db.writeNodes[id]; cached != nil {
-		cached.node = nil
-		cached.referenced.Store(false)
-	}
-}
-
-// cacheWriteNode keeps an immutable committed node for later write transactions. It keeps at most [maxCachedWriteNodePages] nodes.
-// The caller must hold the database operation write lock, or its read lock with writeNodesMu locked for writing. Open can call this before other goroutines can use the handle.
-func (db *storage) cacheWriteNode(node *btree.MutableNode) {
-	pageID := node.PageID()
-	if entry, ok := db.writeNodes[pageID]; ok {
-		entry.node = node
-		entry.referenced.Store(true)
-		return
-	}
-
-	if len(db.writeNodeSlots) < maxCachedWriteNodePages {
-		db.writeNodeSlots = append(db.writeNodeSlots, pageID)
-	} else {
-		// Give recently used nodes one more pass. Remove the first node that no read used after the last pass.
-		for {
-			victimPageID := db.writeNodeSlots[db.nextWriteNodeSlot]
-			victim := db.writeNodes[victimPageID]
-			if !victim.referenced.Load() {
-				delete(db.writeNodes, victimPageID)
-				db.writeNodeSlots[db.nextWriteNodeSlot] = pageID
-				db.nextWriteNodeSlot = (db.nextWriteNodeSlot + 1) % maxCachedWriteNodePages
-				break
-			}
-			victim.referenced.Store(false)
-			db.nextWriteNodeSlot = (db.nextWriteNodeSlot + 1) % maxCachedWriteNodePages
-		}
-	}
-	entry := &writeNodeCacheEntry{node: node}
-	entry.referenced.Store(true)
-	db.writeNodes[pageID] = entry
 }
 
 // findCommittedEntry searches one committed tree for Get without cursor state.
@@ -280,7 +216,7 @@ func (db *storage) cloneNode(id page.ID) (original, private *btree.MutableNode, 
 }
 
 // decodedOriginal returns a decoded committed node that storage already owns, or nil.
-// It checks the memory nodes, the write-node cache, and the nodes of WAL commits from this process.
+// It checks the memory nodes and the nodes of WAL commits from this process.
 // logged reports whether the WAL holds an image of the page.
 // The caller must not change the returned node.
 func (db *storage) decodedOriginal(id page.ID) (node *btree.MutableNode, logged bool) {
@@ -288,19 +224,7 @@ func (db *storage) decodedOriginal(id page.ID) (node *btree.MutableNode, logged 
 		return db.memoryNodes[id], false
 	}
 	record, logged := db.wal.Lookup(id)
-	db.writeNodesMu.RLock()
-	if cached := db.writeNodes[id]; cached != nil && cached.node != nil {
-		node = cached.node
-		// A load first keeps hits from writing a shared cache line again and again.
-		if !cached.referenced.Load() {
-			cached.referenced.Store(true)
-		}
-	}
-	db.writeNodesMu.RUnlock()
-	if node == nil {
-		node = record.Node
-	}
-	return node, logged
+	return record.Node, logged
 }
 
 // persist writes a prepared transaction through the configured storage backend.

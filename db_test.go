@@ -126,9 +126,6 @@ func TestContinuedMainFileReads(t *testing.T) {
 				for _, entry := range entries {
 					entry.Value()[0] ^= 1
 				}
-				clear(db.writeNodes)
-				db.writeNodeSlots = nil
-				db.nextWriteNodeSlot = 0
 			}
 			if !mapped {
 				if err := db.unmapMainFile(); err != nil {
@@ -148,10 +145,6 @@ func TestContinuedMainFileReads(t *testing.T) {
 			}
 			if _, err := db.Get(bucketName, []byte("missing")); !errors.Is(err, ErrKeyNotFound) {
 				t.Fatalf("missing key: %v", err)
-			}
-			// Point reads must not decode any node.
-			if len(db.writeNodes) != 0 {
-				t.Fatalf("point reads cached %d nodes, want none", len(db.writeNodes))
 			}
 			if err := db.View(func(tx *Tx) error {
 				bucket := mustBucket(t, tx, bucketName)
@@ -483,32 +476,6 @@ func TestOpen_RecoversBytePatch(t *testing.T) {
 	}
 	if !bytes.Equal(got, []byte("new-value")) {
 		t.Fatalf("recovered value: got %q, want %q", got, "new-value")
-	}
-}
-
-func TestWriteNodeCache_BoundsPagesAndGivesReferencesAnotherChance(t *testing.T) {
-	db := &DB{storage: storage{writeNodes: make(map[page.ID]*writeNodeCacheEntry)}}
-	for pageID := page.ID(1); pageID <= maxCachedWriteNodePages; pageID++ {
-		db.cacheWriteNode(btree.NewLeafNode(pageID))
-	}
-
-	db.cacheWriteNode(btree.NewLeafNode(maxCachedWriteNodePages + 1))
-	if _, ok := db.writeNodes[1]; ok {
-		t.Fatal("first CLOCK candidate remains cached")
-	}
-	if _, ok := db.cachedWriteNode(2); !ok {
-		t.Fatal("referenced node is not cached")
-	}
-	db.cacheWriteNode(btree.NewLeafNode(maxCachedWriteNodePages + 2))
-
-	if _, ok := db.writeNodes[2]; !ok {
-		t.Fatal("referenced node was evicted")
-	}
-	if _, ok := db.writeNodes[3]; ok {
-		t.Fatal("unreferenced node remains cached")
-	}
-	if got := len(db.writeNodes); got != maxCachedWriteNodePages {
-		t.Fatalf("cached write pages: got %d, want %d", got, maxCachedWriteNodePages)
 	}
 }
 
@@ -10363,9 +10330,6 @@ func TestPutContinuedReplacementDoesNotDecodeOldLeaf(t *testing.T) {
 				if err := bucket.Put([]byte("a"), bytes.Repeat([]byte("b"), len(oldValue))); err != nil {
 					return err
 				}
-				if _, ok := db.cachedWriteNode(leafID); ok {
-					return errors.New("replacement materialized the old leaf")
-				}
 				if change, ok := tx.store.dirty[leafID]; !ok || change.original != nil || testParent(t, tx, leafID).PageID() != bucket.rootPageID {
 					return errors.New("replacement retained a decoded old value")
 				}
@@ -10507,10 +10471,11 @@ func TestPutContinuedReplacementRecoversCompleteFirstImage(t *testing.T) {
 	if err := db.Put(testBucketName, []byte("a"), want); err != nil {
 		t.Fatal(err)
 	}
-	node, ok := db.cachedWriteNode(leafID)
-	if !ok {
-		t.Fatal("commit did not cache the replacement")
+	record, ok := db.wal.Lookup(leafID)
+	if !ok || record.Node == nil {
+		t.Fatal("commit did not keep the replacement in the WAL")
 	}
+	node := record.Node
 	wantPages := 1
 	if node.StoragePageCount() < 2 {
 		t.Fatal("fixture has no raw tail")
@@ -10602,9 +10567,6 @@ func TestNeighborInsertKeepsOldLargeLeaf(t *testing.T) {
 							bucket := mustBucket(t, tx, testBucketName)
 							if err := bucket.Put(key, value); err != nil {
 								return err
-							}
-							if _, ok := db.cachedWriteNode(oldID); ok {
-								return errors.New("neighbor insert decoded the old value")
 							}
 							if tx.store.dirty[oldID].final != nil {
 								return errors.New("neighbor insert kept a decoded old leaf")
@@ -10974,17 +10936,10 @@ func TestNeighborInsertBatchRepairsCurrentParent(t *testing.T) {
 
 func assertNoBorrowedCommittedNodes(t *testing.T, db *DB) {
 	t.Helper()
-	for id, cached := range db.writeNodes {
-		if cached.node != nil && cached.node.HasBorrowedValues() {
-			t.Fatalf("cached node %d retained caller bytes", id)
+	for id, record := range db.wal.CommittedRecords() {
+		if node := record.Node; node != nil && node.HasBorrowedValues() {
+			t.Fatalf("committed node %d retained caller bytes", id)
 		}
-	}
-	seen := make(map[page.ID]bool)
-	for _, id := range db.writeNodeSlots {
-		if seen[id] || db.writeNodes[id] == nil {
-			t.Fatalf("invalid cache clock slot %d", id)
-		}
-		seen[id] = true
 	}
 }
 
@@ -11115,9 +11070,9 @@ func TestManagedPutValueLifetime(t *testing.T) {
 }
 
 func testManagedPutValueLifetime(t *testing.T, mode Sync) {
-	for _, cached := range []bool{false, true} {
+	for _, readFirst := range []bool{false, true} {
 		for _, checksums := range []bool{false, true} {
-			t.Run(fmt.Sprintf("cached=%t/checksums=%t", cached, checksums), func(t *testing.T) {
+			t.Run(fmt.Sprintf("readFirst=%t/checksums=%t", readFirst, checksums), func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "db")
 				db, err := Open(path, 0600, &Options{Synchronous: mode, DataPageChecksums: checksums})
 				if err != nil {
@@ -11140,12 +11095,10 @@ func testManagedPutValueLifetime(t *testing.T, mode Sync) {
 					key := []byte(name)
 					value := bytes.Repeat([]byte{byte(step + 1)}, (8+step%5*16)<<10)
 					want[name] = bytes.Clone(value)
-					if !cached {
-						clear(db.writeNodes)
-						db.writeNodeSlots = nil
-						db.nextWriteNodeSlot = 0
-					} else if err := db.View(func(tx *Tx) error { _, err := mustBucket(t, tx, testBucketName).Stats(); return err }); err != nil {
-						t.Fatal(err)
+					if readFirst {
+						if err := db.View(func(tx *Tx) error { _, err := mustBucket(t, tx, testBucketName).Stats(); return err }); err != nil {
+							t.Fatal(err)
+						}
 					}
 					if err := db.Put(testBucketName, key, value); err != nil {
 						t.Fatal(err)

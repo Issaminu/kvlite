@@ -253,7 +253,7 @@ func newMemoryTestDB(t *testing.T) *DB {
 
 func TestOpenMemory_TreeGrowthScansAndPageReuse(t *testing.T) {
 	db := newMemoryTestDB(t)
-	const count = maxCachedWriteNodePages + 100
+	const count = 1124
 	value := bytes.Repeat([]byte("x"), int(db.meta.PageSize()/2))
 	key := func(index int) []byte { return fmt.Appendf(nil, "%06d", index) }
 	if err := db.Update(func(tx *Tx) error {
@@ -270,7 +270,7 @@ func TestOpenMemory_TreeGrowthScansAndPageReuse(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(db.memoryNodes) <= maxCachedWriteNodePages {
+	if len(db.memoryNodes) <= 1024 {
 		t.Fatalf("tree has only %d nodes", len(db.memoryNodes))
 	}
 	for index := range count {

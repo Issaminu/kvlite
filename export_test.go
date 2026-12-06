@@ -32,7 +32,7 @@ func BlackoutCheckpoint(db *DB) error {
 }
 
 // BlackoutCheckPages walks every tree page and compares the walk with the allocation bitmap.
-// It reads without the node cache, so it can run after every step and not change what later operations read.
+// It changes nothing, so it can run after every step.
 func BlackoutCheckPages(db *DB) error {
 	db.operationMu.Lock()
 	defer db.operationMu.Unlock()
@@ -40,7 +40,6 @@ func BlackoutCheckPages(db *DB) error {
 }
 
 // BlackoutBucketNames returns the names of the top-level buckets in key order.
-// It reads without the node cache.
 func BlackoutBucketNames(db *DB) ([]string, error) {
 	db.operationMu.Lock()
 	defer db.operationMu.Unlock()
@@ -66,7 +65,7 @@ func BlackoutBucketNames(db *DB) ([]string, error) {
 }
 
 // committedNode returns a checked decoded copy of a committed node. The copy owns its bytes.
-// It does not use the decoded cache. Tests and Blackout use it to inspect stored nodes.
+// Tests and Blackout use it to inspect stored nodes.
 func (db *DB) committedNode(pageID page.ID) (*btree.MutableNode, error) {
 	node, err := db.checkNode(pageID)
 	if err != nil {

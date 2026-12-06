@@ -443,15 +443,33 @@ func (n *MutableNode) OwnBorrowedValues() {
 
 // OwnImageBytes copies entries borrowed from an encoded node image.
 // Call it before persistence can overwrite or unmap that image. Entries replaced or deleted during the transaction no longer need a copy.
+// It copies all borrowed bytes into one buffer, so a node costs one allocation, not one for each key and value.
+// The entries share that buffer, and no entry can grow into the bytes of the next one, because each slice ends at its own length.
 func (n *MutableNode) OwnImageBytes() {
+	size := 0
 	for index := range n.entries {
 		entry := &n.entries[index]
 		if entry.borrowedKey {
-			entry.key = slices.Clone(entry.key)
+			size += len(entry.key)
+		}
+		if entry.borrowedImage {
+			size += len(entry.value)
+		}
+	}
+	owned := make([]byte, 0, size)
+	own := func(data []byte) []byte {
+		start := len(owned)
+		owned = append(owned, data...)
+		return owned[start:len(owned):len(owned)]
+	}
+	for index := range n.entries {
+		entry := &n.entries[index]
+		if entry.borrowedKey {
+			entry.key = own(entry.key)
 			entry.borrowedKey = false
 		}
 		if entry.borrowedImage {
-			entry.value = cloneValue(entry.value)
+			entry.value = own(entry.value)
 			entry.borrowedImage = false
 		}
 	}

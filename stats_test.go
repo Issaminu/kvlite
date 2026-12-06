@@ -374,15 +374,8 @@ func TestStatsConcurrentReadersKeepCacheUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := readStats(t, db)
-	// Encoded traversal must not populate a decoded cache, even under concurrent reads.
-	clear(db.writeNodes)
-	db.writeNodeSlots = nil
-	db.nextWriteNodeSlot = 0
+	// Encoded traversal must not change statistics, even under concurrent reads.
 	for range 2 {
-		for _, entry := range db.writeNodes {
-			entry.referenced.Store(false)
-		}
-		cacheSize := len(db.writeNodes)
 		results := make(chan error, 8)
 		for range 8 {
 			go func() {
@@ -420,14 +413,6 @@ func TestStatsConcurrentReadersKeepCacheUnchanged(t *testing.T) {
 		}
 		if after := readStats(t, db); after != before {
 			t.Fatalf("readers changed statistics: %+v", after)
-		}
-		if len(db.writeNodes) != cacheSize {
-			t.Fatal("readers changed cache size")
-		}
-		for pageID, entry := range db.writeNodes {
-			if !entry.referenced.Load() {
-				t.Fatalf("readers did not mark cached page %d as used", pageID)
-			}
 		}
 	}
 }

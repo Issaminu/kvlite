@@ -2227,6 +2227,44 @@ func TestNodeImageEditOwnsOnlySurvivingBytes(t *testing.T) {
 	}
 }
 
+// A write transaction owns the borrowed bytes of each node that it changes, so the copy must not cost one allocation for each key and value.
+func TestOwnImageBytesCopiesNodeInOneAllocation(t *testing.T) {
+	const pageSize = 4096
+	original := NewLeafNode(20)
+	for index := range 40 {
+		if err := original.InsertEntry(NewEntry(0, fmt.Appendf(nil, "key-%03d", index), bytes.Repeat([]byte{byte(index)}, 60))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data := make([]byte, NodePageCount(original, pageSize)*pageSize)
+	if err := EncodeNodeInto(data, original, pageSize, false); err != nil {
+		t.Fatal(err)
+	}
+	view, err := ReadNodeImage(data, 20, pageSize, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var private *MutableNode
+	allocs := testing.AllocsPerRun(10, func() {
+		private, err = view.Clone(pageSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		private.OwnImageBytes()
+	})
+	// Clone allocates the node and its entry list; OwnImageBytes allocates one buffer.
+	if allocs > 3 {
+		t.Fatalf("Clone and OwnImageBytes made %.0f allocations, want at most 3", allocs)
+	}
+	clear(data)
+	for index := range 40 {
+		entry := private.EntryAt(index)
+		if string(entry.Key()) != fmt.Sprintf("key-%03d", index) || !bytes.Equal(entry.Value(), bytes.Repeat([]byte{byte(index)}, 60)) {
+			t.Fatalf("entry %d changed after the source was cleared", index)
+		}
+	}
+}
+
 func TestNodeEntryRejectsOrderAndPackingErrors(t *testing.T) {
 	const pageSize = 256
 	original := NewLeafNode(20)

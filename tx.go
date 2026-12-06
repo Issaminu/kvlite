@@ -24,7 +24,6 @@ type Tx struct {
 	closed          bool
 	changes         uint64             // changes counts the changes to private state, so keepFailure can see whether a failed write changed the transaction.
 	failure         error              // failure is the ErrTxFailed error of the first write that failed after it changed the transaction.
-	borrowedValue   bool               // A managed put can retain its input until commit.
 	bucket          *Bucket            // most transactions will only interact with a single bucket, we store it here instead of the [Tx.buckets] map attribute
 	buckets         map[string]*Bucket // created after a second top-level bucket so every caller in this tx observes the same in-memory state
 }
@@ -177,14 +176,6 @@ func (tx *Tx) commit() (bool, error) {
 			db.memoryNodes[dirty.final.PageID()] = dirty.final
 		}
 	}
-	// Page-ID order makes cache eviction, and so the later file reads, repeatable.
-	for _, node := range nodes {
-		if tx.borrowedValue && node.Final.HasBorrowedValues() {
-			db.invalidateWriteNode(node.Final.PageID())
-			continue
-		}
-		db.cacheWriteNode(node.Final)
-	}
 	return needsCheckpoint, nil
 }
 
@@ -217,7 +208,7 @@ func (tx *Tx) writableMeta() *page.Meta {
 
 // makeWALCommitData returns one original and final node pair for each changed data page, in page-ID order.
 // Repeated node changes produce one node record.
-// The order does not depend on map order, so the same changes always write the same WAL bytes and fill the node cache in the same order.
+// The order does not depend on map order, so the same changes always write the same WAL bytes.
 // When metadata changed, encodedMeta contains its new image. Otherwise, encodedMeta is nil.
 func makeWALCommitData(dirty map[page.ID]dirtyNode, meta *page.Meta, metaDirty bool) (nodes []wal.NodeRecord, encodedMeta []byte) {
 	if len(dirty) == 0 && !metaDirty {

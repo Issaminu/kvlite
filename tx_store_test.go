@@ -272,9 +272,6 @@ func TestWriteTransactionReadsDoNotDecodeNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	clear(db.writeNodes)
-	db.writeNodeSlots = nil
-	db.nextWriteNodeSlot = 0
 	if err := db.Update(func(tx *Tx) error {
 		bucket, err := tx.Bucket(testBucketName)
 		if err != nil {
@@ -307,8 +304,8 @@ func TestWriteTransactionReadsDoNotDecodeNodes(t *testing.T) {
 		if err != nil || stats.KeyN != len(entries) {
 			return fmt.Errorf("statistics: %+v, %v", stats, err)
 		}
-		if len(tx.store.dirty) != 0 || len(db.writeNodes) != 0 {
-			return errors.New("read populated private nodes or the decode cache")
+		if len(tx.store.dirty) != 0 {
+			return errors.New("read populated private nodes")
 		}
 		return nil
 	}); err != nil {
@@ -346,10 +343,7 @@ func TestReadNodeAndCheckNodeIgnoreDecodedMainFileCache(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if cached := db.writeNodes[id]; cached == nil || cached.node == nil {
-				t.Fatal("fixture has no decoded cache entry")
-			}
-			// Damage the actual stored type while leaving the cached decoded node intact.
+			// Damage the stored type of the committed node.
 			if _, err := db.file.WriteAt([]byte{99, 0}, int64(id)*db.meta.PageSize()); err != nil {
 				t.Fatal(err)
 			}
