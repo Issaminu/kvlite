@@ -86,13 +86,12 @@ func BlackoutCheckpointCount(db *DB) uint64 {
 	return db.wal.Stats().CheckpointCount
 }
 
-// BlackoutAbandon drops db without Close, as a crashed process does, and stops its write worker.
+// BlackoutAbandon drops db without Close, as a crashed process does.
 // A crashed process loses its mappings too, so it releases the main-file mapping.
 func BlackoutAbandon(db *DB) {
 	db.lifecycleMu.Lock()
 	db.closed = true
 	db.lifecycleMu.Unlock()
-	db.stopWriteBatcherAndWait()
 	db.operationMu.Lock()
 	// After a simulated restart the mapping is already gone, so an error is expected.
 	_ = db.main.unmapAll()

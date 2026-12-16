@@ -42,11 +42,14 @@ type DB struct {
 	operationMu      sync.RWMutex
 	lifecycleMu      sync.RWMutex
 	activeOperations sync.WaitGroup
-	writeRequests    chan *writeRequest
-	stopWriteBatcher chan struct{}
-	writeBatcherDone chan struct{}
-	closing          bool
-	closed           bool
+	// writeBatchMu guards writeBatchQueue and hasWriteBatchLeader for SyncFull leader/follower group commit.
+	writeBatchMu        sync.Mutex
+	writeBatchQueue     []*writeRequest
+	hasWriteBatchLeader bool
+	// lastWriteBatchShared is true when the last group commit ran more than one callback; operationMu guards it.
+	lastWriteBatchShared bool
+	closing              bool
+	closed               bool
 }
 
 func (db *DB) ensureOpen() error {
@@ -286,7 +289,6 @@ func open(path string, mode os.FileMode, options *Options, fsys fileio.FS) (*DB,
 			}
 		}
 	}
-	db.startWriteBatcher()
 
 	return db, nil
 }
@@ -399,7 +401,6 @@ func (db *DB) Close() error {
 	}
 	db.closed = true
 	db.lifecycleMu.Unlock()
-	db.stopWriteBatcherAndWait()
 	return nil
 }
 

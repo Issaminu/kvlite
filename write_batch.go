@@ -14,22 +14,26 @@ const (
 	defaultWriteBatchSize = 100
 )
 
-// writeCallbackResultChannels reuses empty result channels after each callback completes.
+// writeCallbackResultChannels reuses empty result channels after each follower callback completes.
 var writeCallbackResultChannels = sync.Pool{
 	New: func() any {
 		return make(chan writeResult, 1)
 	},
 }
 
-var durableWriteRequests = sync.Pool{
+var writeRequestPool = sync.Pool{
 	New: func() any {
-		return &writeRequest{result: make(chan writeResult, 1)}
+		return &writeRequest{
+			result: make(chan writeResult, 1),
+			lead:   make(chan struct{}, 1),
+		}
 	},
 }
 
 type writeRequest struct {
 	transaction func(*Tx) error
-	result      chan writeResult
+	result      chan writeResult // receives the final result after the batch commits
+	lead        chan struct{}    // signaled by an earlier leader to promote this caller to lead the next batch
 }
 
 type writeResult struct {
@@ -50,34 +54,34 @@ type writeBatchState struct {
 	tree       btree.Tree
 }
 
-// startWriteBatcher starts the request worker for a writable database in SyncFull mode. Other modes commit without this worker.
-func (db *DB) startWriteBatcher() {
-	if db.options.ReadOnly || db.options.Synchronous != SyncFull {
-		return
-	}
-	db.writeRequests = make(chan *writeRequest, db.options.MaxWriteBatchSize)
-	db.stopWriteBatcher = make(chan struct{})
-	db.writeBatcherDone = make(chan struct{})
-	go db.runWriteBatcher()
-}
-
-// stopWriteBatcherAndWait stops the request worker. The caller must first stop new submissions and wait for all active operations to finish.
-func (db *DB) stopWriteBatcherAndWait() {
-	if db.stopWriteBatcher == nil {
-		return
-	}
-	close(db.stopWriteBatcher)
-	<-db.writeBatcherDone
-}
-
-// submitDurableUpdate waits for the batch worker to run transaction and commit its dependent state. It forwards a callback panic or Goexit to the caller.
+// submitDurableUpdate runs transaction in a group commit and waits for its result.
+// The first caller with no active leader leads the batch on its own goroutine; other callers wait in writeBatchQueue.
+// It forwards a callback panic or runtime.Goexit to the caller.
 func (db *DB) submitDurableUpdate(transaction func(*Tx) error) error {
-	request := durableWriteRequests.Get().(*writeRequest)
+	request := writeRequestPool.Get().(*writeRequest)
 	request.transaction = transaction
-	db.writeRequests <- request
-	result := <-request.result
+
+	db.writeBatchMu.Lock()
+	db.writeBatchQueue = append(db.writeBatchQueue, request)
+	isLeader := !db.hasWriteBatchLeader
+	db.hasWriteBatchLeader = true
+	db.writeBatchMu.Unlock()
+
+	var result writeResult
+	if isLeader {
+		result = db.leadWriteBatch(request, false)
+	} else {
+		select {
+		case result = <-request.result:
+			// An active leader ran our callback and committed our batch.
+		case <-request.lead:
+			// The previous leader finished and promoted us to lead the next batch.
+			result = db.leadWriteBatch(request, true)
+		}
+	}
+
 	request.transaction = nil
-	durableWriteRequests.Put(request)
+	writeRequestPool.Put(request)
 	if result.panicked {
 		panic(result.panicValue)
 	}
@@ -87,58 +91,71 @@ func (db *DB) submitDurableUpdate(transaction func(*Tx) error) error {
 	return result.err
 }
 
-// runWriteBatcher owns the durable request queue. It runs each collected batch while holding the database operation lock.
-func (db *DB) runWriteBatcher() {
-	defer close(db.writeBatcherDone)
-	for {
-		select {
-		case first := <-db.writeRequests:
-			requests := db.collectWriteBatch(first)
-			// Hold operationMu across callback execution, WAL commit, and publication. This keeps all transaction callbacks in order and stops a View from running between these steps.
-			db.operationMu.Lock()
-			db.executeWriteBatch(requests)
-			db.operationMu.Unlock()
-		case <-db.stopWriteBatcher:
-			return
-		}
+// leadWriteBatch drains waiting requests into one batch, runs and commits them, and passes leadership if more arrived.
+func (db *DB) leadWriteBatch(own *writeRequest, promoted bool) writeResult {
+	db.operationMu.Lock()
+	var requests []*writeRequest
+	db.writeBatchMu.Lock()
+	moveQueuedRequests(&db.writeBatchQueue, &requests, db.options.MaxWriteBatchSize)
+	db.writeBatchMu.Unlock()
+	// is there is any sign a second writer that also exists?
+	allowYield := promoted || db.lastWriteBatchShared
+	needsCheckpoint := db.runWriteBatch(requests, allowYield)
+	if needsCheckpoint {
+		// The WAL commit is complete, so callers do not wait for main-file maintenance.
+		// Keeping operationMu serializes later writes after the checkpoint, and activeOperations ensures Close waits for it.
+		db.activeOperations.Add(1)
+		go db.runBatchCheckpoint()
+	} else {
+		db.operationMu.Unlock()
+	}
+	db.passLeadership()
+	return <-own.result
+}
+
+// runBatchCheckpoint runs the checkpoint requested by a group commit and releases operationMu when done.
+func (db *DB) runBatchCheckpoint() {
+	defer db.endOperation()
+	defer db.operationMu.Unlock()
+	if db.checkpointWAL() == nil {
+		_ = db.wal.SyncTruncate()
 	}
 }
 
-// collectWriteBatch returns first and the requests that are ready in the queue.
-// It yields once when the limit is greater than one. The yield lets concurrent
-// callers enter the queue.
-func (db *DB) collectWriteBatch(first *writeRequest) []*writeRequest {
-	requests := []*writeRequest{first}
-	if db.options.MaxWriteBatchSize == 1 {
-		return requests
+// passLeadership promotes the front waiting caller to lead the next batch, or clears hasWriteBatchLeader if the queue is empty.
+func (db *DB) passLeadership() {
+	db.writeBatchMu.Lock()
+	defer db.writeBatchMu.Unlock()
+	if len(db.writeBatchQueue) == 0 {
+		db.hasWriteBatchLeader = false
+		return
 	}
-	runtime.Gosched()
-	return db.drainWriteRequests(requests)
+	db.writeBatchQueue[0].lead <- struct{}{}
 }
 
-// drainWriteRequests adds ready requests until the batch is full.
-// The worker calls it at the end of the current request list.
-// New requests can then share one WAL commit with the requests already in the batch.
-func (db *DB) drainWriteRequests(requests []*writeRequest) []*writeRequest {
-	for len(requests) < db.options.MaxWriteBatchSize {
-		select {
-		case request := <-db.writeRequests:
-			requests = append(requests, request)
-		default:
-			return requests
-		}
+// moveQueuedRequests moves waiting requests from src into dst until dst reaches limit.
+// The caller must hold the lock guarding src.
+func moveQueuedRequests(src, dst *[]*writeRequest, limit int) {
+	queue := *src
+	count := min(len(queue), limit-len(*dst))
+	if count <= 0 {
+		return
 	}
-	return requests
+	*dst = append(*dst, queue[:count]...)
+	remaining := copy(queue, queue[count:])
+	clear(queue[remaining:])
+	*src = queue[:remaining]
 }
 
-// executeWriteBatch runs callbacks in request order and commits their combined successful changes as one WAL transaction. The caller must hold operationMu.
-func (db *DB) executeWriteBatch(requests []*writeRequest) {
+// runWriteBatch runs callbacks in request order and commits their combined changes as one WAL transaction. The caller must hold operationMu.
+// When allowYield is true and the queue is empty before a real sync, it yields once via runtime.Gosched() so concurrent writers can join.
+func (db *DB) runWriteBatch(requests []*writeRequest, allowYield bool) bool {
 	if err := db.writeFailure(); err != nil {
 		// Requests that waited behind a failed commit must not run on the stopped handle.
 		for _, request := range requests {
 			request.result <- writeResult{err: err}
 		}
-		return
+		return false
 	}
 	state := writeBatchState{
 		meta:  db.meta,
@@ -171,9 +188,19 @@ func (db *DB) executeWriteBatch(requests []*writeRequest) {
 		}
 		if index+1 == len(requests) {
 			// Admit queued requests before this batch commits.
-			requests = db.drainWriteRequests(requests)
+			db.writeBatchMu.Lock()
+			moveQueuedRequests(&db.writeBatchQueue, &requests, db.options.MaxWriteBatchSize)
+			db.writeBatchMu.Unlock()
+			if index+1 == len(requests) && allowYield && hasPendingWrites && len(requests) < db.options.MaxWriteBatchSize {
+				allowYield = false
+				runtime.Gosched()
+				db.writeBatchMu.Lock()
+				moveQueuedRequests(&db.writeBatchQueue, &requests, db.options.MaxWriteBatchSize)
+				db.writeBatchMu.Unlock()
+			}
 		}
 	}
+	db.lastWriteBatchShared = len(requests) > 1
 
 	var commitErr error
 	needsCheckpoint := false
@@ -190,18 +217,12 @@ func (db *DB) executeWriteBatch(requests []*writeRequest) {
 		}
 		request.result <- result
 	}
-	if needsCheckpoint && commitErr == nil {
-		// The WAL commit is complete. Callers do not need to wait for main-file maintenance.
-		// The sync of the WAL truncate is maintenance too: it saves the header sync of the next commit.
-		if db.checkpointWAL() == nil {
-			_ = db.wal.SyncTruncate()
-		}
-	}
+	return needsCheckpoint && commitErr == nil
 }
 
-// executeWriteCallback runs transaction without allowing runtime.Goexit to stop the long-lived batch worker.
+// executeWriteCallback runs a follower transaction without allowing runtime.Goexit to stop the batch leader.
 func executeWriteCallback(transaction func(*Tx) error, tx *Tx) writeResult {
-	// A separate goroutine lets the coordinator detect runtime.Goexit and forward it to the caller without losing the long-lived coordinator.
+	// A separate goroutine lets the leader detect runtime.Goexit and forward it to the caller without losing the leader.
 	resultReady := writeCallbackResultChannels.Get().(chan writeResult)
 	go func() {
 		callbackReturned := false

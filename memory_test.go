@@ -15,7 +15,7 @@ import (
 
 func TestOpenMemory_TransactionsAndClose(t *testing.T) {
 	db := OpenMemory()
-	if db.Path() != "" || db.main.file != nil || db.wal != nil || db.main.mapping != nil || db.writeRequests != nil {
+	if db.Path() != "" || db.main.file != nil || db.wal != nil || db.main.mapping != nil || db.writeBatchQueue != nil {
 		t.Fatal("memory database has file resources or a write worker")
 	}
 	t.Cleanup(func() {

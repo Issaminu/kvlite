@@ -6974,10 +6974,10 @@ func TestUpdate_GroupsConcurrentDurableWrites(t *testing.T) {
 
 	deadline := time.NewTimer(time.Second)
 	defer deadline.Stop()
-	for len(db.writeRequests) < writeCount-1 {
+	for db.queuedWriteBatchRequests() < writeCount-1 {
 		select {
 		case <-deadline.C:
-			t.Fatalf("request queue during the first sync: got %d writes, want %d", len(db.writeRequests), writeCount-1)
+			t.Fatalf("request queue during the first sync: got %d writes, want %d", db.queuedWriteBatchRequests(), writeCount-1)
 		default:
 			runtime.Gosched()
 		}
@@ -7094,7 +7094,7 @@ func TestUpdate_GroupsWriteThatArrivesDuringCallback(t *testing.T) {
 
 			deadline := time.NewTimer(time.Second)
 			defer deadline.Stop()
-			for len(db.writeRequests) == 0 {
+			for db.queuedWriteBatchRequests() == 0 {
 				select {
 				case <-deadline.C:
 					t.Fatal("second write did not enter the request queue")
@@ -7116,38 +7116,111 @@ func TestUpdate_GroupsWriteThatArrivesDuringCallback(t *testing.T) {
 	}
 }
 
-func TestUpdate_DurableGoexitDoesNotStopWriteBatcher(t *testing.T) {
-	path := tempfile()
-	defer os.RemoveAll(path)
-	defer os.RemoveAll(path + "-wal")
+// queuedWriteBatchRequests returns the number of writes currently waiting for a batch leader.
+func (db *DB) queuedWriteBatchRequests() int {
+	db.writeBatchMu.Lock()
+	defer db.writeBatchMu.Unlock()
+	return len(db.writeBatchQueue)
+}
 
-	db, err := Open(path, 0600, nil)
-	if err != nil {
-		t.Fatal(err)
+// executeWriteBatch runs requests synchronously while the test holds operationMu, including any requested checkpoint.
+func (db *DB) executeWriteBatch(requests []*writeRequest) {
+	if db.runWriteBatch(requests, false) {
+		if db.checkpointWAL() == nil {
+			_ = db.wal.SyncTruncate()
+		}
 	}
-	defer db.Close()
-	createBucket(t, db, testBucketName)
+}
 
-	updateDone := make(chan struct{})
-	go func() {
-		defer close(updateDone)
-		_ = db.Update(func(tx *Tx) error {
-			if err := mustBucket(t, tx, testBucketName).Put([]byte("doomed"), []byte("value")); err != nil {
-				return err
+// TestUpdate_DurableGoexitKeepsLaterWritesWorking checks a runtime.Goexit in the callback of a commit leader and of a follower.
+// The goroutine of that callback ends, its changes are discarded, and the other callers of the queue still commit.
+func TestUpdate_DurableGoexitKeepsLaterWritesWorking(t *testing.T) {
+	for _, exiting := range []string{"leader", "follower"} {
+		t.Run(exiting, func(t *testing.T) {
+			path := tempfile()
+			defer os.RemoveAll(path)
+			defer os.RemoveAll(path + "-wal")
+
+			db, err := Open(path, 0600, nil)
+			if err != nil {
+				t.Fatal(err)
 			}
-			runtime.Goexit()
-			return nil
-		})
-	}()
-	<-updateDone
+			defer db.Close()
+			createBucket(t, db, testBucketName)
 
-	select {
-	case <-db.writeBatcherDone:
-		t.Fatal("runtime.Goexit in an Update callback stopped the write batcher")
-	default:
-	}
-	if _, err := db.Get(testBucketName, []byte("doomed")); !errors.Is(err, ErrKeyNotFound) {
-		t.Fatalf("Goexit update changed the database: got %v, want ErrKeyNotFound", err)
+			// The first callback leads the batch and waits until the second write is in the queue.
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			firstDone := make(chan error, 1)
+			go func() {
+				returned := false
+				defer func() {
+					if !returned {
+						firstDone <- errors.New("goexited")
+					}
+				}()
+				firstDone <- db.Update(func(tx *Tx) error {
+					if err := mustBucket(t, tx, testBucketName).Put([]byte("first"), []byte("value")); err != nil {
+						return err
+					}
+					close(entered)
+					<-release
+					if exiting == "leader" {
+						runtime.Goexit()
+					}
+					return nil
+				})
+				returned = true
+			}()
+			<-entered
+			secondDone := make(chan error, 1)
+			go func() {
+				returned := false
+				defer func() {
+					if !returned {
+						secondDone <- errors.New("goexited")
+					}
+				}()
+				secondDone <- db.Update(func(tx *Tx) error {
+					if err := mustBucket(t, tx, testBucketName).Put([]byte("second"), []byte("value")); err != nil {
+						return err
+					}
+					if exiting == "follower" {
+						runtime.Goexit()
+					}
+					return nil
+				})
+				returned = true
+			}()
+			deadline := time.NewTimer(time.Second)
+			defer deadline.Stop()
+			for db.queuedWriteBatchRequests() == 0 {
+				select {
+				case <-deadline.C:
+					t.Fatal("second write did not enter the queue")
+				default:
+					runtime.Gosched()
+				}
+			}
+			close(release)
+			first, second := <-firstDone, <-secondDone
+			wantFirst, wantSecond := "goexited", "<nil>"
+			if exiting == "follower" {
+				wantFirst, wantSecond = "<nil>", "goexited"
+			}
+			if fmt.Sprint(first) != wantFirst || fmt.Sprint(second) != wantSecond {
+				t.Fatalf("results: first %v, second %v; want %s and %s", first, second, wantFirst, wantSecond)
+			}
+			for key, kept := range map[string]bool{"first": exiting == "follower", "second": exiting == "leader"} {
+				if _, err := db.Get(testBucketName, []byte(key)); (err == nil) != kept {
+					t.Fatalf("key %s after the Goexit: error %v, want kept=%t", key, err, kept)
+				}
+			}
+			// A later write leads a new batch.
+			if err := db.Put(testBucketName, []byte("later"), []byte("value")); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -11498,7 +11571,6 @@ func TestSyncNativeWALWrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			db.closed = true
-			db.stopWriteBatcherAndWait()
 			reopened, err := Open(path, 0600, &options)
 			if err != nil {
 				t.Fatal(err)

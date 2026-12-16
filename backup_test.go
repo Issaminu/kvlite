@@ -163,7 +163,6 @@ func TestBackupReadOnlyWAL(t *testing.T) {
 	if err := db.closeFiles(); err != nil {
 		t.Fatal(err)
 	}
-	db.stopWriteBatcherAndWait()
 	readOnly, err := Open(db.path, 0600, &Options{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)

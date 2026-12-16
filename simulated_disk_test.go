@@ -48,7 +48,6 @@ func simulatedCrash(fsys *disk.FS, db *DB) {
 	db.lifecycleMu.Lock()
 	db.closed = true
 	db.lifecycleMu.Unlock()
-	db.stopWriteBatcherAndWait()
 }
 
 // simulatedGet opens the database again and returns the value of key.
