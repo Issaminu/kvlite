@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Issaminu/kvlite/internal/btree"
 	"github.com/Issaminu/kvlite/internal/checksum"
@@ -58,27 +59,30 @@ type WAL struct {
 	totalBytesWritten        uint64
 	commitCount              uint64
 	checkpointCount          uint64
-	overlay                  map[page.ID]CommittedPage // Committed pages that are not yet checkpointed.
-	nextTxid                 TxID                      // sequence number stamped on the next committed transaction
-	hasUnsyncedWrites        bool                      // true when WAL bytes need a storage sync
-	appendOffset             int64                     // byte offset of the next WAL append; independent of the file read/write cursor
-	encodingBuffer           []byte                    // reusable transaction encoding buffer; capacity may be cleared after large commits
-	largeEncodingBuffers     sync.Pool                 // *[]byte encoding buffers larger than maxRetainedEncodingBufferBytes
-	checkpointBuffers        checkpointBuffers         // reusable checkpoint storage; never shared with backup
-	patchBuffer              []byte                    // reusable byte patch or entry patch; copied into encodingBuffer before reuse
-	pending                  []CommittedPage           // temporary page images for Commit; cleared on return
-	appendFailure            error                     // set when an append fails after it starts to write; blocks every later commit on this WAL
-	salt                     uint64                    // salt of the current generation; written in the file header
-	checksumSeed             uint32                    // CRC32C checksum of salt; every record checksum starts from it
-	syncFile                 func() error              // syncFile is a test hook for sync failures and call counts.
-	syncDirectory            func() error              // set until the first successful Sync syncs the database directory
-	fileKnownEmpty           bool                      // true while the file is known to hold no bytes, so Truncate makes no system call
-	closed                   bool                      // Close succeeded; a retry of Delete after a failed remove must not close the file again
-	headerSyncNeeded         bool                      // storage can still hold records of an earlier generation, so a new generation syncs its header before its records
+	nextTxid                 TxID                  // sequence number stamped on the next committed transaction
+	hasUnsyncedWrites        bool                  // true when WAL bytes need a storage sync
+	appendOffset             int64                 // byte offset of the next WAL append; independent of the file read/write cursor
+	encodingBuffer           []byte                // reusable transaction encoding buffer; capacity may be cleared after large commits
+	largeEncodingBuffers     sync.Pool             // *[]byte encoding buffers larger than maxRetainedEncodingBufferBytes
+	checkpointBuffer         []byte                // reusable checkpoint write storage; never shared with backup
+	patchBuffer              []byte                // reusable byte patch or entry patch; copied into encodingBuffer before reuse
+	pending                  []CommittedPage       // page images of the last Commit; Commit returns them
+	appendFailure            atomic.Pointer[error] // set when an append fails after it starts to write; blocks every later commit on this WAL
+	salt                     uint64                // salt of the current generation; written in the file header
+	checksumSeed             uint32                // CRC32C checksum of salt; every record checksum starts from it
+	syncFile                 func() error          // syncFile is a test hook for sync failures and call counts.
+	syncDirectory            func() error          // set until the first successful Sync syncs the database directory
+	fileKnownEmpty           bool                  // true while the file is known to hold no bytes, so Truncate makes no system call
+	closed                   bool                  // Close succeeded; a retry of Delete after a failed remove must not close the file again
+	headerSyncNeeded         bool                  // storage can still hold records of an earlier generation, so a new generation syncs its header before its records
 }
 
-// Commit appends one transaction and publishes each changed page to the committed overlay.
-// It returns whether the committed WAL size reached the checkpoint threshold.
+// Commit appends one transaction.
+// It returns the transaction ID, the committed image of each changed page, and whether the committed WAL size reached the checkpoint threshold.
+// It returns transaction ID zero when the transaction changes nothing.
+// The returned slice is the scratch list of the WAL: it stays valid until [WAL.ReleasePages] or the next call of Commit.
+// The caller keeps the images in its index and must not change them.
+// The caller must call [WAL.ReleasePages] after each Commit, also after an error, so the list does not keep images that the index later drops.
 //
 // nodes contains original and final data-page images.
 // Each page's first change after a checkpoint uses a complete image.
@@ -88,26 +92,25 @@ type WAL struct {
 // allocationPages contains complete allocation segments. A later change to a segment can also use a byte patch.
 // encodedMeta contains metadata when it changed. It can be nil or empty when metadata did not change.
 // Commit writes changed metadata to both metadata pages.
-// When every page equals its image in the WAL, Commit writes nothing.
-// retired identifies old pages that leave the in-memory WAL view after the append succeeds.
-// The caller must not change committed nodes, allocationPages, or encodedMeta before the next checkpoint.
+// When every page equals its image in the WAL, Commit writes nothing and returns transaction ID zero.
+// base returns the patch base of a page: its newest committed image in the current WAL generation.
+// A page without a patch base gets a complete image, so recovery never needs main-file bytes.
+// When checkpointAllowed is false, Commit does not request a checkpoint, and it does not sync for one.
+// The caller must not change committed nodes, allocationPages, or encodedMeta while its index holds them.
 //
 // Appends use [WAL.appendOffset], not the WAL file read/write cursor, so unrelated seeks on the file cannot corrupt the log.
 //
 // An error before the append starts, such as an oversized payload, changes nothing.
 // A write or sync failure returns an error that matches [ErrWriteFailed].
-// Commit then truncates the failed append and restores the pre-append byte and synchronization state without updating the overlay.
+// Commit then truncates the failed append and restores the pre-append byte and synchronization state, and it returns no page.
 // With syncs, it also syncs the truncate (see rollbackAppend). Without syncs, or when that sync fails, the failed transaction can still reach storage.
 // Every later Commit on this WAL returns the same error, because a new transaction must not build on that unknown file state.
-func (wal *WAL) Commit(nodes []NodeRecord, allocationPages []AllocationRecord, encodedMeta []byte, retired map[page.ID]struct{}) (bool, error) {
-	if wal.appendFailure != nil {
-		return false, wal.appendFailure
+func (wal *WAL) Commit(nodes []NodeRecord, allocationPages []AllocationRecord, encodedMeta []byte, base func(page.ID) (CommittedPage, bool), checkpointAllowed bool) (TxID, []CommittedPage, bool, error) {
+	if err := wal.AppendFailure(); err != nil {
+		return 0, nil, false, err
 	}
 	if len(nodes) == 0 && len(allocationPages) == 0 && len(encodedMeta) == 0 {
-		if len(retired) != 0 {
-			return false, fmt.Errorf("retired WAL pages without a transaction: %w", page.ErrInvalid)
-		}
-		return false, nil
+		return 0, nil, false, nil
 	}
 
 	if wal.appendOffset == 0 {
@@ -115,52 +118,49 @@ func (wal *WAL) Commit(nodes []NodeRecord, allocationPages []AllocationRecord, e
 		wal.startGeneration()
 	}
 	// Copy only borrowed values that remain after batch preparation.
-	// The committed overlay keeps these nodes after Commit returns.
+	// The caller's index keeps these nodes after Commit returns.
 	for _, record := range nodes {
 		if record.Final != nil {
 			record.Final.OwnBorrowedValues()
 		}
 	}
-	transaction, err := wal.encodeTransaction(nodes, allocationPages, encodedMeta, wal.nextTxid)
+	txid := wal.nextTxid
+	transaction, err := wal.encodeTransaction(nodes, allocationPages, encodedMeta, txid, base)
 	if err != nil {
-		return false, err
+		return 0, nil, false, err
 	}
 	defer wal.releaseEncodingBuffer()
 	if len(transaction) == 0 {
 		// Every page equals its image in the WAL, so the WAL already holds this state.
-		return false, nil
+		return 0, nil, false, nil
 	}
 	startOffset := wal.appendOffset
 	bytesBefore := wal.bytesSinceCheckpoint
 	unsyncedBefore := wal.hasUnsyncedWrites
 
-	needsCheckpoint, err := wal.appendTransaction(transaction)
+	needsCheckpoint, err := wal.appendTransaction(transaction, checkpointAllowed)
 	if err != nil {
 		rollbackErr := wal.rollbackAppend(startOffset, bytesBefore, unsyncedBefore)
-		wal.appendFailure = fmt.Errorf("%w: %w", ErrWriteFailed, errors.Join(err, rollbackErr))
-		return false, wal.appendFailure
+		return 0, nil, false, wal.stop(errors.Join(err, rollbackErr))
 	}
 	wal.totalBytesWritten += uint64(wal.appendOffset - startOffset)
-
-	for pageID := range retired {
-		delete(wal.overlay, pageID)
-	}
-	for _, committed := range wal.pending {
-		wal.overlay[committed.Header.PageID] = committed
-	}
 	wal.commitCount++
 	wal.nextTxid++
-	return needsCheckpoint, nil
+	return txid, wal.pending, needsCheckpoint, nil
 }
 
-// releaseEncodingBuffer clears the pending pages and moves an oversized transaction encoding buffer to the pool after Commit returns.
-// The overlay holds the published pages, and a failed append publishes none, so the list keeps only its storage.
-func (wal *WAL) releaseEncodingBuffer() {
+// ReleasePages ends the use of the page list that the last [WAL.Commit] returned.
+// It clears the references of the list, and it drops an oversized list.
+func (wal *WAL) ReleasePages() {
 	clear(wal.pending)
 	wal.pending = wal.pending[:0]
 	if cap(wal.pending) > maxRetainedPendingPages {
 		wal.pending = nil
 	}
+}
+
+// releaseEncodingBuffer moves an oversized transaction encoding buffer to the pool after Commit returns.
+func (wal *WAL) releaseEncodingBuffer() {
 	if cap(wal.encodingBuffer) > maxRetainedEncodingBufferBytes {
 		buffer := wal.encodingBuffer[:0]
 		wal.largeEncodingBuffers.Put(&buffer)
@@ -184,9 +184,10 @@ func (wal *WAL) newEncodingBuffer(size int) []byte {
 
 // encodeTransaction encodes changed nodes, allocation pages, optional metadata, and a commit marker after them.
 // When every page equals its image in the WAL, there is no record, and it encodes nothing: recovery stops at a commit marker without records.
-// It also fills wal.pending with the committed state of each page, in record order, and Commit publishes it only after a successful append.
-// Published nodes retain their private node bytes, never the reusable transaction buffer.
-func (wal *WAL) encodeTransaction(nodes []NodeRecord, allocationPages []AllocationRecord, encodedMeta []byte, txid TxID) ([]byte, error) {
+// It also fills wal.pending with the committed state of each page, in record order, and Commit returns it only after a successful append.
+// Returned nodes retain their private node bytes, never the reusable transaction buffer.
+// base returns the patch base of a page (see [WAL.Commit]).
+func (wal *WAL) encodeTransaction(nodes []NodeRecord, allocationPages []AllocationRecord, encodedMeta []byte, txid TxID, base func(page.ID) (CommittedPage, bool)) ([]byte, error) {
 	transactionSize := HeaderSize + ChecksumSize
 	for _, record := range nodes {
 		if record.Final == nil {
@@ -226,7 +227,7 @@ func (wal *WAL) encodeTransaction(nodes []NodeRecord, allocationPages []Allocati
 	for index := range nodes {
 		node := &nodes[index]
 		var err error
-		transaction, err = wal.appendNodeRecord(transaction, node, txid)
+		transaction, err = wal.appendNodeRecord(transaction, node, txid, base)
 		if err != nil {
 			return nil, err
 		}
@@ -235,8 +236,8 @@ func (wal *WAL) encodeTransaction(nodes []NodeRecord, allocationPages []Allocati
 	}
 	for _, record := range allocationPages {
 		header := RecordHeader{Type: RecordTypeAllocation, PageID: record.PageID, TxID: txid}
-		if base, ok := wal.patchBase(record.PageID); ok && base.Header.Type == RecordTypeAllocation && len(base.Payload) == len(record.Payload) {
-			transaction = wal.appendPageChange(transaction, header, base.Payload, record.Payload)
+		if committed, ok := base(record.PageID); ok && committed.Header.Type == RecordTypeAllocation && len(committed.Payload) == len(record.Payload) {
+			transaction = wal.appendPageChange(transaction, header, committed.Payload, record.Payload)
 		} else {
 			transaction = appendEncodedPayloadRecord(transaction, header, record.Payload, wal.checksumSeed)
 		}
@@ -257,21 +258,10 @@ func (wal *WAL) encodeTransaction(nodes []NodeRecord, allocationPages []Allocati
 	return transaction, nil
 }
 
-// patchBase returns the committed image of a page that a patch can change.
-// A page has a patch base only when the current WAL generation already holds an image of it: a complete image, maybe with later patches.
-// So the first change to a page after a checkpoint has no patch base and writes a complete image.
-// Recovery then never needs a main-file page as the base of a patch, because a partial checkpoint can damage that page.
-// A checkpoint clears the overlay only after the WAL truncate succeeds, so a failed checkpoint keeps every patch base.
-// Node heads and allocation pages use this rule.
-func (wal *WAL) patchBase(pageID page.ID) (CommittedPage, bool) {
-	committed, ok := wal.overlay[pageID]
-	return committed, ok
-}
-
 // appendPageChange appends a record that changes the committed image of one page into image.
 // The record is a byte patch when that is smaller, and otherwise the complete image. header names the complete image type.
 // It appends nothing when image equals committed: the WAL then already holds the latest image of the page.
-// committed must be the patch base of the page (see patchBase), with the size of image.
+// committed must be the patch base of the page (see [WAL.Commit]), with the size of image.
 func (wal *WAL) appendPageChange(transaction []byte, header RecordHeader, committed, image []byte) []byte {
 	wal.patchBuffer = appendChangedBytePatchRanges(wal.patchBuffer[:0], 0, committed, image)
 	if len(wal.patchBuffer) == 0 {
@@ -287,14 +277,14 @@ func (wal *WAL) appendPageChange(transaction []byte, header RecordHeader, commit
 // appendNodeRecord writes one complete logical image or one patch for a node head.
 // A changed span size starts with a complete image. The first change after a
 // checkpoint also starts with a complete image, so replay never needs main-file bytes.
-func (wal *WAL) appendNodeRecord(transaction []byte, record *NodeRecord, txid TxID) ([]byte, error) {
+func (wal *WAL) appendNodeRecord(transaction []byte, record *NodeRecord, txid TxID, base func(page.ID) (CommittedPage, bool)) ([]byte, error) {
 	targetSize := btree.WALNodeEncodedSize(record.Final)
 	header := RecordHeader{Type: RecordTypeNode, PageID: record.Final.PageID(), TxID: txid}
 	if record.Original != nil && record.Original.PageID() != header.PageID {
 		return nil, fmt.Errorf("WAL node page %d, original page %d: %w", header.PageID, record.Original.PageID(), ErrNodePageMismatch)
 	}
-	base, hasBase := wal.patchBase(header.PageID)
-	if record.Original == nil || !hasBase || base.Header.Type != RecordTypeNode ||
+	committed, hasBase := base(header.PageID)
+	if record.Original == nil || !hasBase || committed.Header.Type != RecordTypeNode ||
 		btree.NodePageCount(record.Original, wal.pageSize) != btree.NodePageCount(record.Final, wal.pageSize) {
 		return appendEncodedNodeRecord(transaction, header, record.Final, wal.checksumSeed), nil
 	}
@@ -526,13 +516,12 @@ func (wal *WAL) Sync() error {
 // A failed sync stops this WAL because earlier commits can then have an unknown storage state.
 // The caller must hold its database operation lock.
 func (wal *WAL) ForceSync() error {
-	if wal.appendFailure != nil {
-		return wal.appendFailure
+	if err := wal.AppendFailure(); err != nil {
+		return err
 	}
 	wal.hasUnsyncedWrites = true
 	if err := wal.Sync(); err != nil {
-		wal.appendFailure = fmt.Errorf("%w: %w", ErrWriteFailed, err)
-		return wal.appendFailure
+		return wal.stop(err)
 	}
 	return nil
 }
@@ -582,9 +571,19 @@ func (wal *WAL) Truncate() error {
 }
 
 // AppendFailure returns the error that stopped commits after a failed append, or nil.
-// The caller must hold the same lock that it holds for [WAL.Commit].
+// It is safe to call while the writer uses the WAL.
 func (wal *WAL) AppendFailure() error {
-	return wal.appendFailure
+	if failure := wal.appendFailure.Load(); failure != nil {
+		return *failure
+	}
+	return nil
+}
+
+// stop records a failed write or sync, which stops every later commit on this WAL, and returns the error.
+func (wal *WAL) stop(err error) error {
+	failure := fmt.Errorf("%w: %w", ErrWriteFailed, err)
+	wal.appendFailure.Store(&failure)
+	return failure
 }
 
 // Delete the WAL file
@@ -607,7 +606,8 @@ func (wal *WAL) Delete() error {
 
 // appendTransaction writes the file header before the first transaction.
 // It writes at [WAL.appendOffset] and advances the WAL size counters.
-func (wal *WAL) appendTransaction(transaction []byte) (bool, error) {
+// It requests a checkpoint, and syncs for it, only when checkpointAllowed is true.
+func (wal *WAL) appendTransaction(transaction []byte, checkpointAllowed bool) (bool, error) {
 	writeOffset := wal.appendOffset
 	bytesWritten := len(transaction)
 	// A write that fails can still leave bytes in the file.
@@ -637,7 +637,7 @@ func (wal *WAL) appendTransaction(transaction []byte) (bool, error) {
 	wal.hasUnsyncedWrites = true
 	wal.bytesSinceCheckpoint += uint64(bytesWritten)
 
-	needsCheckpoint := wal.reachedCheckpointThreshold()
+	needsCheckpoint := checkpointAllowed && wal.reachedCheckpointThreshold()
 	if wal.syncOnCommit || (needsCheckpoint && wal.syncOnCheckpoint) {
 		if err := wal.Sync(); err != nil {
 			return false, err

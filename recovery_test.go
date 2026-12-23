@@ -255,7 +255,7 @@ func TestRecovery_PartialCheckpoint(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			offset := int(rootID) * int(db.meta.PageSize())
+			offset := int(rootID) * int(db.committedMeta().PageSize())
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -498,10 +498,10 @@ func TestRecovery_UsesSyncMode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			db.wal.ClearCommittedRecordsForTesting()
+			db.index.Reset()
 			syncErr := errors.New("recovery WAL sync failed")
 			db.wal.SetSyncFileForTesting(func() error { return syncErr })
-			err = db.ingestWalRecords(committed)
+			err = db.ingestWalRecords(committed, db.committedMeta(), db.committedAllocation())
 			if mode == SyncNone {
 				if err != nil {
 					t.Fatalf("SyncNone recovery called sync: %v", err)
@@ -553,7 +553,7 @@ func TestRecovery_DamagedMetadataPageSizeKeepsCommittedData(t *testing.T) {
 	value := bytes.Repeat([]byte{'v'}, 3000)
 	// The checkpoint writes only when the damaged page size divides the file size, so the file gets a multiple of 3 pages.
 	keys := 0
-	for keys == 0 || (db.meta.LastPage()+1)%3 != 0 {
+	for keys == 0 || (db.committedMeta().LastPage()+1)%3 != 0 {
 		if err := db.Put(testBucketName, fmt.Appendf(nil, "key-%03d", keys), value); err != nil {
 			t.Fatal(err)
 		}
@@ -683,7 +683,7 @@ func TestRecovery_FindsMetadataPage1AfterPage0Damage(t *testing.T) {
 				t.Fatalf("Open with damaged metadata page 0: %v", err)
 			}
 			defer reopened.Close()
-			if got := reopened.meta.PageSize(); got != databasePageSize {
+			if got := reopened.committedMeta().PageSize(); got != databasePageSize {
 				t.Fatalf("page size: got %d, want %d", got, databasePageSize)
 			}
 			for index := range keys {
@@ -743,7 +743,7 @@ func TestOpenIgnoresDroppedAllocationSegmentInWAL(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			meta := *initial.meta
+			meta := *initial.committedMeta()
 			if err := initial.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -765,13 +765,13 @@ func TestOpenIgnoresDroppedAllocationSegmentInWAL(t *testing.T) {
 			meta.SetLastPage(bitmap.segmentPageID(len(bitmap.segments) - 1))
 			meta.AdvanceGeneration()
 			meta.RefreshChecksum()
-			if _, err := log.Commit(nil, []wal.AllocationRecord{{PageID: recordPageID, Payload: bitmap.encodeSegment(firstDropped)}}, page.EncodeMeta(&meta), nil); err != nil {
+			if _, _, _, err := log.Commit(nil, []wal.AllocationRecord{{PageID: recordPageID, Payload: bitmap.encodeSegment(firstDropped)}}, page.EncodeMeta(&meta), noPatchBase, true); err != nil {
 				t.Fatal(err)
 			}
 			meta.SetLastPage(initialLastPage)
 			meta.AdvanceGeneration()
 			meta.RefreshChecksum()
-			if _, err := log.Commit(nil, nil, page.EncodeMeta(&meta), nil); err != nil {
+			if _, _, _, err := log.Commit(nil, nil, page.EncodeMeta(&meta), noPatchBase, true); err != nil {
 				t.Fatal(err)
 			}
 			if err := log.Close(); err != nil {
@@ -789,7 +789,7 @@ func TestOpenIgnoresDroppedAllocationSegmentInWAL(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reopened.Close()
-			if _, found := reopened.wal.CommittedRecord(segmentPageID); found {
+			if _, found := reopened.index.patchBase(segmentPageID); found {
 				t.Fatalf("recovery kept dropped allocation page %d", segmentPageID)
 			}
 		})
@@ -804,7 +804,7 @@ func TestRecoverySkipsOldPatchesAfterFreeOrFullNode(t *testing.T) {
 	}
 	defer db.Close()
 
-	rootID := db.meta.Root()
+	rootID := db.committedMeta().Root()
 	root := btree.NewLeafNode(rootID)
 	fullRoot := btree.EncodeWALNode(root)
 	records := []wal.WALRecord{
@@ -815,13 +815,13 @@ func TestRecoverySkipsOldPatchesAfterFreeOrFullNode(t *testing.T) {
 		{Header: wal.RecordHeader{Type: wal.RecordTypeEntryPatch, PageID: rootID, TxID: 1}, Payload: []byte{0xff}},
 		{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: rootID, TxID: 2}, Payload: fullRoot},
 	}
-	if err := db.loadCommittedIntoOverlay(records); err != nil {
+	if err := db.loadCommittedIntoIndex(records, db.committedMeta(), db.committedAllocation()); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := db.wal.CommittedRecord(rootID + 1); ok {
+	if _, ok := db.index.patchBase(rootID + 1); ok {
 		t.Fatal("recovery kept a freed page")
 	}
-	got, ok := db.wal.CommittedRecord(rootID)
+	got, ok := db.index.patchBase(rootID)
 	if !ok || got.Header.Type != wal.RecordTypeNode || !bytes.Equal(got.Payload, fullRoot) {
 		t.Fatalf("recovered root: found=%t type=%d", ok, got.Header.Type)
 	}
@@ -841,7 +841,7 @@ func TestRecoveryRejectsPatchWithoutCompleteImage(t *testing.T) {
 			records := []wal.WALRecord{
 				{Header: wal.RecordHeader{Type: recordType, PageID: firstTreePageID, TxID: 1}},
 			}
-			if err := db.loadCommittedIntoOverlay(records); !errors.Is(err, page.ErrInvalid) {
+			if err := db.loadCommittedIntoIndex(records, db.committedMeta(), db.committedAllocation()); !errors.Is(err, page.ErrInvalid) {
 				t.Fatalf("patch without a complete image: got %v, want ErrInvalid", err)
 			}
 		})
@@ -1265,7 +1265,7 @@ func TestMetaFromCommittedRecords_NoMetadata(t *testing.T) {
 	}
 }
 
-func TestLoadCommittedIntoOverlay_RejectsInvalidLeafDescriptor(t *testing.T) {
+func TestLoadCommittedIntoIndex_RejectsInvalidLeafDescriptor(t *testing.T) {
 	meta := page.NewMeta(4096)
 	node := btree.NewLeafNode(meta.Root())
 	if err := node.InsertEntry(btree.NewEntry(0, []byte("key"), []byte("value"))); err != nil {
@@ -1282,13 +1282,13 @@ func TestLoadCommittedIntoOverlay_RejectsInvalidLeafDescriptor(t *testing.T) {
 		},
 		{Header: wal.RecordHeader{Type: wal.RecordTypeCommit, TxID: txID}},
 	}
-	db := &DB{meta: meta, allocation: newAllocationBitmap(4096), wal: wal.New(wal.Config{PageSize: 4096})}
+	db := &DB{wal: wal.New(wal.Config{PageSize: 4096})}
 	committed := committedWALRecords(records)
 
-	if err := db.loadCommittedIntoOverlay(committed); !errors.Is(err, ErrInvalid) {
+	if err := db.loadCommittedIntoIndex(committed, meta, newAllocationBitmap(4096)); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("read-only recovery error: got %v, want ErrInvalid", err)
 	}
-	if db.wal.Stats().CommittedRecordCount != 0 {
+	if db.index.Len() != 0 {
 		t.Fatal("read-only recovery published an invalid node")
 	}
 }
@@ -1321,7 +1321,7 @@ func TestRecovery_SyncNoneWAL(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if db.wal.Stats().CommittedRecordCount == 0 {
+			if db.index.Len() == 0 {
 				t.Fatal("fixture has no committed WAL data")
 			}
 			closeWithoutCheckpoint(t, db)
@@ -1368,17 +1368,17 @@ func TestAllocationBytePatchRecoversInReadOnlyAndWritableModes(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, record := range records {
-			patched = patched || record.Header.Type == wal.RecordTypeBytePatch && db.allocation.isSegmentPage(record.Header.PageID)
+			patched = patched || record.Header.Type == wal.RecordTypeBytePatch && db.committedAllocation().isSegmentPage(record.Header.PageID)
 		}
 	}
-	allocated := db.allocation.allocatedPageCount()
+	allocated := db.committedAllocation().allocatedPageCount()
 	closeWithoutCheckpoint(t, db)
 	for _, readOnly := range []bool{true, false} {
 		recovered, err := Open(path, 0600, &Options{ReadOnly: readOnly, Synchronous: SyncNormal})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := recovered.allocation.allocatedPageCount(); got != allocated {
+		if got := recovered.committedAllocation().allocatedPageCount(); got != allocated {
 			t.Fatalf("readOnly=%t: allocated pages after recovery: got %d, want %d", readOnly, got, allocated)
 		}
 		for index := range keys {

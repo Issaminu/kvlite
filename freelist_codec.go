@@ -140,7 +140,7 @@ func (db *DB) readAllocationBitmap(meta *page.Meta, records []wal.WALRecord) (*a
 		}
 		var data []byte
 		if chain, inWAL := chains[pageID]; inWAL {
-			record, err := db.materializeWALPage(records, chain)
+			record, err := materializeWALPage(records, chain, meta.PageSize())
 			if err != nil {
 				return nil, err
 			}

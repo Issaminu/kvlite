@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Issaminu/kvlite/internal/btree"
 	"github.com/Issaminu/kvlite/internal/fileio"
@@ -22,22 +23,19 @@ const (
 	MaxValueSize = btree.MaxValueSize // MaxValueSize is the largest value length in bytes. A longer value returns ErrValueTooLarge.
 )
 
-// DB is an open handle to a KVLite database in a file or in memory. Create it with [Open] or [OpenMemory]. Its zero value is not usable, and it must not be copied. Its methods accept concurrent calls. Read-only transaction callbacks can run together, but a write callback runs alone. Callers access named buckets through managed transactions or the [DB.Put], [DB.Get], [DB.Delete], and [DB.DeleteBucket] methods.
+// DB is an open handle to a KVLite database in a file or in memory. Create it with [Open] or [OpenMemory]. Its zero value is not usable, and it must not be copied. Its methods accept concurrent calls. Read operations run at the same time as each other and as a write callback, and each read operation sees one committed state. Write callbacks run one at a time. Callers access named buckets through managed transactions or the [DB.Put], [DB.Get], [DB.Delete], and [DB.DeleteBucket] methods.
 type DB struct {
 	path    string
 	options *Options
+	memory  bool      // true for a database that [OpenMemory] created
 	fs      fileio.FS // the file system of the database files; nil for a memory database
 	main    mainFile  // the main file; it has no file for a memory database
 	wal     *wal.WAL  // nil for a memory database
 
-	// Writers, checkpoints, and maintenance change the fields below while they hold operationMu exclusively.
-	// Read operations hold operationMu shared, so these fields do not change while they run.
-	meta          *page.Meta
-	allocation    *allocationBitmap
-	memoryNodes   map[page.ID]*btree.MutableNode // A non-nil map owns all committed nodes of a memory database. It never evicts a live node.
-	activeBackups int                            // A backup keeps the main file unchanged.
-	backupsDone   chan struct{}                  // Closed when the last active backup finishes.
-	stats         Stats
+	// Only writers, checkpoints, and maintenance change the fields below, and they hold operationMu exclusively.
+	// Read operations pin a snapshot of index instead, so they take no lock and do not wait for a writer.
+	index index // the committed page versions and the snapshots that read them
+	stats Stats
 
 	operationMu      sync.RWMutex
 	lifecycleMu      sync.RWMutex
@@ -48,12 +46,13 @@ type DB struct {
 	hasWriteBatchLeader bool
 	// lastWriteBatchShared is true when the last group commit ran more than one callback; operationMu guards it.
 	lastWriteBatchShared bool
-	closing              bool
-	closed               bool
+	// closing and closed are written under lifecycleMu. Get and View read them without the lock, after they pin their snapshot.
+	closing atomic.Bool
+	closed  atomic.Bool
 }
 
 func (db *DB) ensureOpen() error {
-	if db.closed || db.closing {
+	if db.closed.Load() || db.closing.Load() {
 		return ErrDatabaseNotOpen
 	}
 	return nil
@@ -61,10 +60,10 @@ func (db *DB) ensureOpen() error {
 
 // writeFailure returns the WAL or main-file error that stopped this handle, or nil.
 // After that failure, data operations must stop because the saved state is unknown.
-// The caller must hold operationMu.
+// It is safe to call without operationMu.
 func (db *DB) writeFailure() error {
-	if db.main.failure != nil {
-		return db.main.failure
+	if failure := db.main.failure.Load(); failure != nil {
+		return *failure
 	}
 	if db.wal == nil {
 		return nil
@@ -182,14 +181,16 @@ func open(path string, mode os.FileMode, options *Options, fsys fileio.FS) (*DB,
 		// A crash while Open creates the database can leave an empty file, and a read-only handle cannot create the database.
 		return db.failOpen(fmt.Errorf("database file is empty: %w", os.ErrNotExist))
 	}
+	// meta and allocation hold the committed state until Open publishes the first snapshot.
+	var meta *page.Meta
 	var mainMetaErr error
 	var walPageSize int64
 	if isNew {
-		db.meta = page.NewMeta(db.options.pageSize)
-		db.meta.SetDataPageChecksums(db.options.DataPageChecksums)
-		walPageSize = db.meta.PageSize()
+		meta = page.NewMeta(db.options.pageSize)
+		meta.SetDataPageChecksums(db.options.DataPageChecksums)
+		walPageSize = meta.PageSize()
 	} else {
-		db.meta, walPageSize, mainMetaErr = db.readValidMainMeta()
+		meta, walPageSize, mainMetaErr = db.readValidMainMeta()
 		if mainMetaErr != nil {
 			mainMetaErr = fmt.Errorf("read db meta: %w", mainMetaErr)
 		}
@@ -234,16 +235,16 @@ func open(path string, mode os.FileMode, options *Options, fsys fileio.FS) (*DB,
 		if committedMeta.PageSize() != walPageSize {
 			return db.failOpen(fmt.Errorf("WAL metadata page size %d does not match the page size %d that Open used for the WAL: %w", committedMeta.PageSize(), walPageSize, page.ErrInvalid))
 		}
-		db.meta = committedMeta
+		meta = committedMeta
 	}
 
 	if isNew {
-		if err := db.initializeNewDatabase(); err != nil {
+		if err := db.initializeNewDatabase(meta); err != nil {
 			return db.failOpen(err)
 		}
 	}
 	// Check the final allocation view before writable recovery can copy WAL pages into the main file and clear the WAL.
-	db.allocation, err = db.readAllocationBitmap(db.meta, committed)
+	allocation, err := db.readAllocationBitmap(meta, committed)
 	if err != nil {
 		return db.failOpen(err)
 	}
@@ -255,19 +256,21 @@ func open(path string, mode os.FileMode, options *Options, fsys fileio.FS) (*DB,
 			return db.failOpen(err)
 		}
 	}
-	// A remaining WAL can contain committed data from an unclean close, an interrupted checkpoint, or failed cleanup. Writable recovery copies committed records to the main file. Read-only recovery keeps them in the WAL overlay.
-	if err := db.replayWAL(committed); err != nil {
+	// A remaining WAL can contain committed data from an unclean close, an interrupted checkpoint, or failed cleanup. Writable recovery copies committed records to the main file. Read-only recovery keeps them in the index.
+	if err := db.replayWAL(committed, meta, allocation); err != nil {
 		return db.failOpen(err)
 	}
 	// Writable recovery can replace either main-file metadata copy. Select and validate the copies again before a root page is read. Read-only recovery already selected main-file metadata or adopted validated WAL metadata.
 	if !db.options.ReadOnly {
-		db.meta, _, err = db.readValidMainMeta()
+		meta, _, err = db.readValidMainMeta()
 		if err != nil {
 			return db.failOpen(err)
 		}
 	}
+	// A read-only handle keeps recovered WAL pages in the index. Its snapshots read them with the recovered transaction IDs.
+	db.publishSnapshot(db.wal.LastTxID(), meta, allocation)
 	// Check the complete catalog root, so a damaged root fails Open and not a later transaction.
-	if _, err := db.checkNode(db.meta.Root()); err != nil {
+	if _, err := db.checkNode(meta.Root()); err != nil {
 		return db.failOpen(err)
 	}
 	if err := db.main.mapWholeFile(); err != nil {
@@ -293,25 +296,21 @@ func open(path string, mode os.FileMode, options *Options, fsys fileio.FS) (*DB,
 	return db, nil
 }
 
-// initializeNewDatabase writes the metadata, bitmap, and root of an empty database.
+// initializeNewDatabase writes meta, an empty bitmap, and an empty root.
 // It commits them to the WAL before the main file.
-func (db *DB) initializeNewDatabase() error {
-	allocation := newAllocationBitmap(db.meta.PageSize())
-	root := btree.NewLeafNode(db.meta.Root())
-	db.meta.RefreshChecksum()
+func (db *DB) initializeNewDatabase(meta *page.Meta) error {
+	allocation := newAllocationBitmap(meta.PageSize())
+	root := btree.NewLeafNode(meta.Root())
+	meta.RefreshChecksum()
 	nodes := []wal.NodeRecord{{Final: root}}
 	pages := make([]wal.AllocationRecord, len(allocation.segments))
 	for i := range allocation.segments {
 		pages[i] = wal.AllocationRecord{PageID: allocation.segmentPageID(i), Payload: allocation.encodeSegment(i)}
 	}
-	if _, err := db.wal.Commit(nodes, pages, page.EncodeMeta(db.meta), nil); err != nil {
+	if err := db.persist(nodes, pages, page.EncodeMeta(meta)); err != nil {
 		return fmt.Errorf("commit new database: %w", err)
 	}
-	size, err := db.logicalFileSize()
-	if err != nil {
-		return err
-	}
-	if err := db.wal.Checkpoint(db.main.file, size, db.meta.DataPageChecksums()); err != nil {
+	if err := db.checkpointAll(meta); err != nil {
 		return fmt.Errorf("checkpoint new database: %w", err)
 	}
 	return nil
@@ -362,7 +361,7 @@ func (db *DB) Sync() error {
 	if err := db.writeFailure(); err != nil {
 		return err
 	}
-	if db.memoryNodes != nil {
+	if db.memory {
 		return nil
 	}
 	// Persist an empty recovery truncate too, so an older WAL cannot return after main-file writes reach storage.
@@ -377,38 +376,41 @@ func (db *DB) Sync() error {
 
 // Close releases the database resources. For a writable file database, it first checkpoints committed WAL data and removes the WAL. SyncNone adds no storage synchronization at close. After [ErrWALWriteFailed] or [ErrDatabaseWriteFailed], Close only releases resources. A memory database discards all data without file operations.
 //
-// Close prevents new data operations and waits for active operations to finish. After Close succeeds, data operations return [ErrDatabaseNotOpen], but [DB.Path] remains available. If Close returns an error, the database remains open so the caller can retry, but some cleanup can remain incomplete.
+// Close prevents new data operations and waits for active operations to finish.
+// Active operations include running [DB.View] callbacks and [DB.Get] calls, so a long callback delays Close.
+// Do not call Close from a callback, because Close then waits for that callback and does not return.
+// After Close succeeds, data operations return [ErrDatabaseNotOpen], but [DB.Path] remains available. If Close returns an error, the database remains open so the caller can retry, but some cleanup can remain incomplete.
 func (db *DB) Close() error {
 	db.lifecycleMu.Lock()
 	if err := db.ensureOpen(); err != nil {
 		db.lifecycleMu.Unlock()
 		return err
 	}
-	db.closing = true
+	db.closing.Store(true)
 	db.lifecycleMu.Unlock()
 
 	// closing prevents beginOperation from adding another operation while Wait is in progress. All queued updates finish before close touches the files.
 	db.activeOperations.Wait()
+	// Get and View take no lifecycle lock. Their pin keeps the handle open: they pin and then check closing, and Close sets closing and then waits for the pins.
+	db.index.waitForNoReads()
 	db.operationMu.Lock()
 	err := db.close()
 	db.operationMu.Unlock()
 
 	db.lifecycleMu.Lock()
 	if err != nil {
-		db.closing = false
+		db.closing.Store(false)
 		db.lifecycleMu.Unlock()
 		return err
 	}
-	db.closed = true
+	db.closed.Store(true)
 	db.lifecycleMu.Unlock()
 	return nil
 }
 
 func (db *DB) close() error {
-	if db.memoryNodes != nil {
-		db.memoryNodes = nil
-		db.meta = nil
-		db.allocation = nil
+	if db.memory {
+		db.index.Reset()
 		return nil
 	}
 	// A read-only handle only closes its files.
@@ -424,7 +426,13 @@ func (db *DB) close() error {
 		return nil
 	}
 
-	if db.wal != nil && db.wal.Stats().CommittedRecordCount != 0 {
+	// Close waited for every read operation, so the checkpoint is complete, and it removes any free tail pages that a reader kept.
+	if db.wal != nil && (!db.index.Empty() || db.mainFileHasFreeTail()) {
+		// A Get that starts now pins for a moment before it sees closing, and it reads no page.
+		// Unmap first, so such a pin cannot hold a mapping that stops the truncate.
+		if err := db.main.unmapAll(); err != nil {
+			return err
+		}
 		if err := db.checkpointWAL(); err != nil {
 			return err
 		}
@@ -546,7 +554,8 @@ func (db *DB) DeleteBucket(bucketName []byte) error {
 }
 
 // Get returns an owned copy of the value stored under key in the top-level bucket named bucketName.
-// It reads one committed database state without creating a transaction.
+// It reads the newest committed state at its start, without creating a transaction.
+// It does not wait for a write callback, and a write callback does not wait for it.
 //
 // The bucket must already exist.
 // An empty bucket name returns [ErrBucketNameRequired].
@@ -556,30 +565,25 @@ func (db *DB) DeleteBucket(bucketName []byte) error {
 // The caller can retain and change the returned slice.
 // A stored empty value returns a non-nil slice with length zero.
 func (db *DB) Get(bucketName, key []byte) ([]byte, error) {
-	// Get has no callback: this lock keeps the handle open until its owned result is ready.
-	db.lifecycleMu.RLock()
-	defer db.lifecycleMu.RUnlock()
-	if err := db.ensureOpen(); err != nil {
+	// The pinned snapshot keeps the root, page versions, and mapped bytes unchanged during both lookups, and keeps the handle open until the owned result is ready.
+	pin, err := db.beginRead()
+	if err != nil {
 		return nil, err
 	}
-
-	// Keep the root, WAL pages, and mapped bytes unchanged during both lookups.
-	db.operationMu.RLock()
-	defer db.operationMu.RUnlock()
-
-	return db.getCommittedValue(bucketName, key)
+	defer db.index.unpin(pin)
+	return db.getCommittedValue(pin.snapshot, bucketName, key)
 }
 
-// getCommittedValue returns an owned value while the caller holds operationMu
-// for reading and keeps the database open through the result copy.
-func (db *DB) getCommittedValue(bucketName, key []byte) ([]byte, error) {
+// getCommittedValue returns an owned value from snapshot s.
+// The caller keeps s pinned and the database open through the result copy.
+func (db *DB) getCommittedValue(s *snapshot, bucketName, key []byte) ([]byte, error) {
 	if err := db.writeFailure(); err != nil {
 		return nil, err
 	}
 	if len(bucketName) == 0 {
 		return nil, ErrBucketNameRequired
 	}
-	bucketEntry, found, err := db.findCommittedEntry(db.meta.Root(), bucketName)
+	bucketEntry, found, err := s.findEntry(s.meta.Root(), bucketName)
 	if err != nil {
 		return nil, err
 	}
@@ -591,7 +595,7 @@ func (db *DB) getCommittedValue(bucketName, key []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	entry, found, err := db.findCommittedEntry(bucketRootPageID, key)
+	entry, found, err := s.findEntry(bucketRootPageID, key)
 	if err != nil {
 		return nil, err
 	}
@@ -612,7 +616,7 @@ func (db *DB) getCommittedValue(bucketName, key []byte) ([]byte, error) {
 // The bucket must exist even when keys is empty. Empty input returns an empty result slice.
 // Bucket and key errors match [DB.Get], except that missing keys cause no error. Any error returns no results.
 // The caller must keep bucketName, keys and their bytes unchanged until GetBatch returns; their order is not modified.
-// Reads wait for active writes. Do not call GetBatch inside a transaction callback; use [Bucket.GetBatch] there.
+// Reads do not wait for active writes. Do not call GetBatch inside a transaction callback; use [Bucket.GetBatch] there.
 func (db *DB) GetBatch(bucketName []byte, keys [][]byte) ([][]byte, error) {
 	if len(keys) == 1 {
 		value, err := db.Get(bucketName, keys[0])
@@ -767,7 +771,7 @@ func (db *DB) readValidMainMeta() (selected *page.Meta, walPageSize int64, err e
 		return meta1, meta1.PageSize(), nil
 	}
 
-	// WAL decoding needs a page size before it can recover metadata. A supported field from an invalid metadata copy can set this size. It never makes that copy valid or assigns it to db.meta.
+	// WAL decoding needs a page size before it can recover metadata. A supported field from an invalid metadata copy can set this size. It never makes that copy valid or uses it as the committed metadata.
 	// A copy of page 1 at the offset that its own field gives is the better source, because two facts agree there.
 	if walPageSize == 0 && meta0 != nil && validMetaPageSize(meta0.PageSize()) {
 		walPageSize = meta0.PageSize()
@@ -785,7 +789,7 @@ func (tx *Tx) putManaged(bucketName, key, value []byte) error {
 	if err != nil {
 		return err
 	}
-	if tx.db.memoryNodes == nil && int64(len(value)) > tx.meta.PageSize() {
+	if !tx.db.memory && int64(len(value)) > tx.meta.PageSize() {
 		return bucket.putBucketEntry(btree.NewEntryBorrowingValue(key, value))
 	}
 	return bucket.Put(key, value)

@@ -335,7 +335,7 @@ func (changes *allocationChanges) finalize(meta *page.Meta) bool {
 	}
 	segmentCount := changes.segmentCount
 	changes.dropEmptyTailSegments()
-	// A removed segment can still have an old page image in the WAL overlay.
+	// A removed segment can still have an old page image in the index.
 	// Record its page ID so the commit can remove that image.
 	for index := changes.segmentCount; index < segmentCount; index++ {
 		if changes.obsoleteWALPages == nil {
@@ -562,26 +562,26 @@ func (changes *allocationChanges) dropEmptyTailSegments() {
 	}
 }
 
-// publish makes private segment changes visible at commit.
-// A file database must first complete its WAL commit.
-// The caller must exclude all other database operations.
+// publish returns the committed bitmap that these changes make.
+// It does not change the base bitmap, because snapshots can still read it.
+// Unchanged segments share their bytes with the base bitmap. A changed segment is a private copy.
+// A file database must first complete its WAL commit. The caller must hold the exclusive database operation lock.
 func (changes *allocationChanges) publish() *allocationBitmap {
-	bitmap := changes.base
-	if changes.segmentCount < len(bitmap.segments) {
-		bitmap.segments = bitmap.segments[:changes.segmentCount]
-	} else {
-		for len(bitmap.segments) < changes.segmentCount {
-			bitmap.segments = append(bitmap.segments, allocationSegment{})
-		}
+	base := changes.base
+	bitmap := &allocationBitmap{
+		pageSize:         base.pageSize,
+		groupSegments:    base.groupSegments,
+		segments:         make([]allocationSegment, changes.segmentCount),
+		firstFreeSegment: changes.firstFreeSegment,
+		spanCount:        changes.spanCount,
+		spanCursor:       changes.spanCursor,
 	}
+	copy(bitmap.segments, base.segments[:min(len(base.segments), changes.segmentCount)])
 	for index, segment := range changes.dirtySegments {
 		if index < changes.segmentCount {
 			bitmap.segments[index] = *segment
 		}
 	}
-	bitmap.firstFreeSegment = changes.firstFreeSegment
-	bitmap.spanCount = changes.spanCount
-	bitmap.spanCursor = changes.spanCursor
 	return bitmap
 }
 

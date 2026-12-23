@@ -28,16 +28,13 @@ type Tx struct {
 	buckets         map[string]*Bucket // created after a second top-level bucket so every caller in this tx observes the same in-memory state
 }
 
-// newTx borrows committed state for a read transaction and creates private mutable state for a write transaction.
-func newTx(db *DB, readOnly bool) *Tx {
-	if !readOnly {
-		return newWriteTx(db, writeBatchState{meta: db.meta})
-	}
-
-	tx := &Tx{db: db, meta: db.meta, readOnly: true}
+// newReadTx borrows the committed state of snapshot s for a read transaction.
+// The caller must keep s pinned until the transaction ends.
+func newReadTx(db *DB, s *snapshot) *Tx {
+	tx := &Tx{db: db, meta: s.meta, readOnly: true}
 	tx.store = txTreeStore{
 		tx:        tx,
-		committed: db.nodeReader(),
+		committed: s.nodeReader(),
 	}
 	tx.tree = *btree.NewTree(&tx.store)
 	return tx
@@ -48,7 +45,7 @@ func newWriteTx(db *DB, state writeBatchState) *Tx {
 	tx := &Tx{db: db, meta: state.meta, allocation: state.allocation}
 	tx.store = txTreeStore{tx: tx, committed: db.nodeReader(), baseDirty: state.dirty, dirty: make(map[page.ID]dirtyNode)}
 	tx.tree = state.tree.Fork(&tx.store)
-	tx.tree.SkipIdenticalPuts = db.memoryNodes != nil || (db.options != nil && db.options.Synchronous != SyncFull)
+	tx.tree.SkipIdenticalPuts = db.memory || (db.options != nil && db.options.Synchronous != SyncFull)
 	return tx
 }
 
@@ -62,8 +59,8 @@ func newCommitTx(db *DB, state writeBatchState) *Tx {
 }
 
 // nodeReader returns the reader for this transaction's view of the tree.
-// A read-only transaction has no private changes, so it reads committed storage directly.
-// Its operation lock keeps that storage unchanged, and traversal does not check empty private maps at every node.
+// A read-only transaction has no private changes, so it reads its pinned snapshot directly.
+// The snapshot does not change while the transaction runs, and traversal does not check empty private maps at every node.
 func (tx *Tx) nodeReader() btree.NodeReader {
 	if tx.readOnly {
 		return tx.store.committed
@@ -79,7 +76,8 @@ func (tx *Tx) nodeReader() btree.NodeReader {
 //
 // If a write or sync of the write-ahead log fails during the commit, Update returns an error that matches [ErrWALWriteFailed]. The changes can be saved or lost, because the failed write can still reach storage. The DB then stops. Later transactions, reads, writes, and backups return the same error without calling fn. Close the DB and open it again. Then check the data before you repeat a change that is not safe to apply twice.
 //
-// Only one Update callback runs at a time. Update waits for active [DB.View] callbacks to finish. New View callbacks wait until Update returns.
+// Only one Update callback runs at a time. Update does not wait for [DB.View] callbacks or [DB.Get] calls, and they do not wait for Update.
+// A read operation that starts before Update commits does not see the changes. A read operation that starts after Update returns nil sees them.
 //
 // For a file database in [SyncFull] mode, concurrent Update calls can share one WAL commit. KVLite still runs each callback alone. A later callback can read changes from an earlier successful callback in the same batch before those changes are durable. If the WAL commit fails, Update returns the commit error for each callback that changed data or ran after an earlier change in the batch. That error replaces an error that fn returned, because fn could read changes that the failed commit discards. Act outside the database only after Update returns nil. A memory database commits each callback without a log or file operations.
 //
@@ -89,7 +87,7 @@ func (db *DB) Update(transaction func(tx *Tx) error) error {
 		return err
 	}
 	defer db.endOperation()
-	if db.memoryNodes == nil && db.options.Synchronous == SyncFull {
+	if !db.memory && db.options.Synchronous == SyncFull {
 		return db.submitDurableUpdate(transaction)
 	}
 	db.operationMu.Lock()
@@ -101,7 +99,7 @@ func (db *DB) updateDirect(transaction func(tx *Tx) error) error {
 	if err := db.writeFailure(); err != nil {
 		return err
 	}
-	tx := newTx(db, false)
+	tx := newWriteTx(db, writeBatchState{meta: db.index.newestSnapshot().meta})
 	defer func() { tx.closed = true }()
 
 	if err := transaction(tx); err != nil {
@@ -127,7 +125,7 @@ func (db *DB) updateDirect(transaction func(tx *Tx) error) error {
 	return nil
 }
 
-// commit prepares, writes, and publishes this transaction's private state.
+// commit prepares, writes to the WAL (file mode), stages page versions in the index, and publishes the new snapshot.
 // The caller holds operationMu.
 // A true result requests checkpoint maintenance; the caller chooses when to acknowledge success.
 func (tx *Tx) commit() (bool, error) {
@@ -138,44 +136,61 @@ func (tx *Tx) commit() (bool, error) {
 	for _, change := range tx.store.dirty {
 		change.final.OwnImageBytes()
 	}
-	needsCheckpoint := false
-	var nodes []wal.NodeRecord
-	if db.memoryNodes != nil {
-		// Update holds the write lock until all node and allocation changes are visible.
-		// Retired nodes must leave memory before a later transaction can reuse their page IDs.
-		if tx.allocationOwned {
-			tx.allocation.forEachRetired(func(id page.ID) { delete(db.memoryNodes, id) })
+
+	var retired map[page.ID]struct{}
+	if tx.allocationOwned {
+		retired = tx.allocation.walRetiredPages()
+	}
+
+	var txid wal.TxID
+	var needsCheckpoint bool
+	if db.memory {
+		// Memory mode (no WAL file): stage dirty nodes directly into the index.
+		txid = db.index.newestTxID() + 1
+		db.index.publishRetired(txid, retired)
+		for id, change := range tx.store.dirty {
+			db.index.push(id, &pageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: id, TxID: txid}, Node: change.final}})
 		}
 	} else {
-		var encodedMeta []byte
-		nodes, encodedMeta = makeWALCommitData(tx.store.dirty, tx.meta, tx.metaDirty)
-		var allocation *allocationChanges
+		// Step 1 (Disk I/O): write changed pages, allocation records, and metadata to the WAL file.
+		nodes, encodedMeta := makeWALCommitData(tx.store.dirty, tx.meta, tx.metaDirty)
 		var allocationPages []wal.AllocationRecord
 		if tx.allocationOwned {
-			allocation = tx.allocation
 			allocationPages = tx.allocation.pageRecords()
 		}
 		if len(nodes) == 0 && len(allocationPages) == 0 && len(encodedMeta) == 0 {
 			return false, nil
 		}
+		var pages []wal.CommittedPage
 		var err error
-		needsCheckpoint, err = db.persist(nodes, allocationPages, encodedMeta, allocation)
+		txid, pages, needsCheckpoint, err = db.wal.Commit(nodes, allocationPages, encodedMeta, db.index.patchBase, db.index.checkpointCanCopy())
+		defer db.wal.ReleasePages()
 		if err != nil {
 			return false, err
 		}
+
+		// Step 2 (Index): stage the committed page versions behind the current snapshot.
+		if txid != 0 {
+			db.index.publishCommit(txid, pages, retired)
+		}
 	}
-	db.meta = tx.meta
+
+	allocation := db.index.newestSnapshot().allocation
 	if tx.allocationOwned {
-		db.allocation = tx.allocation.publish()
+		allocation = tx.allocation.publish()
 		db.stats.PagesReused += tx.allocation.pagesReused
 		db.stats.PagesRetired += tx.allocation.pagesRetired
 		db.stats.TailPagesReclaimed += tx.allocation.tailPagesRemoved
 	}
-	if db.memoryNodes != nil {
-		for _, dirty := range tx.store.dirty {
-			db.memoryNodes[dirty.final.PageID()] = dirty.final
-		}
+	if txid == 0 {
+		// The WAL holds no new version: every page, the metadata page, and each allocation page equals its WAL image.
+		// So the newest snapshot already reads this state, and its metadata and allocation bits equal the new ones.
+		// Keep that snapshot, because a new one would need its transaction ID.
+		return needsCheckpoint, nil
 	}
+
+	// Step 3 (Snapshot): flip index.newest so new readers atomically see the whole commit.
+	db.publishSnapshot(txid, tx.meta, allocation)
 	return needsCheckpoint, nil
 }
 
@@ -189,7 +204,7 @@ func (tx *Tx) writableAllocation() *allocationChanges {
 	if tx.allocation != nil {
 		tx.allocation = tx.allocation.clone()
 	} else {
-		tx.allocation = newAllocationChanges(tx.db.allocation)
+		tx.allocation = newAllocationChanges(tx.db.index.newestSnapshot().allocation)
 	}
 	tx.allocationOwned = true
 	return tx.allocation
@@ -230,24 +245,27 @@ func makeWALCommitData(dirty map[page.ID]dirtyNode, meta *page.Meta, metaDirty b
 	return nodes, encodedMeta
 }
 
-// View runs fn in one read-only transaction. Every read in fn sees the same database state. Writes through the Tx or its buckets return [ErrTxNotWritable].
+// View runs fn in one read-only transaction. Every read in fn sees the same committed database state: the newest state when View starts. Writes through the Tx or its buckets return [ErrTxNotWritable].
 //
-// Several View callbacks can run at the same time. A View callback waits while [DB.Update] runs. Update waits for all active View callbacks to return.
+// View callbacks run at the same time as each other and as a [DB.Update] callback. View does not wait for Update, and Update does not wait for View.
+// A View callback that runs for a long time keeps the page versions of its state in memory, and a checkpoint cannot copy newer versions to the main file until it returns.
+// The write-ahead log can then grow past [Options.CheckpointThresholdBytes].
+//
+// [DB.Close] waits until fn returns.
+// After Close starts, View returns [ErrDatabaseNotOpen] without calling fn.
 //
 // Do not start another transaction from fn. Use the Tx passed to fn. View returns the error from fn. If fn panics, View closes the transaction before the panic continues. After [ErrWALWriteFailed] or [ErrDatabaseWriteFailed], View returns that error without calling fn.
 func (db *DB) View(transaction func(tx *Tx) error) error {
-	if err := db.beginOperation(); err != nil {
+	// The read operation and its pin last until fn returns.
+	pin, err := db.beginRead()
+	if err != nil {
 		return err
 	}
-	defer db.endOperation()
-
-	db.operationMu.RLock()
-	defer db.operationMu.RUnlock()
-
+	defer db.index.unpin(pin)
 	if err := db.writeFailure(); err != nil {
 		return err
 	}
-	tx := newTx(db, true)
+	tx := newReadTx(db, pin.snapshot)
 	defer func() { tx.closed = true }()
 	return transaction(tx)
 }
@@ -291,13 +309,14 @@ func (tx *Tx) putCatalogEntry(entry btree.Entry) error {
 	return nil
 }
 
-// persist writes a prepared transaction to the WAL.
-// allocation is nil when the transaction did not change page ownership.
-// The caller publishes its private metadata and nodes only after this succeeds.
-func (db *DB) persist(nodes []wal.NodeRecord, allocationPages []wal.AllocationRecord, encodedMeta []byte, allocation *allocationChanges) (bool, error) {
-	var retired map[page.ID]struct{}
-	if allocation != nil {
-		retired = allocation.walRetiredPages()
+// persist writes raw records to the WAL and stages them in the index.
+// Used by database initialization and recovery tests; normal commits run inline in [Tx.commit].
+func (db *DB) persist(nodes []wal.NodeRecord, allocationPages []wal.AllocationRecord, encodedMeta []byte) error {
+	txid, pages, _, err := db.wal.Commit(nodes, allocationPages, encodedMeta, db.index.patchBase, db.index.checkpointCanCopy())
+	defer db.wal.ReleasePages()
+	if err != nil || txid == 0 {
+		return err
 	}
-	return db.wal.Commit(nodes, allocationPages, encodedMeta, retired)
+	db.index.publishCommit(txid, pages, nil)
+	return nil
 }

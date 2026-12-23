@@ -158,7 +158,7 @@ func (db *DB) runWriteBatch(requests []*writeRequest, allowYield bool) bool {
 		return false
 	}
 	state := writeBatchState{
-		meta:  db.meta,
+		meta:  db.index.newestSnapshot().meta,
 		dirty: make(map[page.ID]dirtyNode),
 	}
 	results := make([]writeResult, 0, len(requests))

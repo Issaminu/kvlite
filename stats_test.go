@@ -30,7 +30,7 @@ func openStatsDB(t *testing.T, options *Options) *DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if !db.closed {
+		if !db.closed.Load() {
 			if err := db.Close(); err != nil {
 				t.Error(err)
 			}
@@ -57,7 +57,7 @@ func TestStatsStorageAndWriteCounters(t *testing.T) {
 	wantAllocationPages := uint64(page.AllocationSegmentPages(int64(initial.PageSize)))
 	wantLastPage := uint64(2) + wantAllocationPages
 	wantDataSize := int64(wantLastPage+1) * int64(initial.PageSize)
-	if initial.PageSize != int(db.meta.PageSize()) || initial.LastPageID != wantLastPage || initial.AllocatedPageCount != wantLastPage+1 || initial.DataSize != wantDataSize || initial.FileSize != wantDataSize || initial.AllocationMetadataPageCount != wantAllocationPages {
+	if initial.PageSize != int(db.committedMeta().PageSize()) || initial.LastPageID != wantLastPage || initial.AllocatedPageCount != wantLastPage+1 || initial.DataSize != wantDataSize || initial.FileSize != wantDataSize || initial.AllocationMetadataPageCount != wantAllocationPages {
 		t.Fatalf("initial sizes: %+v", initial)
 	}
 	if err := db.Update(func(tx *Tx) error {
@@ -358,7 +358,7 @@ func TestStatsCheckpointSyncFailure(t *testing.T) {
 func TestStatsConcurrentReadersKeepCacheUnchanged(t *testing.T) {
 	db := openStatsDB(t, &Options{Synchronous: SyncNone, CheckpointThresholdBytes: 1})
 	createBucket(t, db, []byte("data"))
-	recordCount := int(db.meta.PageSize() / 64)
+	recordCount := int(db.committedMeta().PageSize() / 64)
 	if err := db.Update(func(tx *Tx) error {
 		b, err := tx.Bucket([]byte("data"))
 		if err != nil {
@@ -421,7 +421,7 @@ func TestBucketStatsIncludesNestedAndUncommittedData(t *testing.T) {
 	for _, mode := range []Sync{SyncNone, SyncFull} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			db := openStatsDB(t, &Options{Synchronous: mode})
-			valueSize := int(db.meta.PageSize() / 32)
+			valueSize := int(db.committedMeta().PageSize() / 32)
 			var expected BucketStats
 			var closed *Bucket
 			if err := db.Update(func(tx *Tx) error {
@@ -533,7 +533,7 @@ func TestBucketStatsDeletedHandle(t *testing.T) {
 func TestStatsReadOnlyRecoveredWAL(t *testing.T) {
 	source := openStatsDB(t, &Options{Synchronous: SyncNormal})
 	createBucket(t, source, []byte("data"))
-	value := bytes.Repeat([]byte("v"), 3*int(source.meta.PageSize()))
+	value := bytes.Repeat([]byte("v"), 3*int(source.committedMeta().PageSize()))
 	if err := source.Put([]byte("data"), []byte("key"), value); err != nil {
 		t.Fatal(err)
 	}
@@ -582,7 +582,7 @@ func TestBucketStatsIncludesContinuationStorage(t *testing.T) {
 	for _, largeKeys := range []bool{false, true} {
 		t.Run(fmt.Sprintf("large-keys=%t", largeKeys), func(t *testing.T) {
 			db := openStatsDB(t, &Options{Synchronous: SyncNone})
-			pageSize := int(db.meta.PageSize())
+			pageSize := int(db.committedMeta().PageSize())
 			var expected BucketStats
 			if err := db.Update(func(tx *Tx) error {
 				bucket, err := tx.CreateBucket([]byte("data"))

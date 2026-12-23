@@ -46,7 +46,7 @@ func simulatedPut(t *testing.T, db *DB, key, value string) {
 func simulatedCrash(fsys *disk.FS, db *DB) {
 	fsys.Crash()
 	db.lifecycleMu.Lock()
-	db.closed = true
+	db.closed.Store(true)
 	db.lifecycleMu.Unlock()
 }
 
@@ -98,7 +98,7 @@ func TestSimulatedDisk_NilOptionsUseTheSimulatedPageSize(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if got := db.meta.PageSize(); got != simulatedPageSize {
+	if got := db.committedMeta().PageSize(); got != simulatedPageSize {
 		t.Errorf("page size of a new file: got %d, want %d", got, simulatedPageSize)
 	}
 	if got := db.options.CheckpointThresholdBytes; got != defaultCheckpointPageCount*simulatedPageSize {
@@ -220,12 +220,12 @@ func TestSimulatedDisk_FailedRemapDropsStaleMapping(t *testing.T) {
 		t.Fatal(err)
 	}
 	simulatedPut(t, db, "key", "new")
-	// The checkpoint's own Stat succeeds, so the checkpoint completes, and the Stat of the remap fails.
-	fsys.armed, fsys.skip = true, 1
+	// The 2 Stat calls of the checkpoint itself succeed (the shrink check and the copy), so the checkpoint completes, and the Stat of the remap fails.
+	fsys.armed, fsys.skip = true, 2
 	if err := BlackoutCheckpoint(db); err == nil {
 		t.Fatal("the checkpoint did not report the failed remap")
 	}
-	if db.wal.Stats().CommittedRecordCount != 0 {
+	if db.index.Len() != 0 {
 		t.Fatal("the checkpoint kept WAL pages, so this test does not reach the stale mapping")
 	}
 	if value, err := db.Get(testBucketName, []byte("key")); err != nil || string(value) != "new" {

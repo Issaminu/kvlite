@@ -15,11 +15,11 @@ import (
 
 func TestOpenMemory_TransactionsAndClose(t *testing.T) {
 	db := OpenMemory()
-	if db.Path() != "" || db.main.file != nil || db.wal != nil || db.main.mapping != nil || db.writeBatchQueue != nil {
+	if db.Path() != "" || db.main.file != nil || db.wal != nil || db.main.mapping.Load() != nil || db.writeBatchQueue != nil {
 		t.Fatal("memory database has file resources or a write worker")
 	}
 	t.Cleanup(func() {
-		if !db.closed {
+		if !db.closed.Load() {
 			if err := db.Close(); err != nil {
 				t.Error(err)
 			}
@@ -92,7 +92,7 @@ func TestStorageModes_LargeEntriesAndStats(t *testing.T) {
 			values := make([][]byte, len(keys))
 			for i := range keys {
 				keys[i] = bytes.Repeat([]byte{byte('a' + i)}, MaxKeySize)
-				values[i] = bytes.Repeat([]byte{byte(i)}, int(db.meta.PageSize())*3+37)
+				values[i] = bytes.Repeat([]byte{byte(i)}, int(db.committedMeta().PageSize())*3+37)
 			}
 			var pending BucketStats
 			if err := db.Update(func(tx *Tx) error {
@@ -114,7 +114,7 @@ func TestStorageModes_LargeEntriesAndStats(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if pending.KeyN != len(keys) || pending.BucketN != 2 || pending.BranchPageN == 0 || pending.LeafAlloc <= pending.LeafPageN*int(db.meta.PageSize()) {
+			if pending.KeyN != len(keys) || pending.BucketN != 2 || pending.BranchPageN == 0 || pending.LeafAlloc <= pending.LeafPageN*int(db.committedMeta().PageSize()) {
 				t.Fatalf("large entry stats: %+v", pending)
 			}
 			if err := db.View(func(tx *Tx) error {
@@ -165,7 +165,7 @@ func TestStorageModes_LargeEntriesAndStats(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := readStats(t, db)
-			if before.PageSize != int(db.meta.PageSize()) || before.DataSize != int64(before.LastPageID+1)*int64(before.PageSize) {
+			if before.PageSize != int(db.committedMeta().PageSize()) || before.DataSize != int64(before.LastPageID+1)*int64(before.PageSize) {
 				t.Fatalf("logical sizes: %+v", before)
 			}
 			if mode == "memory" && (before.FileSize != 0 || before.WALSize != 0 || before.WALPageCount != 0 || before.WALBytesSinceCheckpoint != 0 || before.CheckpointThresholdBytes != 0 || before.WALBytesWritten != 0 || before.WALCommitCount != 0 || before.CheckpointCount != 0 || before.CheckpointFailureCount != 0 || before.LastCheckpointError != nil) {
@@ -205,11 +205,11 @@ func TestStorageModes_LargeEntriesAndStats(t *testing.T) {
 			if err := db.DeleteBucket(testBucketName); err != nil {
 				t.Fatal(err)
 			}
-			if after := readStats(t, db); after.AllocatedPageCount != uint64(page.AllocationSegmentPages(db.meta.PageSize())+3) {
+			if after := readStats(t, db); after.AllocatedPageCount != uint64(page.AllocationSegmentPages(db.committedMeta().PageSize())+3) {
 				t.Fatalf("large bucket deletion kept pages: %+v", after)
 			}
-			if mode == "memory" && len(db.memoryNodes) != 1 {
-				t.Fatalf("large bucket deletion kept %d nodes", len(db.memoryNodes))
+			if mode == "memory" && db.index.Len() != 1 {
+				t.Fatalf("large bucket deletion kept %d nodes", db.index.Len())
 			}
 		})
 	}
@@ -254,7 +254,7 @@ func newMemoryTestDB(t *testing.T) *DB {
 func TestOpenMemory_TreeGrowthScansAndPageReuse(t *testing.T) {
 	db := newMemoryTestDB(t)
 	const count = 1124
-	value := bytes.Repeat([]byte("x"), int(db.meta.PageSize()/2))
+	value := bytes.Repeat([]byte("x"), int(db.committedMeta().PageSize()/2))
 	key := func(index int) []byte { return fmt.Appendf(nil, "%06d", index) }
 	if err := db.Update(func(tx *Tx) error {
 		bucket, err := tx.Bucket(testBucketName)
@@ -270,8 +270,8 @@ func TestOpenMemory_TreeGrowthScansAndPageReuse(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(db.memoryNodes) <= 1024 {
-		t.Fatalf("tree has only %d nodes", len(db.memoryNodes))
+	if db.index.Len() <= 1024 {
+		t.Fatalf("tree has only %d nodes", db.index.Len())
 	}
 	for index := range count {
 		got, err := db.Get(testBucketName, key(index))
@@ -367,11 +367,11 @@ func TestOpenMemory_TreeGrowthScansAndPageReuse(t *testing.T) {
 	if err := db.DeleteBucket(testBucketName); err != nil {
 		t.Fatal(err)
 	}
-	if len(db.memoryNodes) != 1 {
-		t.Fatalf("bucket deletion kept %d nodes", len(db.memoryNodes))
+	if db.index.Len() != 1 {
+		t.Fatalf("bucket deletion kept %d nodes", db.index.Len())
 	}
 	stats, err = db.Stats()
-	if err != nil || stats.AllocatedPageCount != uint64(page.AllocationSegmentPages(db.meta.PageSize())+3) || stats.TailPagesReclaimed == 0 || stats.WALBytesWritten != 0 || stats.CheckpointCount != 0 {
+	if err != nil || stats.AllocatedPageCount != uint64(page.AllocationSegmentPages(db.committedMeta().PageSize())+3) || stats.TailPagesReclaimed == 0 || stats.WALBytesWritten != 0 || stats.CheckpointCount != 0 {
 		t.Fatalf("stats after deletion: %+v, %v", stats, err)
 	}
 }
@@ -467,8 +467,8 @@ func TestOpenMemory_NestedBucketRollback(t *testing.T) {
 	if err := db.DeleteBucket(testBucketName); err != nil {
 		t.Fatal(err)
 	}
-	if len(db.memoryNodes) != 1 {
-		t.Fatalf("nested deletion kept %d nodes", len(db.memoryNodes))
+	if db.index.Len() != 1 {
+		t.Fatalf("nested deletion kept %d nodes", db.index.Len())
 	}
 }
 

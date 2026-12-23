@@ -5,6 +5,7 @@ import (
 
 	"github.com/Issaminu/kvlite/internal/btree"
 	"github.com/Issaminu/kvlite/internal/page"
+	"github.com/Issaminu/kvlite/internal/wal"
 )
 
 // OpenMemory creates an empty database that stores all data in memory.
@@ -24,10 +25,12 @@ func OpenMemory() *DB {
 	meta := page.NewMeta(int64(os.Getpagesize()))
 	root := btree.NewLeafNode(meta.Root())
 	options := defaultOptions(meta.PageSize())
-	return &DB{
-		meta:        meta,
-		memoryNodes: map[page.ID]*btree.MutableNode{root.PageID(): root},
-		options:     &options,
-		allocation:  newAllocationBitmap(meta.PageSize()),
+	db := &DB{
+		memory:  true,
+		options: &options,
 	}
+	// The index holds every page of a memory database. Transaction 1 creates the empty catalog root.
+	db.index.push(root.PageID(), &pageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: root.PageID(), TxID: 1}, Node: root}})
+	db.publishSnapshot(1, meta, newAllocationBitmap(meta.PageSize()))
+	return db
 }

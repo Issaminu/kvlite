@@ -75,8 +75,10 @@ func (db *DB) Stats() (Stats, error) {
 	db.operationMu.RLock()
 	defer db.operationMu.RUnlock()
 
+	// The read lock stops commits, so the newest snapshot holds the committed state for the whole call.
+	committed := db.index.newestSnapshot()
 	result := db.stats
-	result.PageSize = int(db.meta.PageSize())
+	result.PageSize = int(committed.meta.PageSize())
 	var err error
 	result.DataSize, err = db.logicalFileSize()
 	if err != nil {
@@ -93,17 +95,17 @@ func (db *DB) Stats() (Stats, error) {
 		if err != nil {
 			return Stats{}, err
 		}
-		result.WALPageCount = db.wal.CommittedPageCount()
+		result.WALPageCount = db.index.committedPageCount(committed.meta.PageSize())
 		result.WALBytesSinceCheckpoint = stats.BytesSinceCheckpoint
 		result.CheckpointThresholdBytes = stats.CheckpointThresholdBytes
 		result.WALBytesWritten = stats.TotalBytesWritten
 		result.WALCommitCount = stats.CommitCount
 		result.CheckpointCount = stats.CheckpointCount
 	}
-	result.AllocatedPageCount = db.allocation.allocatedPageCount()
-	result.LastPageID = uint64(db.meta.LastPage())
+	result.AllocatedPageCount = committed.allocation.allocatedPageCount()
+	result.LastPageID = uint64(committed.meta.LastPage())
 	result.ReusablePageCount = result.LastPageID + 1 - result.AllocatedPageCount
-	result.AllocationMetadataPageCount = uint64(len(db.allocation.segments))
+	result.AllocationMetadataPageCount = uint64(len(committed.allocation.segments))
 	return result, nil
 }
 
@@ -174,7 +176,6 @@ func (s *BucketStats) Add(other BucketStats) {
 // It visits every tree page. Used byte counts include page headers but exclude page padding.
 // Page counts exclude continuation pages. Storage byte counts include them.
 // Earlier writes can require continuation pages that will be assigned at commit.
-// A large scan can delay a writer while this transaction holds the database read lock.
 // It returns a read error, [ErrTxClosed], or [ErrBucketNotFound] when the bucket cannot be read.
 func (bucket *Bucket) Stats() (BucketStats, error) {
 	if err := bucket.liveError(); err != nil {

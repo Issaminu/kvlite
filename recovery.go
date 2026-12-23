@@ -13,8 +13,9 @@ import (
 )
 
 // replayWAL makes committed WAL pages visible in the selected open mode.
+// meta and allocation are the recovered committed state, which no snapshot holds yet.
 // It omits old allocation segments that a later commit removed from the file tail.
-func (db *DB) replayWAL(committed []wal.WALRecord) error {
+func (db *DB) replayWAL(committed []wal.WALRecord, meta *page.Meta, allocation *allocationBitmap) error {
 	if len(committed) == 0 {
 		return nil
 	}
@@ -26,10 +27,10 @@ func (db *DB) replayWAL(committed []wal.WALRecord) error {
 	}
 	visible := committed[:0]
 	for _, record := range committed {
-		if record.Header.Type == wal.RecordTypeAllocation && !db.allocation.isSegmentHead(record.Header.PageID) {
-			pagesPerGroup := db.allocation.pagesPerGroup()
-			frames := page.AllocationSegmentPages(db.meta.PageSize())
-			if record.Header.PageID <= db.meta.LastPage() || record.Header.PageID%pagesPerGroup >= frames || record.Header.TxID >= latestMetaTxID {
+		if record.Header.Type == wal.RecordTypeAllocation && !allocation.isSegmentHead(record.Header.PageID) {
+			pagesPerGroup := allocation.pagesPerGroup()
+			frames := page.AllocationSegmentPages(meta.PageSize())
+			if record.Header.PageID <= meta.LastPage() || record.Header.PageID%pagesPerGroup >= frames || record.Header.TxID >= latestMetaTxID {
 				return fmt.Errorf("allocation WAL record targets page %d: %w", record.Header.PageID, page.ErrInvalid)
 			}
 			continue
@@ -38,9 +39,9 @@ func (db *DB) replayWAL(committed []wal.WALRecord) error {
 	}
 	committed = visible
 	if db.options.ReadOnly {
-		return db.loadCommittedIntoOverlay(committed)
+		return db.loadCommittedIntoIndex(committed, meta, allocation)
 	}
-	return db.ingestWalRecords(committed)
+	return db.ingestWalRecords(committed, meta, allocation)
 }
 
 // readOrCreateWal opens the WAL of path and reads its committed prefix.
@@ -110,19 +111,16 @@ func (db *DB) readOrCreateWal(fsys fileio.FS, path string, pageSize int64, syncD
 	return log, records, found, nil
 }
 
-func (db *DB) ingestWalRecords(committed []wal.WALRecord) error {
-	committed, err := db.materializeWALPages(committed)
+func (db *DB) ingestWalRecords(committed []wal.WALRecord, meta *page.Meta, allocation *allocationBitmap) error {
+	committed, err := materializeWALPages(committed, meta, allocation)
 	if err != nil {
 		return err
 	}
 	for _, record := range committed {
-		db.wal.LoadCommittedRecord(record)
+		// No snapshot exists yet, so the index keeps only the newest image of each page.
+		db.index.push(record.Header.PageID, &pageVersion{Page: wal.CommittedPage{Header: record.Header, Payload: record.Payload}})
 	}
-	targetSize, err := db.logicalFileSize()
-	if err != nil {
-		return err
-	}
-	return db.wal.Checkpoint(db.main.file, targetSize, db.meta.DataPageChecksums())
+	return db.checkpointAll(meta)
 }
 
 func committedWALRecords(records []wal.WALRecord) []wal.WALRecord {
@@ -172,9 +170,10 @@ func metaFromCommittedRecords(committed []wal.WALRecord) (*page.Meta, error) {
 	return nil, nil
 }
 
-// loadCommittedIntoOverlay makes committed WAL pages visible to a read-only database. It does not change the main file.
-func (db *DB) loadCommittedIntoOverlay(committed []wal.WALRecord) error {
-	committed, err := db.materializeWALPages(committed)
+// loadCommittedIntoIndex makes committed WAL pages visible to a read-only database.
+// It does not change the main file.
+func (db *DB) loadCommittedIntoIndex(committed []wal.WALRecord, meta *page.Meta, allocation *allocationBitmap) error {
+	committed, err := materializeWALPages(committed, meta, allocation)
 	if err != nil {
 		return err
 	}
@@ -188,7 +187,8 @@ func (db *DB) loadCommittedIntoOverlay(committed []wal.WALRecord) error {
 		}
 	}
 	for _, record := range committed {
-		db.wal.LoadCommittedRecord(record)
+		// No snapshot exists yet, so the index keeps only the newest image of each page.
+		db.index.push(record.Header.PageID, &pageVersion{Page: wal.CommittedPage{Header: record.Header, Payload: record.Payload}})
 	}
 	return nil
 }
@@ -216,29 +216,30 @@ func walPageChains(records []wal.WALRecord) map[page.ID][]int {
 // materializeWALPages rebuilds the latest complete image of each tree and allocation page from its WAL records.
 // It puts one complete record at the position of the last record of each page.
 // A later Delete can free a page that has older WAL records. Recovery skips that page.
-func (db *DB) materializeWALPages(records []wal.WALRecord) ([]wal.WALRecord, error) {
+// A nil allocation skips the checks that need the allocation bits.
+func materializeWALPages(records []wal.WALRecord, meta *page.Meta, allocation *allocationBitmap) ([]wal.WALRecord, error) {
 	chains := walPageChains(records)
 	materialized := make([]wal.WALRecord, 0, len(records))
 	for index, record := range records {
 		if isWALPageRecord(record.Header.Type) {
 			chain := chains[record.Header.PageID]
-			if chain[len(chain)-1] != index || db.allocation != nil && !db.allocation.allocated(record.Header.PageID) {
+			if chain[len(chain)-1] != index || allocation != nil && !allocation.allocated(record.Header.PageID) {
 				continue
 			}
 			var err error
-			if record, err = db.materializeWALPage(records, chain); err != nil {
+			if record, err = materializeWALPage(records, chain, meta.PageSize()); err != nil {
 				return nil, err
 			}
 		}
 		materialized = append(materialized, record)
 	}
-	return db.visibleWALNodeSpans(materialized)
+	return visibleWALNodeSpans(materialized, meta, allocation)
 }
 
 // visibleWALNodeSpans removes an old node whose head became a newer node's raw
 // trailing page. Allocation bits alone cannot distinguish that reuse. Other
 // overlaps are invalid. No node can overlap allocation metadata or free pages.
-func (db *DB) visibleWALNodeSpans(records []wal.WALRecord) ([]wal.WALRecord, error) {
+func visibleWALNodeSpans(records []wal.WALRecord, meta *page.Meta, allocation *allocationBitmap) ([]wal.WALRecord, error) {
 	var nodes []wal.WALRecord
 	for _, record := range records {
 		if record.Header.Type == wal.RecordTypeNode {
@@ -258,7 +259,7 @@ func (db *DB) visibleWALNodeSpans(records []wal.WALRecord) ([]wal.WALRecord, err
 	var end page.ID
 	var txid wal.TxID
 	for _, record := range nodes {
-		count, err := wal.ValidateNodeImage(record.Payload, record.Header.PageID, db.meta.PageSize())
+		count, err := wal.ValidateNodeImage(record.Payload, record.Header.PageID, meta.PageSize())
 		if err != nil {
 			return nil, err
 		}
@@ -278,14 +279,14 @@ func (db *DB) visibleWALNodeSpans(records []wal.WALRecord) ([]wal.WALRecord, err
 			if retired[record.Header.PageID] {
 				continue
 			}
-			if db.allocation != nil {
-				count, _ := btree.EncodedNodePageCount(record.Payload, record.Header.PageID, db.meta.PageSize())
+			if allocation != nil {
+				count, _ := btree.EncodedNodePageCount(record.Payload, record.Header.PageID, meta.PageSize())
 				last := record.Header.PageID + page.ID(count) - 1
-				if last > db.meta.LastPage() {
+				if last > meta.LastPage() {
 					return nil, page.ErrInvalid
 				}
 				for id := record.Header.PageID; id <= last; id++ {
-					if !db.allocation.allocated(id) || db.allocation.isSegmentPage(id) {
+					if !allocation.allocated(id) || allocation.isSegmentPage(id) {
 						return nil, fmt.Errorf("recovered node uses unavailable page %d: %w", id, page.ErrInvalid)
 					}
 				}
@@ -303,7 +304,8 @@ func (db *DB) visibleWALNodeSpans(records []wal.WALRecord) ([]wal.WALRecord, err
 // So each patch changes the image that the earlier WAL records of the page give, and byte patches and entry patches can follow each other in any order.
 // Recovery never reads a main-file page as the base of a patch: a partial checkpoint can damage that page.
 // A patch with no complete image of its page before it is invalid.
-func (db *DB) materializeWALPage(records []wal.WALRecord, chain []int) (wal.WALRecord, error) {
+// pageSize is the page size of the database.
+func materializeWALPage(records []wal.WALRecord, chain []int, pageSize int64) (wal.WALRecord, error) {
 	last := records[chain[len(chain)-1]]
 	pageID := last.Header.PageID
 	first := len(chain) - 1
@@ -317,11 +319,11 @@ func (db *DB) materializeWALPage(records []wal.WALRecord, chain []int) (wal.WALR
 	image := base.Payload
 	imageLimit := int64(wal.MaxNodeImageSize)
 	if base.Header.Type == wal.RecordTypeAllocation {
-		imageLimit = db.meta.PageSize()
+		imageLimit = pageSize
 		if int64(len(image)) != imageLimit {
 			return wal.WALRecord{}, page.ErrInvalid
 		}
-	} else if _, err := wal.ValidateNodeImage(image, pageID, db.meta.PageSize()); err != nil {
+	} else if _, err := wal.ValidateNodeImage(image, pageID, pageSize); err != nil {
 		return wal.WALRecord{}, err
 	}
 	// After an entry patch, node holds the latest state instead of image. So a series of entry patches decodes the page once.
@@ -343,14 +345,14 @@ func (db *DB) materializeWALPage(records []wal.WALRecord, chain []int) (wal.WALR
 			}
 			if node == nil {
 				var err error
-				if node, err = btree.DecodeWALNode(image, pageID, db.meta.PageSize(), nil); err != nil {
+				if node, err = btree.DecodeWALNode(image, pageID, pageSize, nil); err != nil {
 					return wal.WALRecord{}, fmt.Errorf("read base of WAL entry patch for page %d: %w", pageID, err)
 				}
 			}
 			if err := wal.ApplyEntryPatch(node, record.Payload); err != nil {
 				return wal.WALRecord{}, fmt.Errorf("apply WAL entry patch for page %d: %w", pageID, err)
 			}
-			if int64(btree.WALNodeEncodedSize(node)) > imageLimit || btree.NodePageCount(node, db.meta.PageSize()) != node.StoragePageCount() {
+			if int64(btree.WALNodeEncodedSize(node)) > imageLimit || btree.NodePageCount(node, pageSize) != node.StoragePageCount() {
 				return wal.WALRecord{}, fmt.Errorf("WAL entry patch changes the span of node %d: %w", pageID, page.ErrInvalid)
 			}
 		}
@@ -359,7 +361,7 @@ func (db *DB) materializeWALPage(records []wal.WALRecord, chain []int) (wal.WALR
 		image = btree.EncodeWALNode(node)
 	}
 	if base.Header.Type == wal.RecordTypeNode {
-		if _, err := wal.ValidateNodeImage(image, pageID, db.meta.PageSize()); err != nil {
+		if _, err := wal.ValidateNodeImage(image, pageID, pageSize); err != nil {
 			return wal.WALRecord{}, err
 		}
 	} else if int64(len(image)) != imageLimit {

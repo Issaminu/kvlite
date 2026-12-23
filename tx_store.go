@@ -275,13 +275,14 @@ func (tx *Tx) repairMovedNodes(moved map[page.ID]page.ID) error {
 // A private copy of an encoded page borrows its unchanged bytes until commit makes the transaction own them.
 func (db *DB) cloneNode(id page.ID) (original, private *btree.MutableNode, err error) {
 	original, logged := db.decodedOriginal(id)
-	keepOriginal := db.memoryNodes != nil || logged
+	keepOriginal := db.memory || logged
 	if original == nil {
-		view, err := db.nodeReader().ReadNode(id)
+		s := db.index.newestSnapshot()
+		view, err := s.nodeReader().ReadNode(id)
 		if err != nil {
 			return nil, nil, err
 		}
-		decoded, err := view.Clone(db.meta.PageSize())
+		decoded, err := view.Clone(s.meta.PageSize())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -299,13 +300,13 @@ func (db *DB) cloneNode(id page.ID) (original, private *btree.MutableNode, err e
 }
 
 // decodedOriginal returns a decoded committed node that the database already owns, or nil.
-// It checks the memory nodes and the nodes of WAL commits from this process.
+// The index holds the decoded nodes of a memory database and of the WAL commits from this process.
 // logged reports whether the WAL holds an image of the page.
 // The caller must not change the returned node.
 func (db *DB) decodedOriginal(id page.ID) (node *btree.MutableNode, logged bool) {
-	if db.memoryNodes != nil {
-		return db.memoryNodes[id], false
+	version := db.index.Lookup(id, db.index.newestTxID())
+	if version == nil {
+		return nil, false
 	}
-	record, logged := db.wal.Lookup(id)
-	return record.Node, logged
+	return version.Page.Node, !db.memory
 }

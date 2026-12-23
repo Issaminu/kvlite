@@ -61,7 +61,7 @@ func benchmarkAllocationDatabase(b *testing.B, segmentCount int) (string, int64)
 	if err != nil {
 		b.Fatal(err)
 	}
-	pageSize := db.meta.PageSize()
+	pageSize := db.committedMeta().PageSize()
 	if err := db.Close(); err != nil {
 		b.Fatal(err)
 	}

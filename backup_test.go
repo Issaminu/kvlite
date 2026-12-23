@@ -54,10 +54,6 @@ func TestBackupLiveSnapshot(t *testing.T) {
 			if err := db.Put(testBucketName, []byte("0000"), []byte("snapshot")); err != nil {
 				t.Fatal(err)
 			}
-			mainBefore, err := os.ReadFile(db.path)
-			if err != nil {
-				t.Fatal(err)
-			}
 			before, _ := db.Stats()
 			walBefore, err := os.Stat(db.path + "-wal")
 			if err != nil {
@@ -81,16 +77,11 @@ func TestBackupLiveSnapshot(t *testing.T) {
 				if err := write("reused"); err != nil {
 					return 0, err
 				}
-				mainDuring, err := os.ReadFile(db.path)
-				if err != nil {
-					return 0, err
-				}
-				if !bytes.Equal(mainBefore, mainDuring) {
-					t.Fatal("main file changed during backup")
-				}
+				// A partial checkpoint can copy page versions that the backup snapshot also reads. The backup writes those versions again.
+				// A complete checkpoint must wait until the backup snapshot ends.
 				stats, _ := db.Stats()
 				if stats.CheckpointCount != before.CheckpointCount {
-					t.Fatal("checkpoint ran during backup")
+					t.Fatal("complete checkpoint ran during backup")
 				}
 				walDuring, err := os.Stat(db.path + "-wal")
 				if err != nil {
@@ -152,7 +143,7 @@ func TestBackupReadOnlyWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := bytes.Repeat([]byte("k"), MaxKeySize)
-	value := bytes.Repeat([]byte("v"), 3*int(db.meta.PageSize()))
+	value := bytes.Repeat([]byte("v"), 3*int(db.committedMeta().PageSize()))
 	if err := db.Put(testBucketName, key, value); err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +191,7 @@ func TestBackupContinuedTree(t *testing.T) {
 			values := make([][]byte, len(keys))
 			for i := range keys {
 				keys[i] = bytes.Repeat([]byte{byte('a' + i)}, MaxKeySize)
-				values[i] = bytes.Repeat([]byte{byte(i)}, 3*int(db.meta.PageSize())+i)
+				values[i] = bytes.Repeat([]byte{byte(i)}, 3*int(db.committedMeta().PageSize())+i)
 				if err := db.Put(testBucketName, keys[i], values[i]); err != nil {
 					t.Fatal(err)
 				}
@@ -211,7 +202,7 @@ func TestBackupContinuedTree(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			values[0] = bytes.Repeat([]byte("snapshot"), int(db.meta.PageSize()))
+			values[0] = bytes.Repeat([]byte("snapshot"), int(db.committedMeta().PageSize()))
 			if err := db.Put(testBucketName, keys[0], values[0]); err != nil {
 				t.Fatal(err)
 			}
@@ -273,8 +264,8 @@ func TestBackupFailureAndPaths(t *testing.T) {
 	if err := db.backup(path, func(io.Writer, io.Reader) (int64, error) { return 0, wantErr }, fileio.Sync); !errors.Is(err, wantErr) {
 		t.Fatalf("copy failure: %v", err)
 	}
-	if db.activeBackups != 0 {
-		t.Fatal("failed backup kept checkpoints paused")
+	if activeSnapshotReaders(db) != 0 {
+		t.Fatal("failed backup kept its snapshot")
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("failed backup published a file: %v", err)
@@ -339,10 +330,6 @@ func TestBackupProcessExit(t *testing.T) {
 		if err := db.Put(testBucketName, []byte("key"), []byte("snapshot")); err != nil {
 			t.Fatal(err)
 		}
-		mainBefore, err := os.ReadFile(db.path)
-		if err != nil {
-			t.Fatal(err)
-		}
 		db.operationMu.Lock()
 		db.wal.SetCheckpointThresholdBytes(1)
 		db.operationMu.Unlock()
@@ -362,12 +349,8 @@ func TestBackupProcessExit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		mainAfter, err := os.ReadFile(db.path)
-		if err != nil || !bytes.Equal(mainBefore, mainAfter) {
-			t.Fatalf("backup changed source main file: %v", err)
-		}
-		if db.activeBackups != 0 {
-			t.Fatal("backup returned with checkpoints paused")
+		if activeSnapshotReaders(db) != 0 {
+			t.Fatal("backup returned with its snapshot pinned")
 		}
 		os.Exit(86)
 	}
@@ -493,8 +476,8 @@ func TestBackupSyncFailure(t *testing.T) {
 			if !errors.Is(err, wantErr) {
 				t.Fatalf("sync error: got %v, want %v", err, wantErr)
 			}
-			if db.activeBackups != 0 {
-				t.Fatal("sync failure kept checkpoints paused")
+			if activeSnapshotReaders(db) != 0 {
+				t.Fatal("sync failure kept its snapshot")
 			}
 			if failDirectory {
 				backup, err := Open(path, 0600, &Options{ReadOnly: true})
@@ -546,10 +529,10 @@ func TestBackupNestedRawSpanChecksums(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = db.Close() })
-			key := bytes.Repeat([]byte("k"), int(db.meta.PageSize())+23)
+			key := bytes.Repeat([]byte("k"), int(db.committedMeta().PageSize())+23)
 			marker := []byte("backup-span-nested-value")
-			value := bytes.Repeat(marker, (3*int(db.meta.PageSize())+65536)/len(marker)+1)
-			grandValue := bytes.Repeat([]byte("grandchild-value"), int(db.meta.PageSize())/4+1)
+			value := bytes.Repeat(marker, (3*int(db.committedMeta().PageSize())+65536)/len(marker)+1)
+			grandValue := bytes.Repeat([]byte("grandchild-value"), int(db.committedMeta().PageSize())/4+1)
 			if err := db.Update(func(tx *Tx) error {
 				parent, err := tx.CreateBucket([]byte("parent"))
 				if err != nil {
@@ -634,7 +617,7 @@ func TestBackupNestedRawSpanChecksums(t *testing.T) {
 			if at < 0 {
 				t.Fatal("backup does not contain a contiguous nested value")
 			}
-			data[at+2*int(db.meta.PageSize())] ^= 1
+			data[at+2*int(db.committedMeta().PageSize())] ^= 1
 			if err := os.WriteFile(path, data, 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -650,5 +633,55 @@ func TestBackupNestedRawSpanChecksums(t *testing.T) {
 				t.Fatalf("backup accepted a damaged raw tail: %v", err)
 			}
 		})
+	}
+}
+
+// statHookFile runs afterStat once, after its first Stat call.
+type statHookFile struct {
+	fileio.File
+	afterStat func() error
+}
+
+func (file *statHookFile) Stat() (os.FileInfo, error) {
+	info, err := file.File.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if run := file.afterStat; run != nil {
+		file.afterStat = nil
+		if err := run(); err != nil {
+			return nil, err
+		}
+	}
+	return info, nil
+}
+
+// TestBackup_CheckpointBetweenSaveAndStat checks a backup when a checkpoint grows the main file and removes page versions right after Backup reads the file size.
+// Backup saves the versions before it reads the size, so either the saved versions or the larger file hold every page.
+func TestBackup_CheckpointBetweenSaveAndStat(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(filepath.Join(dir, "database"), 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	createBucket(t, db, testBucketName)
+	// A large value lives only in the WAL until the checkpoint, which grows the main file for it.
+	value := bytes.Repeat([]byte("x"), 128<<10)
+	if err := db.Put(testBucketName, []byte("large"), value); err != nil {
+		t.Fatal(err)
+	}
+	db.main.file = &statHookFile{File: db.main.file, afterStat: db.Checkpoint}
+	backupPath := filepath.Join(dir, "backup")
+	if err := db.Backup(backupPath); err != nil {
+		t.Fatalf("backup with a checkpoint after its size check: %v", err)
+	}
+	backup, err := Open(backupPath, 0600, &Options{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backup.Close()
+	if got, err := backup.Get(testBucketName, []byte("large")); err != nil || !bytes.Equal(got, value) {
+		t.Fatalf("value in the backup: %d bytes, %v", len(got), err)
 	}
 }

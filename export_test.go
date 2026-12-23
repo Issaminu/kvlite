@@ -44,7 +44,7 @@ func BlackoutBucketNames(db *DB) ([]string, error) {
 	db.operationMu.Lock()
 	defer db.operationMu.Unlock()
 	var names []string
-	pending := []page.ID{db.meta.Root()}
+	pending := []page.ID{db.committedMeta().Root()}
 	for len(pending) > 0 {
 		pageID := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
@@ -71,7 +71,7 @@ func (db *DB) committedNode(pageID page.ID) (*btree.MutableNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	decoded, err := node.Clone(db.meta.PageSize())
+	decoded, err := node.Clone(db.committedMeta().PageSize())
 	if err != nil {
 		return nil, err
 	}
@@ -90,12 +90,12 @@ func BlackoutCheckpointCount(db *DB) uint64 {
 // A crashed process loses its mappings too, so it releases the main-file mapping.
 func BlackoutAbandon(db *DB) {
 	db.lifecycleMu.Lock()
-	db.closed = true
+	db.closed.Store(true)
 	db.lifecycleMu.Unlock()
 	db.operationMu.Lock()
 	// After a simulated restart the mapping is already gone, so an error is expected.
 	_ = db.main.unmapAll()
-	db.main.mapping = nil
+	db.main.mapping.Store(nil)
 	db.operationMu.Unlock()
 }
 
@@ -144,11 +144,21 @@ func BlackoutBatch(db *DB, callbacks []func(*Tx) error) []BlackoutBatchResult {
 func BlackoutDataPageChecksums(db *DB) bool {
 	db.operationMu.RLock()
 	defer db.operationMu.RUnlock()
-	return db.meta.DataPageChecksums()
+	return db.committedMeta().DataPageChecksums()
 }
 
 // readNodePages returns the pages of one node in the main file, through the current mapping, in the newest committed state.
 // Tests call it while no write runs, so the mapped bytes stay valid.
 func (db *DB) readNodePages(pageID page.ID) ([]byte, error) {
-	return db.main.readNodePages(db.meta, db.allocation, pageID)
+	return db.main.readNodePages(db.index.newestSnapshot(), pageID)
+}
+
+// committedMeta returns the metadata of the newest snapshot.
+func (db *DB) committedMeta() *page.Meta {
+	return db.index.newestSnapshot().meta
+}
+
+// committedAllocation returns the allocation bitmap of the newest snapshot.
+func (db *DB) committedAllocation() *allocationBitmap {
+	return db.index.newestSnapshot().allocation
 }

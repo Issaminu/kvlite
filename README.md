@@ -106,6 +106,7 @@ Storage and synchronization are separate choices. `Open` selects file storage. I
 - CRC32C checksums protect metadata, allocation pages, and log records. Data-page checksums are optional.
 - Two metadata pages let KVLite recover when one valid copy remains.
 - One open `DB` accepts concurrent method calls.
+- Reads see a snapshot. They do not wait for a writer, and a writer does not wait for them.
 - Durable concurrent updates can share one log write and storage sync.
 - Read-only handles use shared file locks. Writable handles use an exclusive file lock.
 
@@ -326,7 +327,7 @@ These modes select when operations synchronize committed data to storage.
 
 Use `DB.Sync` to flush committed main-file and WAL data without closing the database or forcing a checkpoint. It works in `SyncFull`, `SyncNormal`, and `SyncNone`, so you can explicitly request a storage sync regardless of the configured mode. It does not change the synchronization mode for later writes, although please call it outside transaction callbacks. Also, it is a no-op for memory databases.
 
-Use `DB.Checkpoint` to move committed WAL data into the main file and clear the WAL without closing the database. In `SyncFull` and `SyncNormal`, it synchronizes the WAL and main file before clearing the WAL, even below the automatic checkpoint threshold. It waits for active transactions and backups, and blocks database operations during the checkpoint. Call it outside transaction callbacks. In `SyncNone`, it moves the data without storage synchronization. It is a no-op in memory storage. Use `DB.Sync` when you need an explicit storage sync.
+Use `DB.Checkpoint` to move committed WAL data into the main file and clear the WAL without closing the database. In `SyncFull` and `SyncNormal`, it synchronizes the WAL and main file before clearing the WAL, even below the automatic checkpoint threshold. It waits for active write transactions, and blocks writes during the checkpoint. Reads and backups continue. A read or backup that started before the last commit keeps the pages that it reads in the WAL, so the checkpoint is then partial. Call it outside transaction callbacks. In `SyncNone`, it moves the data without storage synchronization. It is a no-op in memory storage. Use `DB.Sync` when you need an explicit storage sync.
 
 Select the durability mode in the open options:
 
@@ -431,7 +432,7 @@ Inside a callback, use `bucket.Stats()` for page counts, plain entry counts, tre
 
 ## Concurrency and file locks
 
-Several `DB.View` callbacks can run at the same time. A `DB.Update` callback runs alone. It waits for active views. New views wait for it.
+`DB.View` callbacks and `DB.Get` calls run at the same time as each other and as a `DB.Update` callback. Each read sees the newest committed state at its start. `DB.Update` callbacks run one at a time. A long read keeps older page versions in memory, and the WAL can grow until it ends. `DB.Close` waits for running reads, so do not call it from a callback.
 
 A writable handle takes an exclusive file lock. Read-only handles take shared locks and can run together. `Options.LockTimeout` limits how long `Open` waits for a conflicting lock. Its zero value waits without a time limit.
 
@@ -524,7 +525,7 @@ To restore, copy `backup.db` to a new path, such as `restored.db`, and open that
 
 The source handle's `Synchronous` option also controls the backup. With `SyncFull` or `SyncNormal`, Backup syncs the backup file and, except on Windows, its parent directory before it returns success. With `SyncNone`, it skips both sync calls. A system failure can then lose or damage the backup.
 
-A checkpoint moves committed WAL data into the main database file. Backup pauses checkpoints until all active backups finish. The WAL can grow during that time. Saved WAL page data also remains in memory until the backup finishes. `Close` waits for active backups. Do not call `Backup` inside a transaction callback.
+A checkpoint moves committed WAL data into the main database file. Backup reads one snapshot, like `DB.View`. While it runs, a checkpoint copies only the page versions that the backup snapshot can read, so the WAL can grow. The page versions of that snapshot remain in memory until the backup finishes. `Close` waits for active backups. Do not call `Backup` inside a transaction callback.
 
 The destination and its `-wal` path must not exist. The parent directory must exist. Keep both paths unused by other processes until `Backup` returns. The file system must support hard links. Except on Windows, `SyncFull` and `SyncNormal` also require directory sync.
 

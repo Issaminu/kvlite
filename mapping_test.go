@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Issaminu/kvlite/internal/blackout/disk"
 	"github.com/Issaminu/kvlite/internal/fileio"
 )
 
@@ -24,7 +25,7 @@ func TestCheckpoint_ReturnsFreeTailPagesToOS(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				if db != nil && !db.closed {
+				if db != nil && !db.closed.Load() {
 					if err := db.Close(); err != nil {
 						t.Error(err)
 					}
@@ -51,7 +52,7 @@ func TestCheckpoint_ReturnsFreeTailPagesToOS(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			lastPageBefore := db.meta.LastPage()
+			lastPageBefore := db.committedMeta().LastPage()
 
 			if err := db.Update(func(tx *Tx) error {
 				bucket, err := tx.Bucket([]byte("data"))
@@ -67,8 +68,8 @@ func TestCheckpoint_ReturnsFreeTailPagesToOS(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if db.meta.LastPage() >= lastPageBefore {
-				t.Fatalf("last page did not decrease: before=%d after=%d", lastPageBefore, db.meta.LastPage())
+			if db.committedMeta().LastPage() >= lastPageBefore {
+				t.Fatalf("last page did not decrease: before=%d after=%d", lastPageBefore, db.committedMeta().LastPage())
 			}
 			var retainedWAL []byte
 			if test.mode == SyncFull {
@@ -84,11 +85,11 @@ func TestCheckpoint_ReturnsFreeTailPagesToOS(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantSize := int64(db.meta.LastPage()+1) * db.meta.PageSize()
+			wantSize := int64(db.committedMeta().LastPage()+1) * db.committedMeta().PageSize()
 			if after.Size() >= before.Size() || after.Size() != wantSize {
 				t.Fatalf("file size: before=%d after=%d want=%d", before.Size(), after.Size(), wantSize)
 			}
-			if got := int64(len(db.main.mapping)); got != wantSize {
+			if got := int64(len(db.main.mapping.Load().bytes())); got != wantSize {
 				t.Fatalf("mapped size: got %d, want %d", got, wantSize)
 			}
 			if err := db.Close(); err != nil {
@@ -140,7 +141,7 @@ func TestOpen_MapsTheCompleteMainFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := len(db.main.mapping), int(info.Size()); got != want {
+	if got, want := len(db.main.mapping.Load().bytes()), int(info.Size()); got != want {
 		t.Fatalf("mapped length: got %d, want %d", got, want)
 	}
 }
@@ -156,7 +157,7 @@ func TestCheckpoint_ReplacesTheMappingAfterTheMainFileGrows(t *testing.T) {
 	}
 	defer db.Close()
 
-	before := len(db.main.mapping)
+	before := len(db.main.mapping.Load().bytes())
 	if err := db.Update(func(tx *Tx) error {
 		bucket, err := tx.CreateBucket([]byte("bucket"))
 		if err != nil {
@@ -176,10 +177,10 @@ func TestCheckpoint_ReplacesTheMappingAfterTheMainFileGrows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(db.main.mapping) <= before {
-		t.Fatalf("mapped length did not grow: before=%d after=%d", before, len(db.main.mapping))
+	if len(db.main.mapping.Load().bytes()) <= before {
+		t.Fatalf("mapped length did not grow: before=%d after=%d", before, len(db.main.mapping.Load().bytes()))
 	}
-	if got, want := len(db.main.mapping), int(info.Size()); got != want {
+	if got, want := len(db.main.mapping.Load().bytes()), int(info.Size()); got != want {
 		t.Fatalf("mapped length after checkpoint: got %d, want %d", got, want)
 	}
 	if value, err := db.Get([]byte("bucket"), []byte{128}); err != nil || len(value) != 256 {
@@ -196,15 +197,15 @@ func TestClose_UnmapsTheMainFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(db.main.mapping) == 0 {
+	if len(db.main.mapping.Load().bytes()) == 0 {
 		t.Fatal("Open did not map the main file")
 	}
 
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if db.main.mapping != nil {
-		t.Fatalf("mapped bytes remain after Close: %d", len(db.main.mapping))
+	if db.main.mapping.Load() != nil {
+		t.Fatalf("mapped bytes remain after Close: %d", len(db.main.mapping.Load().bytes()))
 	}
 }
 
@@ -529,5 +530,137 @@ func TestMapWALWritesKeepsCustomFiles(t *testing.T) {
 	}
 	if !systemMappingAllowsWrites && mapWALWrites(raw) != raw {
 		t.Fatal("unsupported platform selected mapped writes")
+	}
+}
+
+// TestMVCC_FileShrinkWaitsForOlderMapping keeps a reader on a mapping that covers free tail pages.
+// The checkpoint must not truncate the main file under that mapping. The truncate runs after the reader ends.
+func TestMVCC_FileShrinkWaitsForOlderMapping(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "database")
+	db, err := Open(path, 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	createBucket(t, db, testBucketName)
+	if err := db.Update(func(tx *Tx) error {
+		bucket, err := tx.CreateBucket([]byte("large"))
+		if err != nil {
+			return err
+		}
+		for index := range 200 {
+			if err := bucket.Put(fmt.Appendf(nil, "%04d", index), bytes.Repeat([]byte("x"), 1000)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := func() {
+		t.Helper()
+		db.operationMu.Lock()
+		err := db.checkpointWAL()
+		db.operationMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkpoint()
+	if err := db.DeleteBucket([]byte("large")); err != nil {
+		t.Fatal(err)
+	}
+
+	entered, done := make(chan struct{}), make(chan error, 1)
+	parked, release := newParking()
+	defer release()
+	go func() {
+		done <- db.View(func(tx *Tx) error {
+			close(entered)
+			<-parked
+			_, err := tx.Bucket(testBucketName)
+			return err
+		})
+	}()
+	<-entered
+	checkpoint()
+	stats, err := db.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.CheckpointCount == 0 || stats.FileSize <= stats.DataSize {
+		t.Fatalf("checkpoint under a long mapping: count %d, file %d, data %d", stats.CheckpointCount, stats.FileSize, stats.DataSize)
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	checkpoint()
+	stats, err = db.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.FileSize != stats.DataSize {
+		t.Fatalf("file size %d after the reader ended, want %d", stats.FileSize, stats.DataSize)
+	}
+}
+
+// TestMVCC_StaleMappingReadsFileAfterCheckpointWrite uses mappings that do not show later writes, as on Windows.
+// A read transaction starts while the WAL holds the newest value, and its snapshot uses a mapping that holds the older value.
+// A checkpoint then copies the newest value into the main file and removes it from the index.
+// The read transaction must then read the page from the file, not from its old mapping.
+func TestMVCC_StaleMappingReadsFileAfterCheckpointWrite(t *testing.T) {
+	fsys := disk.New(1, disk.Config{StaleMappings: true})
+	db, err := open(simulatedPath, 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 30}, fsys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parked, release := newParking()
+	// Close waits for a parked callback, so the release must run first: deferred calls run in reverse order.
+	defer db.Close()
+	defer release()
+	createBucket(t, db, testBucketName)
+	if err := db.Put(testBucketName, []byte("key"), []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if len(db.main.mapping.Load().bytes()) == 0 {
+		t.Fatal("test setup: the simulated file is not mapped")
+	}
+	if err := db.Put(testBucketName, []byte("key"), []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	entered, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		done <- db.View(func(tx *Tx) error {
+			bucket, err := tx.Bucket(testBucketName)
+			if err != nil {
+				return err
+			}
+			if got, err := bucket.Get([]byte("key")); err != nil || string(got) != "new" {
+				return fmt.Errorf("read before the checkpoint: %q, %v", got, err)
+			}
+			close(entered)
+			<-parked
+			got, err := bucket.Get([]byte("key"))
+			if err == nil && string(got) != "new" {
+				err = fmt.Errorf("read after the checkpoint: %q, want %q", got, "new")
+			}
+			return err
+		})
+	}()
+	<-entered
+	// The reader's snapshot is the newest one, so this checkpoint is complete and empties the index.
+	if err := db.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if !db.index.Empty() {
+		t.Fatal("test setup: the checkpoint kept versions in the index")
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

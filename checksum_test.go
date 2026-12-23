@@ -26,8 +26,8 @@ func checkpointChecksumTest(t *testing.T, db *DB) {
 
 func checkDataPageFields(t *testing.T, db *DB, enabled bool) {
 	t.Helper()
-	for id := firstTreePageID; id <= db.meta.LastPage(); id++ {
-		if !db.allocation.allocated(id) || db.allocation.isSegmentPage(id) {
+	for id := firstTreePageID; id <= db.committedMeta().LastPage(); id++ {
+		if !db.committedAllocation().allocated(id) || db.committedAllocation().isSegmentPage(id) {
 			continue
 		}
 		data, err := db.readNodePages(id)
@@ -44,7 +44,7 @@ func checkDataPageFields(t *testing.T, db *DB, enabled bool) {
 				t.Fatalf("page %d: checksum %x, want zero", id, sum)
 			}
 		}
-		count, err := btree.EncodedNodePageCount(data, id, db.meta.PageSize())
+		count, err := btree.EncodedNodePageCount(data, id, db.committedMeta().PageSize())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -68,7 +68,7 @@ func TestDataPageChecksums_DefaultOff(t *testing.T) {
 		db.Close()
 		t.Fatal(err)
 	}
-	pageSize := int(db.meta.PageSize())
+	pageSize := int(db.committedMeta().PageSize())
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestDataPageChecksums_ReopenAndBackup(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if reopened.meta.DataPageChecksums() != enabled {
+					if reopened.committedMeta().DataPageChecksums() != enabled {
 						t.Fatal("reopen changed the stored checksum mode")
 					}
 					got, err := reopened.Get([]byte("bucket"), key)
@@ -152,7 +152,7 @@ func TestDataPageChecksums_ReadCorruption(t *testing.T) {
 				createBucket(t, db, []byte("bucket"))
 				value := []byte("value-with-checksum-test-marker")
 				if continued {
-					value = bytes.Repeat(value, 2*int(db.meta.PageSize())/len(value)+1)
+					value = bytes.Repeat(value, 2*int(db.committedMeta().PageSize())/len(value)+1)
 				}
 				if err := db.Put([]byte("bucket"), []byte("key"), value); err != nil {
 					t.Fatal(err)
@@ -244,7 +244,7 @@ func TestDataPageChecksums_ZeroCannotDisableProtectedPage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, pageSize := db.meta.Root(), db.meta.PageSize()
+	root, pageSize := db.committedMeta().Root(), db.committedMeta().PageSize()
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestDataPageChecksums_ControlPagesStayProtected(t *testing.T) {
 					t.Fatal(err)
 				}
 				createBucket(t, db, []byte("bucket"))
-				pageSize := int(db.meta.PageSize())
+				pageSize := int(db.committedMeta().PageSize())
 				log, err := os.ReadFile(path + "-wal")
 				if err != nil {
 					t.Fatal(err)
@@ -379,7 +379,7 @@ func TestDataPageChecksums_RecoveryUsesWALMetadata(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				pageSize := int(db.meta.PageSize())
+				pageSize := int(db.committedMeta().PageSize())
 				if err := db.Close(); err != nil {
 					t.Fatal(err)
 				}
@@ -398,8 +398,8 @@ func TestDataPageChecksums_RecoveryUsesWALMetadata(t *testing.T) {
 				}
 				defer db.Close()
 				got, err := db.Get([]byte("bucket"), []byte("key"))
-				if err != nil || !bytes.Equal(got, value) || db.meta.DataPageChecksums() != enabled {
-					t.Fatalf("recovered read: got %q, %v; checksum mode=%t", got, err, db.meta.DataPageChecksums())
+				if err != nil || !bytes.Equal(got, value) || db.committedMeta().DataPageChecksums() != enabled {
+					t.Fatalf("recovered read: got %q, %v; checksum mode=%t", got, err, db.committedMeta().DataPageChecksums())
 				}
 			})
 		}

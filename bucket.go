@@ -360,7 +360,7 @@ func (bucket *Bucket) putBatch(entries []KeyValue, managed bool) (err error) {
 			continue
 		}
 		entry := btree.NewEntry(0, pair.Key, pair.Value)
-		if managed && bucket.tx.db.memoryNodes == nil && int64(len(pair.Value)) > bucket.tx.meta.PageSize() {
+		if managed && !bucket.tx.db.memory && int64(len(pair.Value)) > bucket.tx.meta.PageSize() {
 			entry = btree.NewEntryBorrowingValue(pair.Key, pair.Value)
 		}
 		if err := bucket.putBucketEntry(entry); err != nil {

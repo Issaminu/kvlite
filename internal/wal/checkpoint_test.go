@@ -36,6 +36,7 @@ func TestWALCommit_KeepsFullImageUntilCheckpoint(t *testing.T) {
 	}
 	defer main.Close()
 	log := New(Config{File: file, PageSize: pageSize, SyncOnCommit: true, SyncOnCheckpoint: true})
+	pages := testPages{}
 	base := btree.NewLeafNode(2)
 	if err := base.InsertEntry(btree.NewEntry(0, []byte("key"), []byte("start"))); err != nil {
 		t.Fatal(err)
@@ -56,7 +57,7 @@ func TestWALCommit_KeepsFullImageUntilCheckpoint(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			checkpointErr := log.Checkpoint(readOnly, 3*pageSize, false)
+			checkpointErr := pages.checkpoint(log, readOnly, false)
 			if err := readOnly.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -65,7 +66,7 @@ func TestWALCommit_KeepsFullImageUntilCheckpoint(t *testing.T) {
 			}
 		}
 		if step.checkpoint {
-			if err := log.Checkpoint(main, 3*pageSize, false); err != nil {
+			if err := pages.checkpoint(log, main, false); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -73,7 +74,7 @@ func TestWALCommit_KeepsFullImageUntilCheckpoint(t *testing.T) {
 		if err := target.InsertEntry(btree.NewEntry(0, []byte("key"), []byte(step.value))); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := log.Commit([]NodeRecord{{Original: base, Final: target}}, nil, nil, nil); err != nil {
+		if _, _, _, err := pages.commit(log, []NodeRecord{{Original: base, Final: target}}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		records, err := log.ReadRecords()
@@ -84,44 +85,6 @@ func TestWALCommit_KeepsFullImageUntilCheckpoint(t *testing.T) {
 			t.Fatalf("record for %q: want type %d, got %+v", step.value, step.wantType, records)
 		}
 		base = target
-	}
-}
-
-func TestWALCheckpoint_MainSyncFailureKeepsWAL(t *testing.T) {
-	main, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer main.Close()
-	if err := main.Sync(); err == nil {
-		t.Skip("the null device does not report sync failures on this platform")
-	}
-	if _, err := main.WriteAt(make([]byte, 128), 0); err != nil {
-		t.Skip("the null device does not support writes at an offset")
-	}
-	file, err := os.CreateTemp(t.TempDir(), "wal")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	log := New(Config{File: file, PageSize: 128, SyncOnCheckpoint: true})
-	node := btree.NewLeafNode(2)
-	if err := node.InsertEntry(btree.NewEntry(0, []byte("key"), []byte("value"))); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := log.Commit([]NodeRecord{{Final: node}}, nil, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	before, err := os.ReadFile(file.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := log.Checkpoint(main, 0, false); err == nil {
-		t.Fatal("checkpoint skipped the main-file sync failure")
-	}
-	after, err := os.ReadFile(file.Name())
-	if err != nil || !bytes.Equal(after, before) || len(log.overlay) != 1 {
-		t.Fatalf("main-file sync failure discarded recovery data: %v", err)
 	}
 }
 
@@ -142,6 +105,7 @@ func TestWALCheckpoint_ReusesBuffersAfterWriteFailure(t *testing.T) {
 			}
 			defer file.Close()
 			log := New(Config{File: file, PageSize: pageSize})
+			pages := testPages{}
 			var nodes []NodeRecord
 			for id := page.ID(3); id <= 5; id++ {
 				node := btree.NewLeafNode(id)
@@ -150,43 +114,37 @@ func TestWALCheckpoint_ReusesBuffersAfterWriteFailure(t *testing.T) {
 				}
 				nodes = append(nodes, NodeRecord{Final: node})
 			}
-			if _, err := log.Commit(nodes, nil, nil, nil); err != nil {
+			if _, _, _, err := pages.commit(log, nodes, nil, nil); err != nil {
 				t.Fatal(err)
 			}
-			if err := log.Checkpoint(main, 6*pageSize, checksums); err != nil {
+			if err := pages.checkpoint(log, main, checksums); err != nil {
 				t.Fatal(err)
 			}
-			buffer := log.checkpointBuffers.data[:cap(log.checkpointBuffers.data)]
-			records := log.checkpointBuffers.records[:cap(log.checkpointBuffers.records)]
+			buffer := log.checkpointBuffer[:cap(log.checkpointBuffer)]
 			short := btree.NewLeafNode(3)
 			if err := short.InsertEntry(btree.NewEntry(0, []byte("key"), []byte("x"))); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := log.Commit([]NodeRecord{{Final: short}}, nil, nil, nil); err != nil {
+			if _, _, _, err := pages.commit(log, []NodeRecord{{Final: short}}, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := main.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if err := log.Checkpoint(main, 6*pageSize, checksums); err == nil {
+			if err := pages.checkpoint(log, main, checksums); err == nil {
 				t.Fatal("checkpoint to a closed file succeeded")
 			}
-			if len(log.overlay) != 1 {
+			if len(pages) != 1 || log.appendOffset == 0 {
 				t.Fatal("failed checkpoint discarded committed data")
-			}
-			for _, record := range records {
-				if record.Header != (RecordHeader{}) || record.Node != nil || record.Payload != nil {
-					t.Fatal("checkpoint scratch records retained committed references")
-				}
 			}
 			main, err = os.OpenFile(mainPath, os.O_RDWR, 0600)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := log.Checkpoint(main, 6*pageSize, checksums); err != nil {
+			if err := pages.checkpoint(log, main, checksums); err != nil {
 				t.Fatal(err)
 			}
-			if &buffer[0] != &log.checkpointBuffers.data[:1][0] || &records[0] != &log.checkpointBuffers.records[:1][0] {
+			if &buffer[0] != &log.checkpointBuffer[:1][0] {
 				t.Fatal("checkpoint replaced reusable storage")
 			}
 			data := make([]byte, pageSize)
@@ -200,37 +158,26 @@ func TestWALCheckpoint_ReusesBuffersAfterWriteFailure(t *testing.T) {
 			if err != nil || !bytes.Equal(decoded.EntryAt(0).Value(), []byte("x")) {
 				t.Fatalf("read retried checkpoint: %v", err)
 			}
-			if len(log.overlay) != 0 || log.Stats().CheckpointCount != 2 {
+			if log.appendOffset != 0 || log.Stats().CheckpointCount != 2 {
 				t.Fatal("successful retry did not finish checkpoint cleanup")
 			}
 			if err := log.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if log.checkpointBuffers.data != nil || log.checkpointBuffers.records != nil {
+			if log.checkpointBuffer != nil {
 				t.Fatal("closed WAL retained checkpoint storage")
 			}
 		})
 	}
 }
 
-func TestCheckpointBuffers_BoundsRetainedStorage(t *testing.T) {
-	var buffers checkpointBuffers
-	pages := make(map[page.ID]CommittedPage, maxRetainedCheckpointRecords+1)
-	for i := range maxRetainedCheckpointRecords + 1 {
-		id := page.ID(3 + i)
-		pages[id] = CommittedPage{Header: RecordHeader{Type: RecordTypeNode, PageID: id}, Node: btree.NewLeafNode(id)}
-	}
-	if err := buffers.writeCommittedPages(&checkpointWriter{}, pages, 64, false); err != nil {
+func TestWALCopyPages_BoundsRetainedBuffer(t *testing.T) {
+	log := New(Config{PageSize: 2 * checkpointWriteBatchBytes})
+	pages := []CommittedPage{{Header: RecordHeader{Type: RecordTypeNode, PageID: 3}, Node: btree.NewLeafNode(3)}}
+	if err := log.CopyPages(&checkpointWriter{}, pages, false); err != nil {
 		t.Fatal(err)
 	}
-	if buffers.records != nil {
-		t.Fatal("checkpoint retained an oversized record array")
-	}
-	pages = map[page.ID]CommittedPage{3: {Header: RecordHeader{Type: RecordTypeNode, PageID: 3}, Node: btree.NewLeafNode(3)}}
-	if err := buffers.writeCommittedPages(&checkpointWriter{}, pages, 2*checkpointWriteBatchBytes, false); err != nil {
-		t.Fatal(err)
-	}
-	if int64(cap(buffers.data)) > checkpointWriteBatchBytes {
+	if int64(cap(log.checkpointBuffer)) > checkpointWriteBatchBytes {
 		t.Fatal("checkpoint retained an oversized page buffer")
 	}
 }

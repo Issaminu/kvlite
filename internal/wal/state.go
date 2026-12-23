@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"maps"
 	"slices"
 
 	"github.com/Issaminu/kvlite/internal/btree"
@@ -16,16 +15,6 @@ import (
 // checkpointWriteBatchBytes bounds combined writes and retained checkpoint buffers.
 // A larger single node can use temporary storage or several writes.
 const checkpointWriteBatchBytes int64 = 1 << 20
-
-// maxRetainedCheckpointRecords bounds the record array kept between checkpoints.
-const maxRetainedCheckpointRecords = 4096
-
-// checkpointBuffers belongs to one WAL. Backup uses separate local storage.
-// records must not retain node or payload references between calls.
-type checkpointBuffers struct {
-	records []CommittedPage
-	data    []byte
-}
 
 type Config struct {
 	Path                     string
@@ -63,94 +52,17 @@ func New(config Config) *WAL {
 		syncOnCheckpoint:         config.SyncOnCheckpoint,
 		checkpointThresholdBytes: config.CheckpointThresholdBytes,
 		syncDirectory:            config.SyncDirectory,
-		overlay:                  make(map[page.ID]CommittedPage),
 		nextTxid:                 1,
 		// A new handle does not know what an earlier process left in storage.
 		headerSyncNeeded: true,
 	}
 }
 
-// Checkpoint copies the committed overlay into mainFile and then clears the WAL contents.
-// dataPageChecksums selects checksum calculation for data pages only.
-// It borrows mainFile and does not close it.
-// targetSize is the byte length through the last allocated database page.
-// Checkpoint removes a free suffix before it syncs mainFile and clears the WAL.
-// When [Config.SyncOnCheckpoint] is true, Checkpoint syncs the WAL before the copy and syncs mainFile before cleanup. When it is false, Checkpoint does not issue these sync calls.
-// A main-file write, truncate, or sync failure leaves the overlay and WAL available for a later retry.
-// A WAL sync failure stops the WAL like a failed append (see [WAL.Commit]), and every later Checkpoint returns that error and writes nothing.
-// A WAL truncate failure returns an error, but the main file then holds every committed page, so the overlay goes away (see [WAL.Truncate]).
-func (wal *WAL) Checkpoint(mainFile fileio.File, targetSize int64, dataPageChecksums bool) error {
-	if len(wal.overlay) == 0 {
-		return nil
-	}
-	if wal.appendFailure != nil {
-		return wal.appendFailure
-	}
-	if wal.pageSize <= 0 || targetSize < 0 || targetSize%wal.pageSize != 0 {
-		return page.ErrInvalid
-	}
-	if wal.syncOnCheckpoint {
-		if err := wal.Sync(); err != nil {
-			// After a failed sync, the file can lose unsynced records for good, as Linux can after a writeback error.
-			// Then no WAL can repair a torn main-file write, so stop this WAL like a failed append.
-			wal.appendFailure = fmt.Errorf("%w: %w", ErrWriteFailed, err)
-			return wal.appendFailure
-		}
-	}
-	if err := wal.checkpointBuffers.writeCommittedPages(mainFile, wal.overlay, wal.pageSize, dataPageChecksums); err != nil {
-		return err
-	}
-	info, err := mainFile.Stat()
-	if err != nil {
-		return err
-	}
-	if info.Size() < targetSize {
-		return page.ErrInvalid
-	}
-	if info.Size() > targetSize {
-		if err := mainFile.Truncate(targetSize); err != nil {
-			return err
-		}
-	}
-	if wal.syncOnCheckpoint {
-		if err := fileio.SyncData(mainFile); err != nil {
-			return err
-		}
-	}
-	err = wal.Truncate()
-	clear(wal.overlay)
-	wal.bytesSinceCheckpoint = 0
-	if err != nil {
-		return err
-	}
-	wal.checkpointCount++
-	return nil
-}
-
 // WriteCommittedPages writes complete page images to dst without changing the WAL.
 // dataPageChecksums selects checksum calculation for data pages only.
 // The caller must keep pages, their nodes, and their payloads unchanged until it returns.
 func WriteCommittedPages(dst io.WriterAt, pages map[page.ID]CommittedPage, pageSize int64, dataPageChecksums bool) error {
-	var buffers checkpointBuffers
-	return buffers.writeCommittedPages(dst, pages, pageSize, dataPageChecksums)
-}
-
-func (buffers *checkpointBuffers) writeCommittedPages(dst io.WriterAt, pages map[page.ID]CommittedPage, pageSize int64, dataPageChecksums bool) error {
-	if pageSize <= 0 {
-		return page.ErrInvalid
-	}
-	records := buffers.records[:0]
-	if cap(records) < len(pages) {
-		records = make([]CommittedPage, 0, len(pages))
-	}
-	defer func() {
-		clear(records)
-		if cap(records) <= maxRetainedCheckpointRecords {
-			buffers.records = records[:0]
-		} else {
-			buffers.records = nil
-		}
-	}()
+	records := make([]CommittedPage, 0, len(pages))
 	for _, record := range pages {
 		records = append(records, record)
 	}
@@ -165,7 +77,38 @@ func (buffers *checkpointBuffers) writeCommittedPages(dst io.WriterAt, pages map
 			return 0
 		}
 	})
-	return writeCheckpointRecordRuns(dst, records, pageSize, dataPageChecksums, &buffers.data)
+	return writeCheckpointRecordRuns(dst, records, pageSize, dataPageChecksums, nil)
+}
+
+// CopyPages writes complete page images to mainFile for a checkpoint.
+// records must be in ascending page ID order. dataPageChecksums selects checksum calculation for data pages only.
+// When [Config.SyncOnCheckpoint] is true, CopyPages first syncs the WAL, so the WAL can repair a torn main-file write.
+// A main-file write failure changes nothing in the WAL, and a later call can retry.
+// A WAL sync failure stops the WAL like a failed append (see [WAL.Commit]), and every later call returns that error and writes nothing.
+// After a failed sync, the file can lose unsynced records for good, as Linux can after a writeback error.
+// Then no WAL can repair a torn main-file write.
+func (wal *WAL) CopyPages(mainFile io.WriterAt, records []CommittedPage, dataPageChecksums bool) error {
+	if err := wal.AppendFailure(); err != nil {
+		return err
+	}
+	if wal.syncOnCheckpoint {
+		if err := wal.Sync(); err != nil {
+			return wal.stop(err)
+		}
+	}
+	return writeCheckpointRecordRuns(mainFile, records, wal.pageSize, dataPageChecksums, &wal.checkpointBuffer)
+}
+
+// FinishCheckpoint clears the WAL after a checkpoint copied every committed page to the main file.
+// A WAL truncate failure returns an error, but the main file then holds every committed page (see [WAL.Truncate]).
+func (wal *WAL) FinishCheckpoint() error {
+	err := wal.Truncate()
+	wal.bytesSinceCheckpoint = 0
+	if err != nil {
+		return err
+	}
+	wal.checkpointCount++
+	return nil
 }
 
 // checkpointRecordPages validates a complete logical image and its storage range.
@@ -341,18 +284,9 @@ func writeLargeCheckpointSpan(dst io.WriterAt, record *CommittedPage, pageSize, 
 	return nil
 }
 
-func (wal *WAL) Lookup(pageID page.ID) (CommittedPage, bool) {
-	record, ok := wal.overlay[pageID]
-	return record, ok
-}
-
-func (wal *WAL) LoadCommittedRecord(record WALRecord) {
-	wal.overlay[record.Header.PageID] = CommittedPage{Header: record.Header, Payload: record.Payload}
-}
-
-func (wal *WAL) CommittedRecord(pageID page.ID) (CommittedPage, bool) {
-	record, ok := wal.overlay[pageID]
-	return record, ok
+// LastTxID returns the ID of the last committed or recovered transaction, or zero when there is none.
+func (wal *WAL) LastTxID() TxID {
+	return wal.nextTxid - 1
 }
 
 type Stats struct {
@@ -361,7 +295,6 @@ type Stats struct {
 	TotalBytesWritten        uint64
 	CommitCount              uint64
 	CheckpointCount          uint64
-	CommittedRecordCount     int
 	NextTxID                 TxID
 }
 
@@ -372,30 +305,8 @@ func (wal *WAL) Stats() Stats {
 		TotalBytesWritten:        wal.totalBytesWritten,
 		CommitCount:              wal.commitCount,
 		CheckpointCount:          wal.checkpointCount,
-		CommittedRecordCount:     len(wal.overlay),
 		NextTxID:                 wal.nextTxid,
 	}
-}
-
-// CommittedPageCount counts the physical pages covered by the latest committed images.
-// A node includes all its tail pages. An allocation or metadata image counts as one page.
-// It scans the committed images without reading the file or decoding node bodies.
-// Stats keeps its constant-cost record count for write and cursor checks.
-func (wal *WAL) CommittedPageCount() int {
-	count := 0
-	for _, record := range wal.overlay {
-		switch record.Header.Type {
-		case RecordTypeNode:
-			if record.Node != nil {
-				count += btree.NodePageCount(record.Node, wal.pageSize)
-			} else if pages, err := btree.EncodedNodePageCount(record.Payload, record.Header.PageID, wal.pageSize); err == nil {
-				count += pages
-			}
-		case RecordTypeAllocation, RecordTypeMeta:
-			count++
-		}
-	}
-	return count
 }
 
 // Size returns the current WAL file size in bytes.
@@ -409,10 +320,6 @@ func (wal *WAL) Size() (int64, error) {
 		return 0, err
 	}
 	return info.Size(), nil
-}
-
-func (wal *WAL) CommittedRecords() map[page.ID]CommittedPage {
-	return maps.Clone(wal.overlay)
 }
 
 func (wal *WAL) SetCheckpointThresholdBytes(threshold uint64) {
@@ -437,12 +344,6 @@ func (wal *WAL) ReplaceFileForTesting(file fileio.File) {
 	wal.file = file
 }
 
-// ClearCommittedRecordsForTesting removes the in-memory committed records so a
-// recovery test can rebuild them from the WAL file. Production code should not use it.
-func (wal *WAL) ClearCommittedRecordsForTesting() {
-	clear(wal.overlay)
-}
-
 // Close closes the WAL file.
 // A second call does nothing, so [WAL.Delete] can retry the removal after a failure.
 func (wal *WAL) Close() error {
@@ -452,7 +353,7 @@ func (wal *WAL) Close() error {
 	err := wal.file.Close()
 	if err == nil {
 		wal.closed = true
-		wal.checkpointBuffers = checkpointBuffers{}
+		wal.checkpointBuffer = nil
 	}
 	return err
 }

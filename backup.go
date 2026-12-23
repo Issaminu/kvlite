@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 
 	"github.com/Issaminu/kvlite/internal/btree"
 	"github.com/Issaminu/kvlite/internal/fileio"
@@ -21,11 +20,12 @@ import (
 // A memory database returns an error that matches [errors.ErrUnsupported] without file operations.
 // An empty path returns [ErrPathRequired]. An existing path or path+"-wal" returns an error that matches [os.ErrExist].
 //
-// Writes can proceed while the copy runs.
-// Checkpointing waits until all backups finish, so the WAL can grow during a backup.
-// Backup retains the committed WAL page images from its start until it returns.
+// Backup reads one snapshot, like a [DB.View] callback, so it saves the newest committed state at its start.
+// Reads, writes, and checkpoints continue while the copy runs.
+// A checkpoint then cannot copy newer page versions to the main file, so the WAL can grow during a backup.
+// Backup retains the page versions of its snapshot until it returns.
 // Close waits for Backup to finish. Do not call Backup inside a transaction callback.
-// Backup completes the copy, file cleanup, and checkpoint release before it returns success.
+// Backup completes the copy and file cleanup before it returns success.
 // It reads the copied allocation pages again and checks them, and the copied tree pages too with data-page checksums, so a damaged read fails the backup.
 // It does not start a checkpoint on the source database.
 //
@@ -61,47 +61,42 @@ func (db *DB) backup(path string, copyFile func(io.Writer, io.Reader) (int64, er
 	if path == "" {
 		return ErrPathRequired
 	}
-	if db.memoryNodes != nil {
+	if db.memory {
 		return errors.ErrUnsupported
 	}
 	if err := backupPathAvailable(fsys, path); err != nil {
 		return err
 	}
 
-	db.operationMu.Lock()
+	pin := db.index.pinNewest()
+	defer db.index.unpin(pin)
+	s := pin.snapshot
 	if err := db.writeFailure(); err != nil {
-		db.operationMu.Unlock()
 		return err
 	}
-	size, err := db.logicalFileSize()
+	size, err := fileSizeForMeta(s.meta)
 	if err != nil {
-		db.operationMu.Unlock()
 		return err
 	}
+	pageSize := s.meta.PageSize()
+	dataPageChecksums := s.meta.DataPageChecksums()
+	// The allocation bitmap of a snapshot does not change after its commit.
+	allocation := s.allocation
+	// Save the page versions of the snapshot before the copy.
+	// A checkpoint can copy one of them to the main file and remove it from the index during the copy, but the backup then writes it again.
+	// A main-file page without such a version does not change while the snapshot is live.
+	pages := make(map[page.ID]wal.CommittedPage)
+	if err := db.index.VisitVisible(s.txid, func(pageID page.ID, version *pageVersion) error {
+		pages[pageID] = version.Page
+		return nil
+	}); err != nil {
+		return err
+	}
+	// Stat runs after the versions are saved: a checkpoint between the two either left a version in pages, or already grew the file that Stat sees.
 	info, err := db.main.file.Stat()
 	if err != nil {
-		db.operationMu.Unlock()
 		return err
 	}
-	pageSize := db.meta.PageSize()
-	dataPageChecksums := db.meta.DataPageChecksums()
-	pages := db.wal.CommittedRecords()
-	// A commit replaces changed segments with private copies, so a copy of the list keeps this state.
-	allocation := *db.allocation
-	allocation.segments = slices.Clone(db.allocation.segments)
-	if db.activeBackups == 0 {
-		db.backupsDone = make(chan struct{})
-	}
-	db.activeBackups++
-	db.operationMu.Unlock()
-	defer func() {
-		db.operationMu.Lock()
-		db.activeBackups--
-		if db.activeBackups == 0 {
-			close(db.backupsDone)
-		}
-		db.operationMu.Unlock()
-	}()
 
 	dir := filepath.Dir(path)
 	temp, tempName, err := fsys.CreateTemp(dir, ".kvlite-backup-*")
@@ -113,8 +108,8 @@ func (db *DB) backup(path string, copyFile func(io.Writer, io.Reader) (int64, er
 	if err := fsys.Chmod(tempName, info.Mode().Perm()); err != nil {
 		return err
 	}
-	// The main file stays unchanged until this backup releases activeBackups.
-	// New pages can exist only in the saved WAL images.
+	// A checkpoint can write main-file pages during the copy, but only pages that have a saved version, which replaces each of them.
+	// New pages of the snapshot can exist only in the saved versions.
 	length := min(info.Size(), size)
 	n, err := copyFile(io.NewOffsetWriter(temp, 0), io.NewSectionReader(db.main.file, 0, length))
 	if err != nil {
@@ -136,7 +131,7 @@ func (db *DB) backup(path string, copyFile func(io.Writer, io.Reader) (int64, er
 	if err := temp.Truncate(size); err != nil {
 		return err
 	}
-	if err := checkBackupPages(temp, &allocation, pages, size, dataPageChecksums); err != nil {
+	if err := checkBackupPages(temp, allocation, pages, size, dataPageChecksums); err != nil {
 		return err
 	}
 	if db.options.Synchronous != SyncNone {

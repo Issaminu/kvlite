@@ -26,12 +26,12 @@ func (db *DB) validatePageOwnership() error {
 
 // validatePageOwnershipWith is validatePageOwnership with its own page reader.
 func (db *DB) validatePageOwnershipWith(readNode func(page.ID) (*btree.MutableNode, error)) error {
-	if db.allocation == nil || db.meta == nil {
+	if db.committedAllocation() == nil || db.committedMeta() == nil {
 		return ErrInvalid
 	}
 
 	visited := make(map[page.ID]struct{})
-	pending := []page.ID{db.meta.Root()}
+	pending := []page.ID{db.committedMeta().Root()}
 	for len(pending) > 0 {
 		last := len(pending) - 1
 		pageID := pending[last]
@@ -39,7 +39,7 @@ func (db *DB) validatePageOwnershipWith(readNode func(page.ID) (*btree.MutableNo
 		if _, exists := visited[pageID]; exists {
 			return fmt.Errorf("tree page %d has more than one owner: %w", pageID, ErrInvalid)
 		}
-		if !db.allocation.allocated(pageID) {
+		if !db.committedAllocation().allocated(pageID) {
 			return fmt.Errorf("allocation bitmap marks reachable page %d free: %w", pageID, ErrInvalid)
 		}
 		visited[pageID] = struct{}{}
@@ -52,7 +52,7 @@ func (db *DB) validatePageOwnershipWith(readNode func(page.ID) (*btree.MutableNo
 			if _, exists := visited[id]; exists {
 				return fmt.Errorf("continuation page %d has more than one owner: %w", id, ErrInvalid)
 			}
-			if !db.allocation.allocated(id) {
+			if !db.committedAllocation().allocated(id) {
 				return fmt.Errorf("reachable continuation page %d is free: %w", id, ErrInvalid)
 			}
 			visited[id] = struct{}{}
@@ -74,16 +74,16 @@ func (db *DB) validatePageOwnershipWith(readNode func(page.ID) (*btree.MutableNo
 		}
 	}
 
-	allocatedPages := db.allocation.allocatedPageCount()
-	reservedPages := uint64(2 + len(db.allocation.segments))
+	allocatedPages := db.committedAllocation().allocatedPageCount()
+	reservedPages := uint64(2 + len(db.committedAllocation().segments))
 	if allocatedPages < reservedPages {
 		return fmt.Errorf("allocation bitmap marks %d pages used, want at least %d: %w", allocatedPages, reservedPages, ErrInvalid)
 	}
 	if uint64(len(visited)) == allocatedPages-reservedPages {
 		return nil
 	}
-	for pageID := firstTreePageID; pageID <= db.meta.LastPage(); pageID++ {
-		if !db.allocation.allocated(pageID) || db.allocation.isSegmentPage(pageID) {
+	for pageID := firstTreePageID; pageID <= db.committedMeta().LastPage(); pageID++ {
+		if !db.committedAllocation().allocated(pageID) || db.committedAllocation().isSegmentPage(pageID) {
 			continue
 		}
 		if _, reachable := visited[pageID]; !reachable {
@@ -107,6 +107,24 @@ func TestAllocationChangesPageRecordsOnlyIncludeChangedSegments(t *testing.T) {
 	changes.release(id)
 	if got := changes.pageRecords(); len(got) != 0 {
 		t.Fatalf("restored allocation page: got %+v", got)
+	}
+}
+
+// TestAllocationChangesPublishKeepsTheEarlierBitmap publishes allocation changes and checks that the bitmap of the earlier commit stays unchanged.
+// A snapshot reads the bitmap of its own commit while later commits publish new bitmaps.
+func TestAllocationChangesPublishKeepsTheEarlierBitmap(t *testing.T) {
+	earlier := newAllocationBitmap(4096)
+	segments := len(earlier.segments)
+	first := page.NewMeta(4096).Root() + 1
+	changes := newAllocationChanges(earlier)
+	changes.markAllocated(first)
+	changes.addSegment()
+	later := changes.publish()
+	if earlier.allocated(first) || len(earlier.segments) != segments {
+		t.Fatal("publish changed the earlier bitmap")
+	}
+	if !later.allocated(first) || len(later.segments) != segments+earlier.segmentsPerGroup() {
+		t.Fatal("the published bitmap lost a change")
 	}
 }
 
@@ -205,15 +223,15 @@ func TestReadAllocationBitmapReadsNewDatabase(t *testing.T) {
 	}
 	defer db.Close()
 
-	bitmap, err := db.readAllocationBitmap(db.meta, nil)
+	bitmap, err := db.readAllocationBitmap(db.committedMeta(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(bitmap.segments) != bitmap.segmentsPerGroup() || bitmap.allocatedPageCount() != uint64(page.AllocationSegmentPages(db.meta.PageSize()))+3 {
+	if len(bitmap.segments) != bitmap.segmentsPerGroup() || bitmap.allocatedPageCount() != uint64(page.AllocationSegmentPages(db.committedMeta().PageSize()))+3 {
 		t.Fatalf("new database allocation: %d segments, %d used pages", len(bitmap.segments), bitmap.allocatedPageCount())
 	}
-	if bitmap.segments[0].firstFreeBit != db.meta.Root()+1 {
-		t.Fatalf("first free bit: got %d, want %d", bitmap.segments[0].firstFreeBit, db.meta.Root()+1)
+	if bitmap.segments[0].firstFreeBit != db.committedMeta().Root()+1 {
+		t.Fatalf("first free bit: got %d, want %d", bitmap.segments[0].firstFreeBit, db.committedMeta().Root()+1)
 	}
 }
 
@@ -237,7 +255,7 @@ func TestReadAllocationBitmapReadsOnlySegmentPages(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	db := &DB{main: mainFile{file: file}, meta: meta}
+	db := &DB{main: mainFile{file: file}}
 	loaded, err := db.readAllocationBitmap(meta, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -269,7 +287,7 @@ func TestReadAllocationBitmapRejectsMissingTail(t *testing.T) {
 	defer file.Close()
 
 	meta := page.NewMeta(512)
-	db := &DB{main: mainFile{file: file}, meta: meta}
+	db := &DB{main: mainFile{file: file}}
 	if _, err := db.readAllocationBitmap(meta, nil); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("missing allocation page: got %v, want invalid file error", err)
 	}
@@ -283,7 +301,7 @@ func TestReadAllocationBitmapAcceptsCommittedWALTail(t *testing.T) {
 	}
 	defer db.Close()
 
-	meta := page.NewMeta(db.meta.PageSize())
+	meta := page.NewMeta(db.committedMeta().PageSize())
 	meta.SetLastPage(meta.Root() + 1)
 	meta.RefreshChecksum()
 	oldBitmap := newAllocationBitmap(meta.PageSize())
@@ -318,8 +336,8 @@ func TestAllocationBitmapSurvivesPutAndReopen(t *testing.T) {
 			if err := db.Put([]byte("bucket"), []byte("key"), []byte("value")); err != nil {
 				t.Fatal(err)
 			}
-			lastPage := db.meta.LastPage()
-			if !db.allocation.allocated(lastPage) {
+			lastPage := db.committedMeta().LastPage()
+			if !db.committedAllocation().allocated(lastPage) {
 				t.Fatalf("new page %d is not allocated", lastPage)
 			}
 			if err := db.Close(); err != nil {
@@ -331,7 +349,7 @@ func TestAllocationBitmapSurvivesPutAndReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reopened.Close()
-			if !reopened.allocation.allocated(lastPage) {
+			if !reopened.committedAllocation().allocated(lastPage) {
 				t.Fatalf("reopened page %d is not allocated", lastPage)
 			}
 			value, err := reopened.Get([]byte("bucket"), []byte("key"))
@@ -352,8 +370,8 @@ func TestAllocationBitmapUsesCommittedWALOnReadOnlyOpen(t *testing.T) {
 	if err := db.Put([]byte("bucket"), []byte("key"), []byte("value")); err != nil {
 		t.Fatal(err)
 	}
-	lastPage := db.meta.LastPage()
-	if _, found := db.wal.Lookup(firstAllocationSegmentID); !found {
+	lastPage := db.committedMeta().LastPage()
+	if _, found := db.index.patchBase(firstAllocationSegmentID); !found {
 		t.Fatal("write did not put the allocation page in the WAL")
 	}
 	if err := db.main.unmapAll(); err != nil {
@@ -368,7 +386,7 @@ func TestAllocationBitmapUsesCommittedWALOnReadOnlyOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer readOnly.Close()
-	if !readOnly.allocation.allocated(lastPage) {
+	if !readOnly.committedAllocation().allocated(lastPage) {
 		t.Fatalf("read-only open marks WAL page %d free", lastPage)
 	}
 	value, err := readOnly.Get([]byte("bucket"), []byte("key"))
@@ -383,10 +401,10 @@ func TestOpenRejectsDamagedWALAllocationBeforeCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pageSize := db.meta.PageSize()
-	damaged := slices.Clone(db.allocation.encodeSegment(0))
+	pageSize := db.committedMeta().PageSize()
+	damaged := slices.Clone(db.committedAllocation().encodeSegment(0))
 	damaged[allocationHeaderSize] ^= 1
-	if _, err := db.wal.Commit(nil, []wal.AllocationRecord{{PageID: firstAllocationSegmentID, Payload: damaged}}, nil, nil); err != nil {
+	if err := db.persist(nil, []wal.AllocationRecord{{PageID: firstAllocationSegmentID, Payload: damaged}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.main.unmapAll(); err != nil {
@@ -444,8 +462,8 @@ func TestDeleteReusesRetiredPageAfterReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 			createBucket(t, db, []byte("tail"))
-			lastPage := db.meta.LastPage()
-			usedPages := db.allocation.allocatedPageCount()
+			lastPage := db.committedMeta().LastPage()
+			usedPages := db.committedAllocation().allocatedPageCount()
 			if err := db.Update(func(tx *Tx) error {
 				bucket, err := tx.Bucket([]byte("data"))
 				if err != nil {
@@ -460,7 +478,7 @@ func TestDeleteReusesRetiredPageAfterReopen(t *testing.T) {
 			}); !errors.Is(err, errDiscardTx) {
 				t.Fatalf("rolled-back page retirement: got %v, want callback error", err)
 			}
-			if got := db.allocation.allocatedPageCount(); got != usedPages {
+			if got := db.committedAllocation().allocatedPageCount(); got != usedPages {
 				t.Fatalf("used pages after rollback: got %d, want %d", got, usedPages)
 			}
 			if valueAfterRollback, err := db.Get([]byte("data"), []byte{1}); err != nil || !bytes.Equal(valueAfterRollback, value) {
@@ -485,7 +503,7 @@ func TestDeleteReusesRetiredPageAfterReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 			if test.mode == SyncNormal {
-				if db.wal.Stats().CommittedRecordCount == 0 {
+				if db.index.Len() == 0 {
 					t.Fatal("delete did not leave committed WAL pages for recovery")
 				}
 				if err := db.main.unmapAll(); err != nil {
@@ -512,7 +530,7 @@ func TestDeleteReusesRetiredPageAfterReopen(t *testing.T) {
 
 			var freePage page.ID
 			for pageID := firstTreePageID; pageID <= lastPage; pageID++ {
-				if !db.allocation.allocated(pageID) {
+				if !db.committedAllocation().allocated(pageID) {
 					freePage = pageID
 					break
 				}
@@ -532,7 +550,7 @@ func TestDeleteReusesRetiredPageAfterReopen(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if got := db.meta.LastPage(); got != lastPage {
+			if got := db.committedMeta().LastPage(); got != lastPage {
 				t.Fatalf("last page after reuse: got %d, want %d", got, lastPage)
 			}
 			if err := db.Close(); err != nil {
@@ -779,8 +797,8 @@ func TestDeleteRemovesRetiredTreePagesFromWAL(t *testing.T) {
 			if after.PagesRetired <= before.PagesRetired {
 				t.Fatal("delete did not retire a tree page")
 			}
-			for pageID, record := range db.wal.CommittedRecords() {
-				if record.Header.Type == wal.RecordTypeNode && !db.allocation.allocated(pageID) {
+			for pageID, record := range db.index.committedRecords() {
+				if record.Header.Type == wal.RecordTypeNode && !db.committedAllocation().allocated(pageID) {
 					t.Fatalf("WAL kept retired tree page %d", pageID)
 				}
 			}
@@ -816,8 +834,8 @@ func TestCheckRejectsReachablePageMarkedFree(t *testing.T) {
 	if err := db.validatePageOwnership(); err != nil {
 		t.Fatalf("check valid database: %v", err)
 	}
-	pageSize := db.meta.PageSize()
-	pagesPerSegment := db.allocation.pagesPerSegment()
+	pageSize := db.committedMeta().PageSize()
+	pagesPerSegment := db.committedAllocation().pagesPerSegment()
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -884,11 +902,11 @@ func TestCheckRejectsAllocatedPageWithoutOwner(t *testing.T) {
 		t.Fatalf("check valid database: %v", err)
 	}
 
-	for pageID := firstTreePageID; pageID <= db.meta.LastPage(); pageID++ {
-		if db.allocation.allocated(pageID) || db.allocation.isSegmentPage(pageID) {
+	for pageID := firstTreePageID; pageID <= db.committedMeta().LastPage(); pageID++ {
+		if db.committedAllocation().allocated(pageID) || db.committedAllocation().isSegmentPage(pageID) {
 			continue
 		}
-		db.allocation.markAllocated(pageID)
+		db.committedAllocation().markAllocated(pageID)
 		if err := db.validatePageOwnership(); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("check page %d with no owner: got %v, want ErrInvalid", pageID, err)
 		}
@@ -1012,8 +1030,8 @@ func TestDeleteWALFailureKeepsTreeAndAllocationState(t *testing.T) {
 	if err := db.checkpointWAL(); err != nil {
 		t.Fatal(err)
 	}
-	allocationBefore := slices.Clone(db.allocation.encodeSegment(0))
-	lastPageBefore := db.meta.LastPage()
+	allocationBefore := slices.Clone(db.committedAllocation().encodeSegment(0))
+	lastPageBefore := db.committedMeta().LastPage()
 	wantErr := errors.New("WAL sync failed")
 	db.wal.SetSyncFileForTesting(func() error { return wantErr })
 	err = db.Update(func(tx *Tx) error {
@@ -1032,11 +1050,11 @@ func TestDeleteWALFailureKeepsTreeAndAllocationState(t *testing.T) {
 		t.Fatalf("delete commit: got %v, want %v", err, wantErr)
 	}
 	db.wal.SetSyncFileForTesting(nil)
-	if !bytes.Equal(db.allocation.encodeSegment(0), allocationBefore) {
+	if !bytes.Equal(db.committedAllocation().encodeSegment(0), allocationBefore) {
 		t.Fatal("failed delete commit changed allocation state")
 	}
-	if db.meta.LastPage() != lastPageBefore {
-		t.Fatalf("last page after failed delete: got %d, want %d", db.meta.LastPage(), lastPageBefore)
+	if db.committedMeta().LastPage() != lastPageBefore {
+		t.Fatalf("last page after failed delete: got %d, want %d", db.committedMeta().LastPage(), lastPageBefore)
 	}
 	db = reopenAfterWALWriteFailure(t, db, path, &Options{Synchronous: SyncFull})
 	for index := range entryCount {
@@ -1052,7 +1070,7 @@ func TestOpenRejectsCorruptAllocationSegment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pageSize := db.meta.PageSize()
+	pageSize := db.committedMeta().PageSize()
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1086,7 +1104,7 @@ func TestOpenRejectsLastPageBeyondFileAndWAL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pageSize := db.meta.PageSize()
+	pageSize := db.committedMeta().PageSize()
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1484,7 +1502,7 @@ func TestNativeUnchangedSpansStillFinalizeRetirement(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	last, root := db.meta.LastPage(), db.meta.Root()
+	last, root := db.committedMeta().LastPage(), db.committedMeta().Root()
 	if err := db.Update(func(tx *Tx) error {
 		if err := tx.DeleteBucket([]byte("temporary")); err != nil {
 			return err
@@ -1497,7 +1515,7 @@ func TestNativeUnchangedSpansStillFinalizeRetirement(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if db.allocation.allocated(retired) || db.meta.LastPage() != last || db.meta.Root() != root {
+	if db.committedAllocation().allocated(retired) || db.committedMeta().LastPage() != last || db.committedMeta().Root() != root {
 		t.Fatal("unchanged-span commit lost retirement or moved the live tail")
 	}
 	got, err := db.Get([]byte("data"), []byte("key"))
@@ -1531,11 +1549,11 @@ func TestNativeNodeSpanRepairsNestedRootAndKeepsRollbackPrivate(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if !db.allocation.allocated(oldHead + 1) {
+	if !db.committedAllocation().allocated(oldHead + 1) {
 		t.Fatal("fixture did not block in-place growth")
 	}
-	original := db.memoryNodes[oldHead]
-	value := bytes.Repeat([]byte{'v'}, int(db.meta.PageSize())*2)
+	original := memoryNode(db, oldHead)
+	value := bytes.Repeat([]byte{'v'}, int(db.committedMeta().PageSize())*2)
 	change := func(tx *Tx) error {
 		parent, err := tx.Bucket([]byte("parent"))
 		if err != nil {
@@ -1565,7 +1583,7 @@ func TestNativeNodeSpanRepairsNestedRootAndKeepsRollbackPrivate(t *testing.T) {
 	if original.PageID() != oldHead || string(original.EntryAt(0).Value()) != "old" {
 		t.Fatal("relocation changed the original node")
 	}
-	if db.allocation.allocated(oldHead) {
+	if db.committedAllocation().allocated(oldHead) {
 		t.Fatal("old span stayed allocated")
 	}
 	if err := db.View(func(tx *Tx) error {
@@ -1605,15 +1623,15 @@ func TestNativeNodeSpanRepairsNestedRootAndKeepsRollbackPrivate(t *testing.T) {
 func TestNativeNodeSpanMovesCatalogRoot(t *testing.T) {
 	db := OpenMemory()
 	defer db.Close()
-	oldRoot := db.memoryNodes[db.meta.Root()]
+	oldRoot := memoryNode(db, db.committedMeta().Root())
 	name := bytes.Repeat([]byte{'n'}, btree.MaxKeySize)
 	if err := db.Update(func(tx *Tx) error { _, err := tx.CreateBucket(name); return err }); err != nil {
 		t.Fatal(err)
 	}
-	if db.meta.Root() == oldRoot.PageID() {
+	if db.committedMeta().Root() == oldRoot.PageID() {
 		t.Fatal("catalog relocation did not publish its metadata root")
 	}
-	if oldRoot.PageID() != firstAllocationSegmentID+page.AllocationSegmentPages(db.meta.PageSize()) || oldRoot.EntryCount() != 0 {
+	if oldRoot.PageID() != firstAllocationSegmentID+page.AllocationSegmentPages(db.committedMeta().PageSize()) || oldRoot.EntryCount() != 0 {
 		t.Fatal("catalog relocation changed the committed original")
 	}
 	if err := db.View(func(tx *Tx) error { _, err := tx.Bucket(name); return err }); err != nil {
@@ -1640,13 +1658,13 @@ func TestNativeNodeSpanBatchParentsStayPrivate(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	first := newTx(db, false)
+	first := newWriteTx(db, writeBatchState{meta: db.committedMeta()})
 	bucket, err := first.Bucket([]byte("data"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	oldHead := testBucketRoot(t, bucket).PageID()
-	value := bytes.Repeat([]byte{'a'}, int(db.meta.PageSize())*2)
+	value := bytes.Repeat([]byte{'a'}, int(db.committedMeta().PageSize())*2)
 	if err := bucket.Put([]byte("key"), value); err != nil {
 		t.Fatal(err)
 	}
@@ -1680,7 +1698,7 @@ func TestNativeNodeSpanBatchParentsStayPrivate(t *testing.T) {
 	if prepared.store.dirty[testBucketRoot(t, gotBucket).PageID()].original != nil {
 		t.Fatal("relocated node kept a patch base")
 	}
-	if string(db.memoryNodes[oldHead].EntryAt(0).Value()) != "old" {
+	if string(memoryNode(db, oldHead).EntryAt(0).Value()) != "old" {
 		t.Fatal("batch preparation changed committed state")
 	}
 }
@@ -1721,10 +1739,10 @@ func TestNativeNodeSpanRepairsUnchangedBranch(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if !db.allocation.allocated(oldHead + 1) {
+	if !db.committedAllocation().allocated(oldHead + 1) {
 		t.Fatal("fixture did not block the leaf span")
 	}
-	value := bytes.Repeat([]byte{'g'}, int(db.meta.PageSize())*2)
+	value := bytes.Repeat([]byte{'g'}, int(db.committedMeta().PageSize())*2)
 	if err := db.Put([]byte("data"), []byte("000"), value); err != nil {
 		t.Fatal(err)
 	}
@@ -1735,7 +1753,7 @@ func TestNativeNodeSpanRepairsUnchangedBranch(t *testing.T) {
 	if err != nil || !bytes.Equal(got, value) {
 		t.Fatalf("branch child after move: %v", err)
 	}
-	if db.allocation.allocated(oldHead) {
+	if db.committedAllocation().allocated(oldHead) {
 		t.Fatal("moved leaf head remained allocated")
 	}
 	if err := db.validatePageOwnership(); err != nil {
@@ -1770,21 +1788,21 @@ func TestNativeNodeSpanGrowsAndShrinksInPlace(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	original := db.memoryNodes[head]
+	original := memoryNode(db, head)
 	const extraPages = 130
-	grown := bytes.Repeat([]byte("v"), int(db.meta.PageSize())*extraPages)
+	grown := bytes.Repeat([]byte("v"), int(db.committedMeta().PageSize())*extraPages)
 	if err := db.Put(name, key, grown); err != nil {
 		t.Fatal(err)
 	}
-	node := db.memoryNodes[head]
-	if node == nil || node.StoragePageCount() != extraPages+1 || db.meta.LastPage() != head+extraPages {
+	node := memoryNode(db, head)
+	if node == nil || node.StoragePageCount() != extraPages+1 || db.committedMeta().LastPage() != head+extraPages {
 		t.Fatal("growth did not extend the existing span")
 	}
 	if string(original.EntryAt(0).Value()) != "old" || original.StoragePageCount() != 1 {
 		t.Fatal("growth changed the committed original")
 	}
 	for offset := page.ID(0); offset <= extraPages; offset++ {
-		if !db.allocation.allocated(head + offset) {
+		if !db.committedAllocation().allocated(head + offset) {
 			t.Fatal("grown span contains a free page")
 		}
 	}
@@ -1792,12 +1810,12 @@ func TestNativeNodeSpanGrowsAndShrinksInPlace(t *testing.T) {
 	if err := db.Put(name, key, []byte("small")); err != nil {
 		t.Fatal(err)
 	}
-	node = db.memoryNodes[head]
-	if node == nil || node.StoragePageCount() != 1 || db.meta.LastPage() != head {
+	node = memoryNode(db, head)
+	if node == nil || node.StoragePageCount() != 1 || db.committedMeta().LastPage() != head {
 		t.Fatal("shrink did not retain the head and reclaim the tail")
 	}
 	for offset := page.ID(1); offset <= extraPages; offset++ {
-		if db.allocation.allocated(head + offset) {
+		if db.committedAllocation().allocated(head + offset) {
 			t.Fatal("surplus pages remain allocated")
 		}
 	}
@@ -1818,7 +1836,7 @@ func TestNativeNodeSpanBatchParentChanges(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			db := OpenMemory()
 			defer db.Close()
-			pageSize := int(db.meta.PageSize())
+			pageSize := int(db.committedMeta().PageSize())
 			keySize := pageSize / 2
 			if name == "split-large-keys" {
 				keySize = btree.MaxKeySize
@@ -1841,7 +1859,7 @@ func TestNativeNodeSpanBatchParentChanges(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			first := newTx(db, false)
+			first := newWriteTx(db, writeBatchState{meta: db.committedMeta()})
 			bucket, err := first.Bucket([]byte("data"))
 			if err != nil {
 				t.Fatal(err)
@@ -1915,11 +1933,12 @@ func TestNativeNodeSpanBatchParentChanges(t *testing.T) {
 			} else if err != nil || !bytes.Equal(got, updated) {
 				t.Fatalf("relocated leaf through its new parent: %v", err)
 			}
-			view := &DB{meta: prepared.meta, allocation: prepared.allocation.publish()}
+			view := &DB{}
+			view.publishSnapshot(1, prepared.meta, prepared.allocation.publish())
 			if err := view.validatePageOwnershipWith(probe.store.decodedNode); err != nil {
 				t.Fatal(err)
 			}
-			if got := db.memoryNodes[oldHead].EntryAt(0).Value(); !bytes.Equal(got, bytes.Repeat([]byte{'s'}, pageSize/4)) {
+			if got := memoryNode(db, oldHead).EntryAt(0).Value(); !bytes.Equal(got, bytes.Repeat([]byte{'s'}, pageSize/4)) {
 				t.Fatal("preparation changed the committed leaf")
 			}
 		})
@@ -1932,7 +1951,7 @@ func TestNativeNodeSpanBatchCatalogRootCollapse(t *testing.T) {
 	key := func(number, size int) []byte {
 		return append(fmt.Appendf(nil, "%03d", number), bytes.Repeat([]byte{'k'}, size-3)...)
 	}
-	keySize := int(db.meta.PageSize()) / 2
+	keySize := int(db.committedMeta().PageSize()) / 2
 	if err := db.Update(func(tx *Tx) error {
 		for _, number := range []int{100, 200, 300} {
 			if _, err := tx.CreateBucket(key(number, keySize)); err != nil {
@@ -1943,7 +1962,7 @@ func TestNativeNodeSpanBatchCatalogRootCollapse(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	first := newTx(db, false)
+	first := newWriteTx(db, writeBatchState{meta: db.committedMeta()})
 	remaining := key(250, btree.MaxKeySize)
 	if _, err := first.CreateBucket(remaining); err != nil {
 		t.Fatal(err)
@@ -1973,14 +1992,15 @@ func TestNativeNodeSpanBatchCatalogRootCollapse(t *testing.T) {
 	if _, err := probe.Bucket(remaining); err != nil {
 		t.Fatal(err)
 	}
-	view := &DB{meta: prepared.meta, allocation: prepared.allocation.publish()}
+	view := &DB{}
+	view.publishSnapshot(1, prepared.meta, prepared.allocation.publish())
 	if err := view.validatePageOwnershipWith(probe.store.decodedNode); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// TestAllocationBitmapOwnsNodeSpanChecksAllBits covers byte and word boundaries.
-func TestAllocationBitmapOwnsNodeSpanChecksAllBits(t *testing.T) {
+// TestAllocationBitmapOwnsNodePagesChecksAllBits covers byte and word boundaries.
+func TestAllocationBitmapOwnsNodePagesChecksAllBits(t *testing.T) {
 	bitmap := newAllocationBitmap(4096)
 	start := page.NewMeta(4096).Root() + 1
 	for _, count := range []int{1, 2, 7, 8, 9, 17, 63, 64, 65, 128, 257} {
@@ -2014,7 +2034,7 @@ func TestAllocationBitmapOwnsNodeSpanChecksAllBits(t *testing.T) {
 }
 
 // Data can cross a logical bitmap frame because all metadata frames stay at the group start.
-func TestAllocationBitmapOwnsNodeSpanAcrossFrames(t *testing.T) {
+func TestAllocationBitmapOwnsNodePagesAcrossFrames(t *testing.T) {
 	bitmap := newAllocationBitmap(4096)
 	head := bitmap.pagesPerSegment() - 7
 	for i := range 20 {

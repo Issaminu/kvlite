@@ -344,7 +344,7 @@ func TestReadNodeAndCheckNodeIgnoreDecodedMainFileCache(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Damage the stored type of the committed node.
-			if _, err := db.main.file.WriteAt([]byte{99, 0}, int64(id)*db.meta.PageSize()); err != nil {
+			if _, err := db.main.file.WriteAt([]byte{99, 0}, int64(id)*db.committedMeta().PageSize()); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := db.nodeReader().ReadNode(id); !errors.Is(err, ErrInvalid) {

@@ -269,10 +269,11 @@ func TestWALCommit_EncodesLeafDeletesAsEntryPatch(t *testing.T) {
 		}
 	}
 	log := New(Config{File: file, PageSize: 256, CheckpointThresholdBytes: 1 << 20})
-	if _, err := log.Commit([]NodeRecord{{Final: base}}, nil, nil, nil); err != nil {
+	pages := testPages{}
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Final: base}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := log.Commit([]NodeRecord{{Original: base, Final: target}}, nil, nil, nil); err != nil {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Original: base, Final: target}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	records, err := log.ReadRecords()
@@ -321,7 +322,8 @@ func TestWALCommit_LargeNodeToSinglePage(t *testing.T) {
 	}
 	config := Config{File: file, PageSize: pageSize, SyncOnCommit: true, SyncOnCheckpoint: true, CheckpointThresholdBytes: 1 << 20}
 	log := New(config)
-	if _, err := log.Commit([]NodeRecord{{Original: base, Final: target}}, nil, nil, nil); err != nil {
+	pages := testPages{}
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Original: base, Final: target}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := log.Close(); err != nil {
@@ -344,13 +346,13 @@ func TestWALCommit_LargeNodeToSinglePage(t *testing.T) {
 	if !bytes.Equal(records[0].Payload, btree.EncodeWALNode(target)) {
 		t.Fatal("WAL did not store the complete final node")
 	}
-	log.LoadCommittedRecord(records[0])
+	pages.load(records[0])
 	mainFile, err := os.CreateTemp(t.TempDir(), "main")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer mainFile.Close()
-	if err := log.Checkpoint(mainFile, 3*pageSize, true); err != nil {
+	if err := pages.checkpoint(log, mainFile, true); err != nil {
 		t.Fatal(err)
 	}
 	data := make([]byte, pageSize)
@@ -547,11 +549,12 @@ func TestWALCommit_EncodesAllocationBytePatch(t *testing.T) {
 	}
 	defer file.Close()
 	log := New(Config{File: file, PageSize: pageSize, CheckpointThresholdBytes: 1 << 20})
+	pages := testPages{}
 	first := bytes.Repeat([]byte{1}, pageSize)
 	second := bytes.Clone(first)
 	second[40], second[41] = 2, 3
 	for _, payload := range [][]byte{first, second} {
-		if _, err := log.Commit(nil, []AllocationRecord{{PageID: 2, Payload: payload}}, nil, nil); err != nil {
+		if _, _, _, err := pages.commit(log, nil, []AllocationRecord{{PageID: 2, Payload: payload}}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -567,7 +570,7 @@ func TestWALCommit_EncodesAllocationBytePatch(t *testing.T) {
 	if err != nil || !bytes.Equal(patched, second) {
 		t.Fatalf("byte patch did not rebuild the final allocation page: %v", err)
 	}
-	if committed, ok := log.Lookup(2); !ok || committed.Header.Type != RecordTypeAllocation || !bytes.Equal(committed.Payload, second) {
+	if committed, ok := pages.base(2); !ok || committed.Header.Type != RecordTypeAllocation || !bytes.Equal(committed.Payload, second) {
 		t.Fatalf("committed allocation page: got %+v, want the final image", committed)
 	}
 }

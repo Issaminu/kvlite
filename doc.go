@@ -16,7 +16,11 @@
 //
 // Do not start another transaction from inside a View or Update callback. Use the Tx and buckets that the callback already has.
 //
-// Several View callbacks can run at the same time. Update waits for active View callbacks to finish. New View callbacks wait while Update runs. Keep transaction callbacks short when other code must use the same DB.
+// Read operations, such as View callbacks and [DB.Get], run at the same time as each other and as an Update callback.
+// Each read operation sees the newest committed state at its start. A later commit does not change what it sees.
+// Update callbacks run one at a time.
+// A long read operation keeps older page versions in memory, and a checkpoint cannot copy newer pages to the database file until it ends.
+// Keep transaction callbacks short when other code must use the same DB.
 //
 // # Key order and byte slices
 //
