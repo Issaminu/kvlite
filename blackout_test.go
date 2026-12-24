@@ -101,6 +101,8 @@ var (
 	_ blackout.Tx                = kvliteTx{}
 	_ blackout.WritableTx        = kvliteTx{}
 	_ blackout.Bucket            = kvliteBucket{}
+	_ blackout.Deleter           = kvliteBucket{}
+	_ blackout.CursorBucket      = kvliteBucket{}
 	_ blackout.NestedBucket      = kvliteBucket{}
 	_ blackout.DeleteBatchBucket = kvliteBucket{}
 	_ blackout.ScannerBucket     = kvliteBucket{}
@@ -229,8 +231,8 @@ func toKvliteOptions(options *blackout.Options) *kvlite.Options {
 }
 
 // target connects the Blackout engine to KVLite and the internals that export_test.go exports.
+// Capabilities is intentionally nil so Blackout auto-detects every KVLite capability.
 var target = blackout.Target{
-	Capabilities: blackout.AllCapabilities(),
 	Open: func(path string, mode os.FileMode, options *blackout.Options, fsys *disk.FS, pageSize int) (blackout.DB, error) {
 		db, err := kvlite.BlackoutOpen(path, mode, toKvliteOptions(options), fsys, pageSize)
 		if err != nil {
@@ -289,6 +291,14 @@ func skipUnlessBlackout(t *testing.T) {
 	t.Helper()
 	if os.Getenv("BLACKOUT") != "1" && *blackoutSeed == 0 {
 		t.Skip("set BLACKOUT=1 to run the Blackout tests")
+	}
+}
+
+func TestBlackoutAutoDetectsAllKVLiteCapabilities(t *testing.T) {
+	got := blackout.DetectCapabilities(target)
+	want := blackout.AllCapabilities()
+	if got != want {
+		t.Fatalf("DetectCapabilities(kvlite):\n got %+v\nwant %+v", got, want)
 	}
 }
 
