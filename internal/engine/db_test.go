@@ -10163,9 +10163,86 @@ func TestMainSpanReadRejectsShortBody(t *testing.T) {
 	if err := os.Truncate(path, info.Size()-1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Get(bucket, entries[1].Key()); !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("short node body: got %v, want unexpected EOF", err)
+	if _, err := db.Get(bucket, entries[1].Key()); !errors.Is(err, io.ErrUnexpectedEOF) || !errors.Is(err, ErrInvalid) {
+		t.Fatalf("short node body: got %v, want ErrInvalid wrapping unexpected EOF", err)
 	}
+}
+
+// Blackout issues #13 and #14: a read-corrupted bit in a node's bodyLength header field
+// can make NodeSpan request more pages than the main file currently holds (while newer
+// un-checkpointed WAL pages already extended meta.LastPage() and the allocation bitmap).
+// snapshotReadNodePages must wrap short main-file reads with ErrInvalid.
+func TestMainSpanReadCorruptedBodyLengthPastMainEOF(t *testing.T) {
+	fsys := newDiskFS(1, disk.Config{DisableMap: true})
+	db, err := open(simulatedPath, 0o600, &Options{
+		Synchronous:              SyncNormal,
+		DataPageChecksums:        true,
+		CheckpointThresholdBytes: 1 << 40,
+	}, fsys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := db.Update(func(tx *Tx) error {
+		b, err := tx.CreateBucket(testBucketName)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Grow meta.LastPage() and the allocation bitmap via un-checkpointed WAL writes
+	// so the main file stays shorter than meta.LastPage().
+	if err := db.Update(func(tx *Tx) error {
+		other, err := tx.CreateBucket([]byte("wal-only"))
+		if err != nil {
+			return err
+		}
+		return other.Put([]byte("big"), bytes.Repeat([]byte("x"), int(db.committedMeta().PageSize())*2))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Flip a high bit in the bodyLength field (offset 18..21) of the last main-file page
+	// on read so NodeSpan asks for count > 1 past the main file's EOF.
+	pageSize := db.committedMeta().PageSize()
+	mainInfo, err := db.main.File.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastMainPageOffset := mainInfo.Size() - pageSize
+	origFile := db.main.File
+	db.main.File = &flipBodyLengthFile{File: origFile, targetOffset: lastMainPageOffset, pageSize: pageSize}
+	defer func() { db.main.File = origFile }()
+
+	_, err = db.Get(testBucketName, []byte("k"))
+	if !errors.Is(err, ErrInvalid) || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("corrupted bodyLength past main-file EOF: got %v, want ErrInvalid wrapping unexpected EOF", err)
+	}
+}
+
+type flipBodyLengthFile struct {
+	fileio.File
+	targetOffset int64
+	pageSize     int64
+}
+
+func (f *flipBodyLengthFile) ReadAt(p []byte, off int64) (int, error) {
+	n, err := f.File.ReadAt(p, off)
+	if err == nil && off == f.targetOffset && int64(len(p)) == f.pageSize {
+		// Inflate bodyLength (bytes 18..21) so NodeSpan requests 2 pages instead of 1.
+		p[18] = byte(f.pageSize)
+		p[19] = byte(f.pageSize >> 8)
+		p[20] = byte(f.pageSize >> 16)
+		p[21] = byte(f.pageSize >> 24)
+	}
+	return n, err
 }
 
 type directWriteGuard struct {

@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
+	"io"
 
 	"github.com/Issaminu/kvlite/internal/btree"
 	"github.com/Issaminu/kvlite/internal/freelist"
@@ -93,6 +95,9 @@ func snapshotReadNodePages(s *snapshot, pageID page.ID) ([]byte, error) {
 	meta := s.Meta
 	data, err := main.ReadPages(mapping, meta.PageSize(), uint64(pageID), 1, page.ErrInvalid)
 	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("read node %d: %w: %w", pageID, ErrInvalid, err)
+		}
 		return nil, err
 	}
 	count, err := btree.NodeSpan(data, pageID, meta.PageSize())
@@ -108,6 +113,9 @@ func snapshotReadNodePages(s *snapshot, pageID page.ID) ([]byte, error) {
 	if count > 1 {
 		data, err = main.ReadPages(mapping, meta.PageSize(), uint64(pageID), count, page.ErrInvalid)
 		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, fmt.Errorf("read node %d (%d pages): %w: %w", pageID, count, ErrInvalid, err)
+			}
 			return nil, err
 		}
 	}
