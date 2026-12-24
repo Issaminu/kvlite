@@ -10,12 +10,22 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
+
+func testSelfPackage(t *testing.T) (module, pkg string) {
+	t.Helper()
+	info, ok := debug.ReadBuildInfo()
+	if !ok || info.Main.Path == "" {
+		t.Fatal("missing build info")
+	}
+	return info.Main.Path, strings.TrimSuffix(info.Path, ".test")
+}
 
 // helperEnv selects the behavior of the test binary when it plays a worker.
 const helperEnv = "BLACKOUT_SUPERVISOR_HELPER"
@@ -169,31 +179,33 @@ func TestRunWorkerClassifiesHelperProcesses(t *testing.T) {
 		if outcome.Kind != kindFail || outcome.FirstLine != "blackout seed 42 failed at step 9: Open: page 20 is bad" || !strings.Contains(outcome.Report, "config: test") {
 			t.Fatalf("outcome: %+v", outcome)
 		}
-		if got := signatureText(outcome.Kind, outcome.FirstLine, outcome.Output); got != "fail: Open: page N is bad" {
+		if got := signatureText(defaultModulePath, outcome.Kind, outcome.FirstLine, outcome.Output); got != "fail: Open: page N is bad" {
 			t.Fatalf("signature: %q", got)
 		}
 	})
 	t.Run("panic", func(t *testing.T) {
 		t.Parallel()
+		module, pkg := testSelfPackage(t)
 		outcome := runHelper(t, context.Background(), "panic", 30*time.Second)
 		if outcome.Kind != kindPanic || outcome.FirstLine != "panic: helper panic" || outcome.Result != nil {
 			t.Fatalf("outcome: kind %s, first line %q", outcome.Kind, outcome.FirstLine)
 		}
-		want := "panic: " + modulePath + "/internal/blackout/supervisor.helperPanic"
-		if got := signatureText(outcome.Kind, outcome.FirstLine, outcome.Output); got != want {
+		want := "panic: " + pkg + ".helperPanic"
+		if got := signatureText(module, outcome.Kind, outcome.FirstLine, outcome.Output); got != want {
 			t.Fatalf("signature: got %q, want %q", got, want)
 		}
 	})
 	t.Run("timeout", func(t *testing.T) {
 		t.Parallel()
+		module, pkg := testSelfPackage(t)
 		// A short timeout can send SIGQUIT before the runtime of the helper starts, and then nothing prints the stacks.
 		outcome := runHelper(t, context.Background(), "hang", 3*time.Second)
 		if outcome.Kind != kindTimeout || !strings.Contains(outcome.Output, "SIGQUIT") {
 			t.Fatalf("outcome: kind %s, output %q", outcome.Kind, truncate(outcome.Output, 300))
 		}
 		// SIGQUIT makes the Go runtime print the stacks, so the signature names the function that hangs.
-		got := signatureText(outcome.Kind, outcome.FirstLine, outcome.Output)
-		if !strings.HasPrefix(got, "timeout: "+modulePath+"/internal/blackout/supervisor.helperHang") {
+		got := signatureText(module, outcome.Kind, outcome.FirstLine, outcome.Output)
+		if !strings.HasPrefix(got, "timeout: "+pkg+".helperHang") {
 			t.Fatalf("signature: %q", got)
 		}
 	})

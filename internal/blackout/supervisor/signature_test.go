@@ -27,10 +27,10 @@ func TestFailSignatureDropsSeedStepAndNumbers(t *testing.T) {
 	first := "blackout seed 1364 failed at step 87: Open: unexpected error after 1 attempts: metadata last page 22 exceeds main-file and WAL page IDs: invalid database"
 	second := "blackout seed 99 failed at step 3: Open: unexpected error after 12 attempts: metadata last page 7 exceeds main-file and WAL page IDs: invalid database"
 	want := "fail: Open: unexpected error after N attempts: metadata last page N exceeds main-file and WAL page IDs: invalid database"
-	if got := signatureText(kindFail, first, ""); got != want {
+	if got := signatureText(defaultModulePath, kindFail, first, ""); got != want {
 		t.Fatalf("signature text:\n got %q\nwant %q", got, want)
 	}
-	if signatureText(kindFail, second, "") != want {
+	if signatureText(defaultModulePath, kindFail, second, "") != want {
 		t.Fatal("two reports that differ only in numbers have different signatures")
 	}
 }
@@ -74,7 +74,7 @@ github.com/Issaminu/kvlite/internal/blackout.(*runner).update(0x1400011c000)
 `
 
 func TestStackFrames(t *testing.T) {
-	got := stackFrames(panicOutput, 3)
+	got := stackFrames(defaultModulePath, panicOutput, 3)
 	want := []string{
 		"github.com/Issaminu/kvlite/internal/btree.(*Tree).insert",
 		"github.com/Issaminu/kvlite/internal/btree.(*Tree).Put",
@@ -83,36 +83,36 @@ func TestStackFrames(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("panic frames:\n got %q\nwant %q", got, want)
 	}
-	// The first goroutines of a SIGQUIT dump have no KVLite frames.
-	got = stackFrames(quitOutput, 3)
+	// The first goroutines of a SIGQUIT dump have no target module frames.
+	got = stackFrames(defaultModulePath, quitOutput, 3)
 	want = []string{"github.com/Issaminu/kvlite.(*DB).Update", "github.com/Issaminu/kvlite/internal/blackout.(*runner).update"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("timeout frames:\n got %q\nwant %q", got, want)
 	}
-	if got := stackFrames("panic: boom\n\ngoroutine 1 [running]:\nmain.main()\n\t/x.go:1\n", 3); got != nil {
-		t.Fatalf("frames without KVLite functions: got %q, want none", got)
+	if got := stackFrames(defaultModulePath, "panic: boom\n\ngoroutine 1 [running]:\nmain.main()\n\t/x.go:1\n", 3); got != nil {
+		t.Fatalf("frames without target functions: got %q, want none", got)
 	}
 }
 
 func TestPanicAndTimeoutSignatures(t *testing.T) {
-	text := signatureText(kindPanic, crashMessage(panicOutput), panicOutput)
+	text := signatureText(defaultModulePath, kindPanic, crashMessage(panicOutput), panicOutput)
 	want := "panic: github.com/Issaminu/kvlite/internal/btree.(*Tree).insert < github.com/Issaminu/kvlite/internal/btree.(*Tree).Put < github.com/Issaminu/kvlite.(*DB).applyBatch"
 	if text != want {
 		t.Fatalf("panic signature:\n got %q\nwant %q", text, want)
 	}
 	// Other addresses and line numbers give the same signature.
 	moved := strings.NewReplacer("0x1400012e000", "0x1400099e000", "tree.go:123", "tree.go:456", "+0x1a4", "+0x2b0").Replace(panicOutput)
-	if got := signatureText(kindPanic, crashMessage(moved), moved); got != text {
+	if got := signatureText(defaultModulePath, kindPanic, crashMessage(moved), moved); got != text {
 		t.Fatalf("moved panic signature: got %q, want %q", got, text)
 	}
 	noFrames := "fatal error: concurrent map writes\n\ngoroutine 3 [running]:\nruntime.throw()\n"
-	if got := signatureText(kindPanic, crashMessage(noFrames), noFrames); got != "panic: fatal error: concurrent map writes" {
+	if got := signatureText(defaultModulePath, kindPanic, crashMessage(noFrames), noFrames); got != "panic: fatal error: concurrent map writes" {
 		t.Fatalf("panic signature without frames: got %q", got)
 	}
-	if got := signatureText(kindTimeout, "timeout", quitOutput); !strings.HasPrefix(got, "timeout: github.com/Issaminu/kvlite.(*DB).Update < ") {
+	if got := signatureText(defaultModulePath, kindTimeout, "timeout", quitOutput); !strings.HasPrefix(got, "timeout: github.com/Issaminu/kvlite.(*DB).Update < ") {
 		t.Fatalf("timeout signature: got %q", got)
 	}
-	if got := signatureText(kindError, "exit status 3: open 0x1234: error 17", ""); got != "error: exit status N: open H: error N" {
+	if got := signatureText(defaultModulePath, kindError, "exit status 3: open 0x1234: error 17", ""); got != "error: exit status N: open H: error N" {
 		t.Fatalf("error signature: got %q", got)
 	}
 }

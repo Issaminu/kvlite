@@ -399,7 +399,7 @@ func (s *supervisor) handleSeed(current *build, outcome runOutcome, err error) {
 // With -reports, it writes the full report of the run to reports/SEED.txt.
 // For a new error, it queues a shrink, and with -issues it reports the error to GitHub.
 func (s *supervisor) recordFailure(current *build, outcome runOutcome) string {
-	text := signatureText(outcome.Kind, outcome.FirstLine, outcome.Output)
+	text := signatureText(s.opts.modulePath, outcome.Kind, outcome.FirstLine, outcome.Output)
 	isNew := s.errors.add(text, seedFrom(outcome))
 	if s.opts.reports {
 		path := filepath.Join(s.opts.out, "reports", fmt.Sprintf("%d.txt", outcome.Seed))
@@ -512,7 +512,7 @@ func (s *supervisor) shrink(job shrinkJob) {
 			// The runner changed to a new commit, and the status of the old commit is closed.
 			return "", errStopped
 		}
-		text := signatureText(outcome.Kind, outcome.FirstLine, outcome.Output)
+		text := signatureText(s.opts.modulePath, outcome.Kind, outcome.FirstLine, outcome.Output)
 		if text != job.text {
 			// A different failure is still a failure of the code, so it goes into the status.
 			return s.recordFailure(job.build, outcome), nil

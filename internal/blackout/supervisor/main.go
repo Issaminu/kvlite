@@ -21,6 +21,7 @@ import (
 // options are the command-line flags.
 type options struct {
 	repo           string
+	modulePath     string
 	out            string
 	goTool         string
 	workers        int
@@ -50,12 +51,13 @@ func parseOptions(args []string, output io.Writer) (options, []lane, error) {
 	flags := flag.NewFlagSet("supervisor", flag.ContinueOnError)
 	flags.SetOutput(output)
 	flags.Usage = func() {
-		fmt.Fprint(flags.Output(), "Usage: go run ./internal/blackout/supervisor [flags]\n\n")
+		fmt.Fprint(flags.Output(), "Usage: go run github.com/Issaminu/blackout/supervisor [flags]\n\n")
 		fmt.Fprint(flags.Output(), "The supervisor runs random Blackout seeds in worker processes and logs each failure.\n")
-		fmt.Fprint(flags.Output(), "\"go doc ./internal/blackout/supervisor\" describes the output layout.\n\nFlags:\n")
+		fmt.Fprint(flags.Output(), "\"go doc github.com/Issaminu/blackout/supervisor\" describes the output layout.\n\nFlags:\n")
 		flags.PrintDefaults()
 	}
-	flags.StringVar(&opts.repo, "repo", ".", "KVLite `checkout` to compile; follow mode changes it, so give the runner its own checkout")
+	flags.StringVar(&opts.repo, "repo", ".", "target `checkout` to compile; follow mode changes it, so give the runner its own checkout")
+	flags.StringVar(&opts.modulePath, "module", "", "Go `module` path of the target repository for panic/timeout stack signatures (default: read from -repo/go.mod)")
 	flags.StringVar(&opts.out, "out", "blackout-results", "output `directory` for the status and the reports")
 	flags.StringVar(&opts.goTool, "go", "go", "Go `command` that compiles the test binary")
 	flags.IntVar(&opts.workers, "workers", 0, "number of worker processes that run at the same time (default: one for each CPU that the Go runtime uses, as -memory allows)")
@@ -130,6 +132,9 @@ func parseOptions(args []string, output io.Writer) (options, []lane, error) {
 	}
 	if opts.repo, err = filepath.Abs(opts.repo); err != nil {
 		return opts, nil, err
+	}
+	if opts.modulePath == "" {
+		opts.modulePath = readModulePath(opts.repo)
 	}
 	if opts.out, err = filepath.Abs(opts.out); err != nil {
 		return opts, nil, err

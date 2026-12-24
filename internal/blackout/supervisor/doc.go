@@ -6,11 +6,11 @@
 //
 // Usage:
 //
-//	go run ./internal/blackout/supervisor [flags]
+//	go run github.com/Issaminu/blackout/supervisor [flags]
 //
 // This command runs 2 workers for 30 seconds with short runs:
 //
-//	go run ./internal/blackout/supervisor -workers 2 -duration 30s -steps 50 -out /tmp/blackout
+//	go run github.com/Issaminu/blackout/supervisor -repo /path/to/kvlite -workers 2 -duration 30s -steps 50 -out /tmp/blackout
 //
 // # Workers
 //

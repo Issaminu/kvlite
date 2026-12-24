@@ -1,15 +1,31 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 )
 
-// modulePath is the module of KVLite.
-// The signature of a panic or a timeout uses the stack frames of functions in this module.
-const modulePath = "github.com/Issaminu/kvlite"
+// defaultModulePath is used when -module is empty and -repo/go.mod cannot be read.
+const defaultModulePath = "github.com/Issaminu/kvlite"
+
+// readModulePath reads the "module <path>" directive from repo/go.mod.
+func readModulePath(repo string) string {
+	data, err := os.ReadFile(filepath.Join(repo, "go.mod"))
+	if err != nil {
+		return ""
+	}
+	for line := range strings.Lines(string(data)) {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "module" {
+			return fields[1]
+		}
+	}
+	return ""
+}
 
 const (
 	// signatureFrames is the number of stack frames in the signature of a panic or a timeout.
@@ -42,19 +58,23 @@ func normalize(text string) string {
 }
 
 // signatureText returns the text that groups failures of one kind.
+// module is the Go module path whose stack frames identify panics and timeouts.
 // firstLine is the first line of the report, and output is the captured output of the worker.
-func signatureText(kind, firstLine, output string) string {
+func signatureText(module, kind, firstLine, output string) string {
+	if module == "" {
+		module = defaultModulePath
+	}
 	var text string
 	switch kind {
 	case kindFail:
 		text = kind + ": " + normalize(reportPrefix.ReplaceAllString(firstLine, ""))
 	case kindPanic, kindTimeout:
-		if frames := stackFrames(output, signatureFrames); len(frames) > 0 {
+		if frames := stackFrames(module, output, signatureFrames); len(frames) > 0 {
 			text = kind + ": " + strings.Join(frames, " < ")
 		} else if kind == kindPanic {
 			text = kind + ": " + normalize(strings.TrimPrefix(firstLine, "panic: "))
 		} else {
-			text = kind + ": no stack frames in " + modulePath
+			text = kind + ": no stack frames in " + module
 		}
 	default:
 		text = kind + ": " + normalize(firstLine)
@@ -62,9 +82,9 @@ func signatureText(kind, firstLine, output string) string {
 	return truncate(text, maxFirstLine)
 }
 
-// stackFrames returns the names of the first limit functions of modulePath in a Go traceback.
+// stackFrames returns the names of the first limit functions of module in a Go traceback.
 // It uses the first goroutine that has such a function, and it drops arguments, file names, and line numbers.
-func stackFrames(output string, limit int) []string {
+func stackFrames(module, output string, limit int) []string {
 	for block := range strings.SplitSeq(output, "\n\n") {
 		block = strings.TrimLeft(block, "\n")
 		if !strings.HasPrefix(block, "goroutine ") {
@@ -79,7 +99,7 @@ func stackFrames(output string, limit int) []string {
 			if open <= 0 || !strings.HasSuffix(line, ")") {
 				continue
 			}
-			if name := line[:open]; strings.HasPrefix(name, modulePath) {
+			if name := line[:open]; strings.HasPrefix(name, module) {
 				frames = append(frames, name)
 				if len(frames) == limit {
 					break

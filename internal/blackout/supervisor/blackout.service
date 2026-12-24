@@ -5,8 +5,8 @@
 #   2. Clone KVLite into /var/lib/blackout/kvlite with a deploy key that has read-only access.
 #      The runner fetches and never pushes.
 #      Only the runner uses this checkout, because follow mode checks out each new commit in it.
-#   3. Compile the supervisor:
-#        cd /var/lib/blackout/kvlite && go build -o /var/lib/blackout/bin/blackout-supervisor ./internal/blackout/supervisor
+#   3. Compile the supervisor from the blackout repository:
+#        cd /var/lib/blackout/blackout && go build -o /var/lib/blackout/bin/blackout-supervisor ./supervisor
 #   4. Copy this file to /etc/systemd/system/blackout.service and change the paths.
 #   5. Start the service: systemctl enable --now blackout
 #   6. Optional, for an automatic GitHub issue for each new error: add -issues OWNER/NAME to ExecStart,
