@@ -773,6 +773,14 @@ func TestMVCC_ReaderAfterCompleteCheckpointCostsNoSync(t *testing.T) {
 	if err := db.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
+	// Make the checkpoint's WAL restart/truncate durable before counting syncs so
+	// the first commit of the next generation does not sync a new WAL header on 4 KiB-page hosts.
+	db.operationMu.Lock()
+	err = db.wal.SyncTruncate()
+	db.operationMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
 	entered, done := make(chan struct{}), make(chan error, 1)
 	parked, release := newParking()
 	defer release()

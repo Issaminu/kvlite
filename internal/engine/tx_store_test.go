@@ -140,6 +140,7 @@ func TestLargeLeafDeleteWALFailure(t *testing.T) {
 	for _, mode := range []Sync{SyncNormal, SyncFull} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			db, path, entries := largeDeleteFixture(t, mode, true)
+			defer func() { _ = db.Close() }()
 			injected := errors.New("large-delete WAL failure")
 			var restore func()
 			if mode == SyncFull {
@@ -147,13 +148,17 @@ func TestLargeLeafDeleteWALFailure(t *testing.T) {
 				restore = func() { db.wal.SetSyncFileForTesting(nil) }
 			} else {
 				writable := db.wal.FileForTesting()
-				// The first commit of a handle creates the WAL file, so the file can be missing here.
-				readOnly, err := os.OpenFile(path+"-wal", os.O_RDONLY|os.O_CREATE, 0600)
+				// The first commit of a handle creates the WAL file, so create it before
+				// opening read-only with os.Open (O_RDONLY|O_CREATE adds GENERIC_WRITE on Windows).
+				if err := os.WriteFile(path+"-wal", nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				readOnly, err := os.Open(path + "-wal")
 				if err != nil {
 					t.Fatal(err)
 				}
 				db.wal.ReplaceFileForTesting(readOnly)
-				restore = func() { db.wal.ReplaceFileForTesting(writable); readOnly.Close() }
+				restore = func() { db.wal.ReplaceFileForTesting(writable); _ = readOnly.Close() }
 			}
 			err := db.DeleteBatch(testBucketName, [][]byte{entries[0].Key, entries[48].Key, entries[191].Key})
 			restore()
@@ -164,16 +169,16 @@ func TestLargeLeafDeleteWALFailure(t *testing.T) {
 				t.Fatalf("failed handle remained usable: %v", err)
 			}
 			_ = db.Close()
-			db, err = Open(path, 0600, &Options{Synchronous: mode})
+			reopened, err := Open(path, 0600, &Options{Synchronous: mode})
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer db.Close()
+			defer reopened.Close()
 			// A failed commit can be recovered; an unrelated value must survive either outcome.
-			if got, err := db.Get(testBucketName, entries[96].Key); err != nil || !bytes.Equal(got, entries[96].Value) {
+			if got, err := reopened.Get(testBucketName, entries[96].Key); err != nil || !bytes.Equal(got, entries[96].Value) {
 				t.Fatalf("unrelated value after failed commit: %v", err)
 			}
-			if err := db.validatePageOwnership(); err != nil {
+			if err := reopened.validatePageOwnership(); err != nil {
 				t.Fatal(err)
 			}
 		})
