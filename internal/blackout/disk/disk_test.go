@@ -11,15 +11,13 @@ import (
 	"slices"
 	"syscall"
 	"testing"
-
-	"github.com/Issaminu/kvlite/internal/fileio"
 )
 
 const testDir = "/sim"
 
 var testName = filepath.Join(testDir, "file")
 
-func openRW(t *testing.T, fsys *FS, name string) fileio.File {
+func openRW(t *testing.T, fsys *FS, name string) File {
 	t.Helper()
 	file, err := fsys.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
@@ -28,14 +26,14 @@ func openRW(t *testing.T, fsys *FS, name string) fileio.File {
 	return file
 }
 
-func mustWrite(t *testing.T, file fileio.File, data []byte, offset int64) {
+func mustWrite(t *testing.T, file File, data []byte, offset int64) {
 	t.Helper()
 	if _, err := file.WriteAt(data, offset); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func mustSync(t *testing.T, file fileio.File) {
+func mustSync(t *testing.T, file File) {
 	t.Helper()
 	if err := file.Sync(); err != nil {
 		t.Fatal(err)
@@ -315,7 +313,7 @@ func TestReadAtMatchesOSFile(t *testing.T) {
 	}
 	defer osFile.Close()
 	simFile := openRW(t, New(5, Config{}), testName)
-	for _, file := range []fileio.File{osFile, simFile} {
+	for _, file := range []File{osFile, simFile} {
 		mustWrite(t, file, []byte("0123456789"), 0)
 	}
 	for _, test := range []struct {
@@ -330,7 +328,7 @@ func TestReadAtMatchesOSFile(t *testing.T) {
 			t.Errorf("ReadAt(len=%d, off=%d) = %d, %v, want %d, %v", test.length, test.offset, gotN, gotErr, wantN, wantErr)
 		}
 	}
-	for _, file := range []fileio.File{osFile, simFile} {
+	for _, file := range []File{osFile, simFile} {
 		if err := file.Truncate(20); err != nil {
 			t.Fatal(err)
 		}
@@ -494,7 +492,7 @@ func TestMappingFollowsWritesUnlessStale(t *testing.T) {
 		fsys := New(1, Config{StaleMappings: stale})
 		file := openRW(t, fsys, testName)
 		mustWrite(t, file, []byte("before"), 0)
-		mapper := file.(fileio.Mapper)
+		mapper := file.(Mapper)
 		data, err := mapper.Map(6)
 		if err != nil {
 			t.Fatal(err)
@@ -523,7 +521,7 @@ func TestTruncateUnderMappingIsAViolation(t *testing.T) {
 	fsys := New(1, Config{})
 	file := openRW(t, fsys, testName)
 	mustWrite(t, file, []byte("0123456789"), 0)
-	data, err := file.(fileio.Mapper).Map(10)
+	data, err := file.(Mapper).Map(10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -549,7 +547,7 @@ func TestRestartEndsMappings(t *testing.T) {
 	fsys := New(1, Config{})
 	file := openRW(t, fsys, testName)
 	mustWrite(t, file, []byte("data"), 0)
-	data, err := file.(fileio.Mapper).Map(4)
+	data, err := file.(Mapper).Map(4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -572,7 +570,7 @@ func TestDisableMapFails(t *testing.T) {
 	fsys := New(1, Config{DisableMap: true})
 	file := openRW(t, fsys, testName)
 	mustWrite(t, file, []byte("data"), 0)
-	if _, err := file.(fileio.Mapper).Map(4); !errors.Is(err, errors.ErrUnsupported) {
+	if _, err := file.(Mapper).Map(4); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("Map with DisableMap: %v, want ErrUnsupported", err)
 	}
 }

@@ -18,7 +18,7 @@
 // A seed selects every decision.
 // The same seed and the same calls give the same results.
 //
-// A file can be mapped into memory ([fileio.Mapper]).
+// A file can be mapped into memory ([Mapper]).
 // A mapping shows later writes, as a shared mapping on Unix does, or keeps its first bytes, as on Windows.
 // A truncate that cuts a live mapping counts as a violation, because a read of the cut part stops a real process.
 //
@@ -43,10 +43,33 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"github.com/Issaminu/kvlite/internal/fileio"
 	"unsafe"
 )
+
+// File is an open simulated file.
+// [*os.File] implements the same method set.
+type File interface {
+	io.ReaderAt
+	io.WriterAt
+	Stat() (os.FileInfo, error)
+	Truncate(size int64) error
+	Sync() error
+	Close() error
+}
+
+// Mapper is a [File] that supports memory-mapped reads.
+type Mapper interface {
+	// Map maps the first length bytes of the file for reads.
+	Map(length int) ([]byte, error)
+
+	// Unmap releases a mapping that Map returned.
+	// The caller must not read the mapping after Unmap.
+	Unmap(data []byte) error
+
+	// MappingFollowsWrites reports whether a mapping shows later writes to the file.
+	// It is true for a shared mapping on Unix, and false on Windows.
+	MappingFollowsWrites() bool
+}
 
 var (
 	// ErrInjected marks an I/O error that the configuration injected.
@@ -192,7 +215,6 @@ func (event Event) String() string {
 const maxRecentEvents = 64
 
 // FS is a simulated file system.
-// It implements [fileio.FS].
 // Its methods are safe for concurrent use.
 type FS struct {
 	mu           sync.Mutex
@@ -267,8 +289,6 @@ func New(seed uint64, config Config) *FS {
 		traceHash:    14695981039346656037,
 	}
 }
-
-var _ fileio.FS = (*FS)(nil)
 
 // CloneCache returns a new FS whose files and names are the cache view of fsys.
 // It is the storage that a process crash would leave now.
@@ -859,7 +879,7 @@ func crashedError(op, name string) error {
 
 // OpenFile opens name.
 // It supports os.O_RDONLY, os.O_RDWR, os.O_WRONLY, os.O_CREATE, and os.O_EXCL.
-func (fsys *FS) OpenFile(name string, flag int, perm os.FileMode) (fileio.File, error) {
+func (fsys *FS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 	fsys.mu.Lock()
 	defer fsys.mu.Unlock()
 	_, link := fsys.links[fsys.abs(name)]
@@ -1042,7 +1062,7 @@ func (fsys *FS) Lstat(name string) (os.FileInfo, error) {
 }
 
 // CreateTemp creates a new file in dir whose name is pattern with its last "*" replaced by a random number.
-func (fsys *FS) CreateTemp(dir, pattern string) (fileio.File, string, error) {
+func (fsys *FS) CreateTemp(dir, pattern string) (File, string, error) {
 	fsys.mu.Lock()
 	defer fsys.mu.Unlock()
 	dir = fsys.abs(dir)
@@ -1204,7 +1224,7 @@ func (fsys *FS) persistNames(names []string, keep Ratio) {
 }
 
 // file is an open handle.
-// It implements [fileio.File].
+// It implements [File] and [Mapper].
 type file struct {
 	fsys       *FS
 	name       string
@@ -1215,8 +1235,8 @@ type file struct {
 }
 
 var (
-	_ fileio.File   = (*file)(nil)
-	_ fileio.Mapper = (*file)(nil)
+	_ File   = (*file)(nil)
+	_ Mapper = (*file)(nil)
 )
 
 // check returns the error of a call on a closed handle, a handle from before a restart, or a crashed process.
@@ -1381,7 +1401,7 @@ func refreshMappings(node *inode) {
 	}
 }
 
-// Map maps the first length bytes of the file for reads. It implements [fileio.Mapper].
+// Map maps the first length bytes of the file for reads. It implements [Mapper].
 func (f *file) Map(length int) ([]byte, error) {
 	fsys := f.fsys
 	fsys.mu.Lock()
@@ -1405,7 +1425,7 @@ func (f *file) Map(length int) ([]byte, error) {
 	return live.data, nil
 }
 
-// Unmap releases a mapping that Map returned. It implements [fileio.Mapper].
+// Unmap releases a mapping that Map returned. It implements [Mapper].
 func (f *file) Unmap(data []byte) error {
 	fsys := f.fsys
 	fsys.mu.Lock()
@@ -1421,7 +1441,7 @@ func (f *file) Unmap(data []byte) error {
 	return &fs.PathError{Op: "unmap", Path: f.name, Err: syscall.EINVAL}
 }
 
-// MappingFollowsWrites reports whether a mapping shows later writes. It implements [fileio.Mapper].
+// MappingFollowsWrites reports whether a mapping shows later writes. It implements [Mapper].
 func (f *file) MappingFollowsWrites() bool {
 	return !f.fsys.config.StaleMappings
 }

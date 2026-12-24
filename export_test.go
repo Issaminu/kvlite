@@ -3,6 +3,7 @@ package kvlite
 import (
 	"os"
 
+	"github.com/Issaminu/kvlite/internal/blackout/disk"
 	"github.com/Issaminu/kvlite/internal/engine"
 	"github.com/Issaminu/kvlite/internal/fileio"
 )
@@ -10,10 +11,28 @@ import (
 // This file exports internals to the Blackout simulation test in blackout_test.go.
 // Go compiles it only for tests, so KVLite's public API does not change.
 
+type blackoutDiskFS struct{ *disk.FS }
+
+func (fsys blackoutDiskFS) OpenFile(name string, flag int, perm os.FileMode) (fileio.File, error) {
+	file, err := fsys.FS.OpenFile(name, flag, perm)
+	if err != nil {
+		return nil, err
+	}
+	return file, nil
+}
+
+func (fsys blackoutDiskFS) CreateTemp(dir, pattern string) (fileio.File, string, error) {
+	file, name, err := fsys.FS.CreateTemp(dir, pattern)
+	if err != nil {
+		return nil, "", err
+	}
+	return file, name, nil
+}
+
 // BlackoutOpen opens the database at path through fsys.
 // A new file uses mode and pageSize, so each run selects them.
-func BlackoutOpen(path string, mode os.FileMode, options *Options, fsys fileio.FS, pageSize int) (*DB, error) {
-	core, err := engine.OpenWithFS(path, mode, toEngineOptions(options), fsys, pageSize)
+func BlackoutOpen(path string, mode os.FileMode, options *Options, fsys *disk.FS, pageSize int) (*DB, error) {
+	core, err := engine.OpenWithFS(path, mode, toEngineOptions(options), blackoutDiskFS{fsys}, pageSize)
 	if err != nil {
 		return nil, err
 	}

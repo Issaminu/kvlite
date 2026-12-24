@@ -2766,7 +2766,7 @@ func TestOpen_CheckpointThresholdOptionTriggersCheckpoint(t *testing.T) {
 func TestIdenticalPutAfterSyncNoneCloseIsDurable(t *testing.T) {
 	for _, mode := range []Sync{SyncFull, SyncNormal} {
 		t.Run(map[Sync]string{SyncFull: "full", SyncNormal: "normal"}[mode], func(t *testing.T) {
-			fsys := disk.New(1, disk.Config{KeepChange: disk.Ratio{Num: 0, Den: 1}})
+			fsys := newDiskFS(1, disk.Config{KeepChange: disk.Ratio{Num: 0, Den: 1}})
 			db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncFull}, fsys)
 			if err != nil {
 				t.Fatal(err)
@@ -2812,7 +2812,7 @@ func TestIdenticalPutAfterSyncNoneCloseIsDurable(t *testing.T) {
 func TestIdenticalPutCommitDependsOnSyncMode(t *testing.T) {
 	for _, mode := range []Sync{SyncFull, SyncNormal, SyncNone} {
 		t.Run(map[Sync]string{SyncFull: "full", SyncNormal: "normal", SyncNone: "none"}[mode], func(t *testing.T) {
-			fsys := disk.New(1, disk.Config{})
+			fsys := newDiskFS(1, disk.Config{})
 			db, err := open(simulatedPath, 0o600, &Options{Synchronous: mode}, fsys)
 			if err != nil {
 				t.Fatal(err)
@@ -11545,7 +11545,7 @@ func TestSyncDurabilityAcrossModes(t *testing.T) {
 	} {
 		for _, inheritNone := range []bool{false, true} {
 			t.Run(fmt.Sprintf("mode=%d/inheritNone=%t", options.Synchronous, inheritNone), func(t *testing.T) {
-				fsys := disk.New(1, disk.Config{KeepChange: disk.Ratio{Num: 0, Den: 1}})
+				fsys := newDiskFS(1, disk.Config{KeepChange: disk.Ratio{Num: 0, Den: 1}})
 				db, err := open(simulatedPath, 0600, &Options{Synchronous: SyncFull}, fsys)
 				if err != nil {
 					t.Fatal(err)
@@ -11681,7 +11681,7 @@ func TestSyncFailureStopsDataOperations(t *testing.T) {
 				if step == "directory" {
 					config.SyncDirFault = disk.Ratio{Num: 1, Den: 1}
 				}
-				fsys := disk.New(1, config)
+				fsys := newDiskFS(1, config)
 				fsys.SetFaults(false)
 				db, err := open(simulatedPath, 0600, &Options{Synchronous: mode}, fsys)
 				if err != nil {
@@ -11993,7 +11993,7 @@ func TestGetBatchReadsOneCommittedState(t *testing.T) {
 func TestGetBatchGroupsDeepMainTreeWithAndWithoutMapping(t *testing.T) {
 	for _, disableMap := range []bool{false, true} {
 		t.Run(fmt.Sprintf("disableMap=%t", disableMap), func(t *testing.T) {
-			fsys := disk.New(1, disk.Config{DisableMap: disableMap})
+			fsys := newDiskFS(1, disk.Config{DisableMap: disableMap})
 			db, err := open(simulatedPath, 0600, &Options{Synchronous: SyncNormal, DataPageChecksums: true}, fsys)
 			if err != nil {
 				t.Fatal(err)

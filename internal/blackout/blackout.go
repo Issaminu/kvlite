@@ -25,14 +25,14 @@ import (
 	"time"
 
 	"github.com/Issaminu/kvlite"
-	"github.com/Issaminu/kvlite/internal/fileio"
+	"github.com/Issaminu/kvlite/internal/blackout/disk"
 )
 
 // Target gives the engine the KVLite internals that the public API does not expose.
 // The root package's test binary fills it from export_test.go, so KVLite's API stays unchanged.
 type Target struct {
 	// Open opens the database at path through fsys. A new file uses mode and pageSize.
-	Open func(path string, mode os.FileMode, options *kvlite.Options, fsys fileio.FS, pageSize int) (*kvlite.DB, error)
+	Open func(path string, mode os.FileMode, options *kvlite.Options, fsys *disk.FS, pageSize int) (*kvlite.DB, error)
 	// Checkpoint copies the committed WAL pages into the main file now.
 	Checkpoint func(db *kvlite.DB) error
 	// CheckPages walks every tree page and requires that each reachable page is allocated once and that each allocated page is reachable.

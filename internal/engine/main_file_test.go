@@ -333,7 +333,7 @@ func TestMVCC_FileShrinkWaitsForOlderMapping(t *testing.T) {
 // A checkpoint then copies the newest value into the main file and removes it from the index.
 // The read transaction must then read the page from the file, not from its old mapping.
 func TestMVCC_StaleMappingReadsFileAfterCheckpointWrite(t *testing.T) {
-	fsys := disk.New(1, disk.Config{StaleMappings: true})
+	fsys := newDiskFS(1, disk.Config{StaleMappings: true})
 	db, err := open(simulatedPath, 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 30}, fsys)
 	if err != nil {
 		t.Fatal(err)

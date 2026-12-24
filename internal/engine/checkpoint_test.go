@@ -72,7 +72,7 @@ func TestSyncNoneSkipsAutomaticSync(t *testing.T) {
 	for _, threshold := range []uint64{1, 1 << 30} {
 		t.Run(fmt.Sprint(threshold), func(t *testing.T) {
 			syncCalls := 0
-			fsys := disk.New(1, disk.Config{OnEvent: func(event disk.Event) {
+			fsys := newDiskFS(1, disk.Config{OnEvent: func(event disk.Event) {
 				if event.Op == "sync" || event.Op == "syncdir" {
 					syncCalls++
 				}
@@ -113,7 +113,7 @@ func TestSyncNoneSkipsAutomaticSync(t *testing.T) {
 func TestDBCheckpointPersistsMainFile(t *testing.T) {
 	for _, mode := range []Sync{SyncFull, SyncNormal} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
-			fsys := disk.New(1, disk.Config{KeepChange: disk.Ratio{Num: 0, Den: 1}})
+			fsys := newDiskFS(1, disk.Config{KeepChange: disk.Ratio{Num: 0, Den: 1}})
 			db, err := open(simulatedPath, 0600, &Options{Synchronous: mode}, fsys)
 			if err != nil {
 				t.Fatal(err)
@@ -173,7 +173,7 @@ func TestDBCheckpointNoOpAndHandleErrors(t *testing.T) {
 func TestDBCheckpointFailures(t *testing.T) {
 	for _, step := range []string{"main", "wal"} {
 		t.Run(step, func(t *testing.T) {
-			fsys := disk.New(1, disk.Config{SyncFault: disk.Ratio{Num: 1, Den: 1}})
+			fsys := newDiskFS(1, disk.Config{SyncFault: disk.Ratio{Num: 1, Den: 1}})
 			fsys.SetFaults(false)
 			db, err := open(simulatedPath, 0600, &Options{Synchronous: SyncNormal}, fsys)
 			if err != nil {
@@ -404,7 +404,7 @@ func TestCopyVisible_MissingLastPageKeepsVersions(t *testing.T) {
 // So the checkpoint must remove every view before the truncate, and map the file again after it.
 // While a read operation holds a view, the free tail must wait, and a later checkpoint and Close must still succeed.
 func TestCheckpointShrinksFileUnderWindowsMappings(t *testing.T) {
-	fsys := disk.New(1, disk.Config{StaleMappings: true})
+	fsys := newDiskFS(1, disk.Config{StaleMappings: true})
 	db, err := open(simulatedPath, 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 	if err != nil {
 		t.Fatal(err)
@@ -507,7 +507,7 @@ func TestCheckpointShrinksFileUnderWindowsMappings(t *testing.T) {
 // TestCheckpointWALCleanupFailureKeepsPendingTail fails the WAL cleanup of a complete checkpoint that could not truncate the file, because a read held a mapping.
 // The main file then holds every committed page, so the free tail must stay pending, and a later checkpoint or Close must remove it.
 func TestCheckpointWALCleanupFailureKeepsPendingTail(t *testing.T) {
-	fsys := disk.New(1, disk.Config{StaleMappings: true})
+	fsys := newDiskFS(1, disk.Config{StaleMappings: true})
 	db, err := open(simulatedPath, 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 	if err != nil {
 		t.Fatal(err)
@@ -563,7 +563,7 @@ func TestCheckpointWALCleanupFailureKeepsPendingTail(t *testing.T) {
 // TestCheckpointKeepsWindowsViewWhileAReadIsPinned repeats a checkpoint that cannot shrink the file, because a read is pinned, under the Windows mapping rule of the simulated disk.
 // Each attempt used to drop the current view and map the file again, so replaced views grew by one for each checkpoint while the read ran.
 func TestCheckpointKeepsWindowsViewWhileAReadIsPinned(t *testing.T) {
-	fsys := disk.New(1, disk.Config{StaleMappings: true})
+	fsys := newDiskFS(1, disk.Config{StaleMappings: true})
 	db, err := open(simulatedPath, 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 	if err != nil {
 		t.Fatal(err)
@@ -626,7 +626,7 @@ func TestCheckpointKeepsWindowsViewWhileAReadIsPinned(t *testing.T) {
 // TestCheckpointHeldBackKeepsWindowsView repeats a checkpoint that an older snapshot holds back, so it copies no page, under the Windows mapping rule of the simulated disk.
 // Such a checkpoint used to count a main-file write, so each one made the current view stale, mapped the file again, and kept the old view for the pinned read.
 func TestCheckpointHeldBackKeepsWindowsView(t *testing.T) {
-	fsys := disk.New(1, disk.Config{StaleMappings: true})
+	fsys := newDiskFS(1, disk.Config{StaleMappings: true})
 	db, err := open(simulatedPath, 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 	if err != nil {
 		t.Fatal(err)
@@ -677,12 +677,12 @@ func TestCloseTruncatesTailUnderALatePin(t *testing.T) {
 	for _, windows := range []bool{false, true} {
 		t.Run(fmt.Sprintf("windows=%t", windows), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "database")
-			var fsys *disk.FS
+			var fsys *diskFS
 			var db *DB
 			var err error
 			options := &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}
 			if windows {
-				fsys = disk.New(1, disk.Config{StaleMappings: true})
+				fsys = newDiskFS(1, disk.Config{StaleMappings: true})
 				path = simulatedPath
 				db, err = open(path, 0600, options, fsys)
 			} else {

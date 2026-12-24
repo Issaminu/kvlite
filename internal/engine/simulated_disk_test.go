@@ -44,7 +44,7 @@ func simulatedPut(t *testing.T, db *DB, key, value string) {
 }
 
 // simulatedCrash stops the process: the disk refuses every later call of db, and db stops without Close.
-func simulatedCrash(fsys *disk.FS, db *DB) {
+func simulatedCrash(fsys *diskFS, db *DB) {
 	fsys.Crash()
 	db.lifecycleMu.Lock()
 	db.closed.Store(true)
@@ -52,7 +52,7 @@ func simulatedCrash(fsys *disk.FS, db *DB) {
 }
 
 // simulatedGet opens the database again and returns the value of key.
-func simulatedGet(t *testing.T, fsys *disk.FS, sync Sync, key string) (string, error) {
+func simulatedGet(t *testing.T, fsys *diskFS, sync Sync, key string) (string, error) {
 	t.Helper()
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: sync}, fsys)
 	if err != nil {
@@ -69,7 +69,7 @@ func TestSimulatedDisk_DurableCommitSurvivesPowerFailure(t *testing.T) {
 	skipUnlessBlackout(t)
 	for _, sync := range []Sync{SyncFull, SyncNormal} {
 		for seed := range uint64(50) {
-			fsys := disk.New(seed, disk.Config{})
+			fsys := newDiskFS(seed, disk.Config{})
 			db, err := open(simulatedPath, 0o600, &Options{Synchronous: sync}, fsys)
 			if err != nil {
 				t.Fatal(err)
@@ -94,7 +94,7 @@ func TestSimulatedDisk_DurableCommitSurvivesPowerFailure(t *testing.T) {
 func TestSimulatedDisk_NilOptionsUseTheSimulatedPageSize(t *testing.T) {
 	skipUnlessBlackout(t)
 	const simulatedPageSize = 4096
-	db, err := open(simulatedPath, 0o600, nil, disk.New(1, disk.Config{}))
+	db, err := open(simulatedPath, 0o600, nil, newDiskFS(1, disk.Config{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func TestSimulatedDisk_NilOptionsUseTheSimulatedPageSize(t *testing.T) {
 // A process crash keeps the operating-system cache, so it keeps a SyncNormal commit that no sync made durable.
 func TestSimulatedDisk_ProcessCrashKeepsUnsyncedCommit(t *testing.T) {
 	skipUnlessBlackout(t)
-	fsys := disk.New(1, disk.Config{})
+	fsys := newDiskFS(1, disk.Config{})
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 	if err != nil {
 		t.Fatal(err)
@@ -128,7 +128,7 @@ func TestSimulatedDisk_ProcessCrashKeepsUnsyncedCommit(t *testing.T) {
 func TestSimulatedDisk_SyncLieLosesCommit(t *testing.T) {
 	skipUnlessBlackout(t)
 	for seed := range uint64(50) {
-		fsys := disk.New(seed, disk.Config{SyncLie: disk.SyncLieAllFiles})
+		fsys := newDiskFS(seed, disk.Config{SyncLie: disk.SyncLieAllFiles})
 		db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncFull}, fsys)
 		if err != nil {
 			t.Fatal(err)
@@ -155,7 +155,7 @@ func TestSimulatedDisk_SyncLieLosesCommit(t *testing.T) {
 // Blackout found this: a SyncFull Put of an unchanged value with continuation pages, and then recovery dropped two synced commits.
 func TestSimulatedDisk_EmptyWALTransactionKeepsLaterCommits(t *testing.T) {
 	skipUnlessBlackout(t)
-	fsys := disk.New(1, disk.Config{})
+	fsys := newDiskFS(1, disk.Config{})
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 	if err != nil {
 		t.Fatal(err)
@@ -210,7 +210,7 @@ func (file *statFailFile) Stat() (os.FileInfo, error) {
 // Blackout found this: a Stat error in mainFile.refreshMapping kept the old mapping, and the page walk read old pages.
 func TestSimulatedDisk_FailedRemapDropsStaleMapping(t *testing.T) {
 	skipUnlessBlackout(t)
-	fsys := &statFailFS{FS: disk.New(1, disk.Config{StaleMappings: true})}
+	fsys := &statFailFS{FS: newDiskFS(1, disk.Config{StaleMappings: true})}
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 	if err != nil {
 		t.Fatal(err)
@@ -269,7 +269,7 @@ func (file *corruptOneMainReadFile) ReadAt(p []byte, offset int64) (int, error) 
 // Blackout found this: a flipped bit in the copy of the main file went into the backup, and Backup returned nil.
 func TestSimulatedDisk_CorruptedReadDoesNotMakeADamagedBackup(t *testing.T) {
 	skipUnlessBlackout(t)
-	fsys := &corruptOneMainReadFS{FS: disk.New(1, disk.Config{DisableMap: true}), name: simulatedPath}
+	fsys := &corruptOneMainReadFS{FS: newDiskFS(1, disk.Config{DisableMap: true}), name: simulatedPath}
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncFull, DataPageChecksums: true, CheckpointThresholdBytes: 1}, fsys)
 	if err != nil {
 		t.Fatal(err)
@@ -302,7 +302,7 @@ func TestSimulatedDisk_CorruptedReadDoesNotMakeADamagedBackup(t *testing.T) {
 func TestSimulatedDisk_NewWALGenerationCannotReviveOldRecords(t *testing.T) {
 	skipUnlessBlackout(t)
 	for seed := range uint64(300) {
-		fsys := disk.New(seed, disk.Config{})
+		fsys := newDiskFS(seed, disk.Config{})
 		db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 		if err != nil {
 			t.Fatal(err)
@@ -346,7 +346,7 @@ func TestSimulatedDisk_NewWALGenerationCannotReviveOldRecords(t *testing.T) {
 // Blackout found this with torn sectors: the header kept 17 of its 20 bytes, and Open failed for good.
 func TestSimulatedDisk_TornWALHeaderOpensWithoutTheWAL(t *testing.T) {
 	skipUnlessBlackout(t)
-	fsys := disk.New(1, disk.Config{})
+	fsys := newDiskFS(1, disk.Config{})
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 	if err != nil {
 		t.Fatal(err)
@@ -377,7 +377,7 @@ func TestSimulatedDisk_TornWALHeaderOpensWithoutTheWAL(t *testing.T) {
 func TestSimulatedDisk_NewHandleCannotReviveOldRecords(t *testing.T) {
 	skipUnlessBlackout(t)
 	for seed := range uint64(300) {
-		fsys := disk.New(seed, disk.Config{})
+		fsys := newDiskFS(seed, disk.Config{})
 		options := &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}
 		db, err := open(simulatedPath, 0o600, options, fsys)
 		if err != nil {
@@ -425,7 +425,7 @@ func TestSimulatedDisk_NewHandleCannotReviveOldRecords(t *testing.T) {
 // Blackout found this: View showed no bucket, but DB.Get found it, and a clean reopen showed the bucket.
 func TestSimulatedDisk_NewMainFileWithOldWALShowsOneState(t *testing.T) {
 	skipUnlessBlackout(t)
-	fsys := disk.New(1, disk.Config{})
+	fsys := newDiskFS(1, disk.Config{})
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 	if err != nil {
 		t.Fatal(err)
@@ -471,7 +471,7 @@ func TestSimulatedDisk_CrashWhileOpenCreatesTheFile(t *testing.T) {
 	skipUnlessBlackout(t)
 	for _, powerFailure := range []bool{false, true} {
 		for crashAt := 1; crashAt <= 12; crashAt++ {
-			fsys := disk.New(uint64(crashAt), disk.Config{})
+			fsys := newDiskFS(uint64(crashAt), disk.Config{})
 			fsys.ScheduleCrash(crashAt)
 			db, err := open(simulatedPath, 0o600, nil, fsys)
 			if crashed, _ := fsys.Crashed(); !crashed {
@@ -520,7 +520,7 @@ func TestSimulatedDisk_RecoveryStoresTheWALItReads(t *testing.T) {
 	dropped := 0
 	for seed := range uint64(40) {
 		for crashAt := 1; crashAt <= 12; crashAt++ {
-			fsys := disk.New(seed, disk.Config{SyncFault: disk.Always})
+			fsys := newDiskFS(seed, disk.Config{SyncFault: disk.Always})
 			db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 			if err != nil {
 				t.Fatal(err)
@@ -584,7 +584,7 @@ func TestSimulatedDisk_RecoveryStoresTheWALItReads(t *testing.T) {
 func TestSimulatedDisk_FailedCommitStaysLostAfterPowerFailure(t *testing.T) {
 	skipUnlessBlackout(t)
 	// Keep almost no unsynced change at the power failure.
-	fsys := disk.New(1, disk.Config{SyncDirFault: disk.Always, KeepChange: disk.Ratio{Num: 1, Den: 1 << 30}})
+	fsys := newDiskFS(1, disk.Config{SyncDirFault: disk.Always, KeepChange: disk.Ratio{Num: 1, Den: 1 << 30}})
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncFull}, fsys)
 	if err != nil {
 		t.Fatal(err)
@@ -631,7 +631,7 @@ func TestSimulatedDisk_CrashInRollbackKeepsTheFailedCommitLost(t *testing.T) {
 	reached := 0
 	for seed := range uint64(200) {
 		// A power failure keeps an ordered prefix of the unsynced changes, so it can keep the record write and lose the truncate after it.
-		fsys := disk.New(seed, disk.Config{WriteFault: disk.Ratio{Num: 1, Den: 2}, InOrder: disk.Always})
+		fsys := newDiskFS(seed, disk.Config{WriteFault: disk.Ratio{Num: 1, Den: 2}, InOrder: disk.Always})
 		db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncFull}, fsys)
 		if err != nil {
 			t.Fatal(err)
@@ -689,7 +689,7 @@ func TestSimulatedDisk_CrashInRollbackKeepsTheFailedCommitLost(t *testing.T) {
 // Blackout found this: a checkpoint retry after a failed WAL sync wrote main pages, a power failure tore them, and the recovered database was invalid.
 func TestSimulatedDisk_FailedWALSyncInCheckpointStopsTheHandle(t *testing.T) {
 	skipUnlessBlackout(t)
-	fsys := disk.New(1, disk.Config{SyncFault: disk.Always, DropCache: disk.Always})
+	fsys := newDiskFS(1, disk.Config{SyncFault: disk.Always, DropCache: disk.Always})
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 	if err != nil {
 		t.Fatal(err)

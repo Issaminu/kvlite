@@ -8,7 +8,6 @@ import (
 
 	"github.com/Issaminu/kvlite"
 	"github.com/Issaminu/kvlite/internal/blackout/disk"
-	"github.com/Issaminu/kvlite/internal/fileio"
 )
 
 // TestReadCorruptionNeedsFixedChecksums requires read corruption only in a run whose data pages keep their checksums for the whole run.
@@ -32,7 +31,7 @@ func TestStressGeneratesSyncNone(t *testing.T) {
 	stop := errors.New("stop after observing options")
 	seen := false
 	for seed := uint64(1); seed <= 32; seed++ {
-		target := Target{Open: func(_ string, _ os.FileMode, options *kvlite.Options, _ fileio.FS, _ int) (*kvlite.DB, error) {
+		target := Target{Open: func(_ string, _ os.FileMode, options *kvlite.Options, _ *disk.FS, _ int) (*kvlite.DB, error) {
 			seen = seen || options.Synchronous == kvlite.SyncNone
 			return nil, stop
 		}}

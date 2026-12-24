@@ -24,7 +24,6 @@ import (
 	"github.com/Issaminu/kvlite"
 	"github.com/Issaminu/kvlite/internal/blackout"
 	"github.com/Issaminu/kvlite/internal/blackout/disk"
-	"github.com/Issaminu/kvlite/internal/fileio"
 )
 
 var (
@@ -249,7 +248,7 @@ func TestBlackoutCoverage(t *testing.T) {
 func TestBlackoutWatchdogStopsAHang(t *testing.T) {
 	if os.Getenv("BLACKOUT_WATCHDOG_CHILD") == "1" {
 		hang := target
-		hang.Open = func(string, os.FileMode, *kvlite.Options, fileio.FS, int) (*kvlite.DB, error) { select {} }
+		hang.Open = func(string, os.FileMode, *kvlite.Options, *disk.FS, int) (*kvlite.DB, error) { select {} }
 		blackout.Run(hang, 1, blackout.Settings{StepTimeout: 100 * time.Millisecond})
 		return
 	}
