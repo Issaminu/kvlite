@@ -173,6 +173,11 @@ func (m *Meta) RefreshChecksum() {
 	m.checksum = m.generateChecksum()
 }
 
+// HasHeader reports whether m carries the KVLite file marker and current format version.
+func (m *Meta) HasHeader() bool {
+	return m != nil && m.magic == magic && m.version == FormatVersion
+}
+
 func (m *Meta) Validate() error {
 	if m.magic != magic {
 		return ErrInvalid

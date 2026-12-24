@@ -572,6 +572,117 @@ func TestRecovery_UsesSyncMode(t *testing.T) {
 	}
 }
 
+// Blackout issues #15 and #16: when a power failure tears both metadata page 0 and metadata page 1
+// on an 8 KiB database, probing common page sizes must not pick up a coincidental 65536 value from
+// a non-metadata page at offset 65536 (nor fail when both metadata copies are unreadable or carry a
+// corrupted power-of-two page size) while the WAL holds valid committed metadata.
+func TestRecovery_TornMainMetaRecoversFromWALMetadataPageSize(t *testing.T) {
+	const dbPageSize = 8192
+
+	for _, test := range []struct {
+		name   string
+		damage func(main []byte)
+	}{
+		{
+			name: "coincidental-64k-at-offset-65536",
+			damage: func(main []byte) {
+				// Tear both metadata page 0 (offset 0) and metadata page 1 (offset 8192).
+				clear(main[:page.MetaSize])
+				clear(main[dbPageSize : dbPageSize+page.MetaSize])
+				// Place bytes at offset 65536 whose pageSize field (bytes 8..16) equals 65536, without metadata magic.
+				binary.LittleEndian.PutUint64(main[65536+8:65536+16], 65536)
+			},
+		},
+		{
+			name: "both-meta-copies-zeroed",
+			damage: func(main []byte) {
+				clear(main[:page.MetaSize])
+				clear(main[dbPageSize : dbPageSize+page.MetaSize])
+			},
+		},
+		{
+			name: "meta0-power-of-two-flip-and-meta1-torn",
+			damage: func(main []byte) {
+				// Keep meta0 magic/version intact, flip its page size from 8192 to 16384 (still a valid power of two),
+				// and tear meta1 so Open initially probes the WAL with 16384 before re-reading with WAL's 8192.
+				binary.LittleEndian.PutUint64(main[8:16], 16384)
+				clear(main[dbPageSize : dbPageSize+page.MetaSize])
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "database")
+			db, err := open(path, 0o600, &Options{CheckpointThresholdBytes: 1 << 40, pageSize: dbPageSize}, fileio.OSFS{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			createBucket(t, db, testBucketName)
+			// Grow the main file past 65536 bytes via a checkpoint, then write a committed WAL transaction with metadata.
+			for i := range 16 {
+				if err := db.Put(testBucketName, fmt.Appendf(nil, "seed-%02d", i), bytes.Repeat([]byte{'s'}, 5000)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.Checkpoint(); err != nil {
+				t.Fatal(err)
+			}
+			// Commit a WAL transaction that advances meta.LastPage() so the WAL carries valid committed metadata.
+			if err := db.Put(testBucketName, []byte("wal-key"), bytes.Repeat([]byte("w"), dbPageSize*2)); err != nil {
+				t.Fatal(err)
+			}
+			mainBytes, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(mainBytes) < 65536+page.MetaSize {
+				t.Fatalf("main file too small for 64 KiB probe offset: %d bytes", len(mainBytes))
+			}
+			walBytes, err := os.ReadFile(path + "-wal")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			test.damage(mainBytes)
+			if err := os.WriteFile(path, mainBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path+"-wal", walBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			wantWALValue := bytes.Repeat([]byte("w"), dbPageSize*2)
+			// Read-only recovery (issue #15) must recover from WAL metadata without modifying files.
+			ro, err := open(path, 0o600, &Options{ReadOnly: true}, fileio.OSFS{})
+			if err != nil {
+				t.Fatalf("read-only Open failed: %v", err)
+			}
+			if got, err := ro.Get(testBucketName, []byte("wal-key")); err != nil || !bytes.Equal(got, wantWALValue) {
+				ro.Close()
+				t.Fatalf("read-only recovered wal-key: len=%d, %v", len(got), err)
+			}
+			if err := ro.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Writable recovery (issue #16) must recover, repair metadata, and preserve all committed data.
+			rw, err := open(path, 0o600, nil, fileio.OSFS{})
+			if err != nil {
+				t.Fatalf("writable Open failed: %v", err)
+			}
+			defer rw.Close()
+			if rw.committedMeta().PageSize() != dbPageSize {
+				t.Fatalf("recovered page size: got %d, want %d", rw.committedMeta().PageSize(), dbPageSize)
+			}
+			if got, err := rw.Get(testBucketName, []byte("wal-key")); err != nil || !bytes.Equal(got, wantWALValue) {
+				t.Fatalf("writable recovered wal-key: len=%d, %v", len(got), err)
+			}
+		})
+	}
+}
+
 // Open must not place WAL pages with the page size of a metadata copy that fails its checksum.
 // Blackout found this (issue 4): one changed bit in the page-size field of metadata page 0 made 16384 into 49152.
 // Metadata page 1 was not at the operating-system page size, so Open read the WAL with 49152 and took the 16384 metadata from the WAL.

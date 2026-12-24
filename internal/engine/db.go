@@ -243,7 +243,9 @@ func open(path string, mode os.FileMode, options *Options, fsys fileio.FS) (*DB,
 			return db.failOpen(mainMetaErr)
 		}
 		if walPageSize == 0 {
-			return db.failOpen(mainMetaErr)
+			// Both main-file metadata copies are unreadable, so probe the WAL with the maximum
+			// supported page size and re-read it with the validated WAL metadata page size below.
+			walPageSize = MaxValueSize
 		}
 	}
 
@@ -275,9 +277,34 @@ func open(path string, mode os.FileMode, options *Options, fsys fileio.FS) (*DB,
 	}
 	if committedMeta != nil {
 		// The WAL decoded its records with walPageSize, and its checkpoint places pages with it.
-		// walPageSize can come from a metadata copy that failed its checksum, so validated metadata must confirm it before recovery writes.
+		// When mainMetaErr != nil, walPageSize was only an unvalidated probe from damaged main-file metadata,
+		// so re-read and validate the WAL with the checksummed page size from committedMeta.
 		if committedMeta.PageSize() != walPageSize {
-			return db.failOpen(fmt.Errorf("WAL metadata page size %d does not match the page size %d that Open used for the WAL: %w", committedMeta.PageSize(), walPageSize, page.ErrInvalid))
+			if mainMetaErr == nil {
+				return db.failOpen(fmt.Errorf("WAL metadata page size %d does not match the page size %d that Open used for the WAL: %w", committedMeta.PageSize(), walPageSize, page.ErrInvalid))
+			}
+			walPageSize = committedMeta.PageSize()
+			if err := db.wal.Close(); err != nil {
+				db.wal = nil
+				return db.failOpen(err)
+			}
+			db.wal = nil
+			wal, records, walFound, err = db.readOrCreateWal(fsys, filePath, walPageSize, syncWALDirectory, isNew)
+			if err != nil {
+				return db.failOpen(err)
+			}
+			db.wal = wal
+			committed = committedWALRecords(records)
+			committedMeta, committedMetaErr = metaFromCommittedRecords(committed)
+			if committedMetaErr != nil {
+				return db.failOpen(fmt.Errorf("read committed meta from WAL: %w", committedMetaErr))
+			}
+			if committedMeta == nil {
+				return db.failOpen(mainMetaErr)
+			}
+			if committedMeta.PageSize() != walPageSize {
+				return db.failOpen(fmt.Errorf("WAL metadata page size %d does not match the page size %d that Open used for the WAL: %w", committedMeta.PageSize(), walPageSize, page.ErrInvalid))
+			}
 		}
 		meta = committedMeta
 	}
@@ -806,7 +833,7 @@ func (db *DB) readValidMainMeta() (selected *page.Meta, walPageSize int64, err e
 			meta1Err = nil
 			break
 		}
-		if walPageSize == 0 {
+		if walPageSize == 0 && candidate.HasHeader() {
 			walPageSize = pageSize
 		}
 		meta1Err = errors.Join(meta1Err, candidateErr)
@@ -828,9 +855,9 @@ func (db *DB) readValidMainMeta() (selected *page.Meta, walPageSize int64, err e
 		return meta1, meta1.PageSize(), nil
 	}
 
-	// WAL decoding needs a page size before it can recover metadata. A supported field from an invalid metadata copy can set this size. It never makes that copy valid or uses it as the committed metadata.
+	// WAL decoding needs a page size before it can recover metadata. A supported field from an invalid metadata copy with a valid KVLite header can set this size. It never makes that copy valid or uses it as the committed metadata.
 	// A copy of page 1 at the offset that its own field gives is the better source, because two facts agree there.
-	if walPageSize == 0 && meta0 != nil && validMetaPageSize(meta0.PageSize()) {
+	if walPageSize == 0 && meta0.HasHeader() && validMetaPageSize(meta0.PageSize()) {
 		walPageSize = meta0.PageSize()
 	}
 	return nil, walPageSize, errors.Join(
