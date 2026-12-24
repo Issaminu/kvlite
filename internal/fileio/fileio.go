@@ -45,6 +45,7 @@ func WriteFullAt(w io.WriterAt, data []byte, offset int64) error {
 // SkipDriveCacheFlushForTesting makes [Sync] and [SyncData] use fsync(2) for an [*os.File] on macOS, and not F_FULLFSYNC.
 // F_FULLFSYNC also flushes the cache of the drive, so the data survives a power failure, but each call takes some milliseconds.
 // fsync(2) on macOS does not flush that cache, so a power failure can lose the synced data.
+// On Windows the calls skip FlushFileBuffers, which has no cheaper form.
 // Only a test binary sets it, before it opens a database.
 // Other platforms ignore it.
 var SkipDriveCacheFlushForTesting bool
@@ -58,8 +59,8 @@ func Sync(file *os.File) error {
 			return nil
 		}
 	}
-	if runtime.GOOS == "darwin" && SkipDriveCacheFlushForTesting {
-		// SyncData on macOS uses fsync(2) for this case.
+	if (runtime.GOOS == "darwin" || runtime.GOOS == "windows") && SkipDriveCacheFlushForTesting {
+		// SyncData uses fsync(2) on macOS and no flush on Windows for this case.
 		return SyncData(file)
 	}
 	return file.Sync()
