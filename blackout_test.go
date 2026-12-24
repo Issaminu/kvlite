@@ -91,6 +91,23 @@ func writeBlackoutResult(path string, result blackout.Result, steps int) error {
 
 type kvliteDB struct{ db *kvlite.DB }
 
+// Compile-time check that KVLite supports the baseline and every optional Blackout capability interface.
+var (
+	_ blackout.DB                = kvliteDB{}
+	_ blackout.PathDB            = kvliteDB{}
+	_ blackout.ShortcutsDB       = kvliteDB{}
+	_ blackout.BackupDB          = kvliteDB{}
+	_ blackout.StatsDB           = kvliteDB{}
+	_ blackout.Tx                = kvliteTx{}
+	_ blackout.WritableTx        = kvliteTx{}
+	_ blackout.Bucket            = kvliteBucket{}
+	_ blackout.NestedBucket      = kvliteBucket{}
+	_ blackout.DeleteBatchBucket = kvliteBucket{}
+	_ blackout.ScannerBucket     = kvliteBucket{}
+	_ blackout.StatsBucket       = kvliteBucket{}
+	_ blackout.Cursor            = (*kvlite.Cursor)(nil)
+)
+
 func wrapKvliteDB(db *kvlite.DB) blackout.DB {
 	if db == nil {
 		return nil
@@ -213,6 +230,7 @@ func toKvliteOptions(options *blackout.Options) *kvlite.Options {
 
 // target connects the Blackout engine to KVLite and the internals that export_test.go exports.
 var target = blackout.Target{
+	Capabilities: blackout.AllCapabilities(),
 	Open: func(path string, mode os.FileMode, options *blackout.Options, fsys *disk.FS, pageSize int) (blackout.DB, error) {
 		db, err := kvlite.BlackoutOpen(path, mode, toKvliteOptions(options), fsys, pageSize)
 		if err != nil {
