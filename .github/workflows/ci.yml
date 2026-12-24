@@ -16,26 +16,17 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-        with:
-          path: kvlite
-      - uses: actions/checkout@v5
-        with:
-          repository: Issaminu/blackout
-          path: blackout
       - uses: actions/setup-go@v6
         with:
           go-version: '1.26.8'
-          cache-dependency-path: kvlite/go.sum
 
       - name: Test KVLite
-        working-directory: kvlite
         run: go test -race -timeout=10m ./...
 
   test-platforms:
     name: Test KVLite on ${{ matrix.goos }}/${{ matrix.goarch }}
     runs-on: ${{ matrix.runner }}
     # The test job above tests linux/amd64.
-    # KVBench needs cgo for LMDB, so this job tests KVLite only.
     # An amd64 runner runs 386 programs natively, so the 386 targets run real 32-bit builds.
     # Go has no darwin/386 port, and macOS runs no 32-bit programs.
     strategy:
@@ -54,16 +45,9 @@ jobs:
       GOARCH: ${{ matrix.goarch }}
     steps:
       - uses: actions/checkout@v5
-        with:
-          path: kvlite
-      - uses: actions/checkout@v5
-        with:
-          repository: Issaminu/blackout
-          path: blackout
       - uses: actions/setup-go@v6
         with:
           go-version: '1.26.8'
-          cache-dependency-path: kvlite/go.sum
 
       # No hosted runner runs 32-bit Arm programs, so QEMU runs the linux/arm tests on the amd64 runner.
       - name: Install QEMU for linux/arm
@@ -74,7 +58,6 @@ jobs:
           echo "GOFLAGS=-exec=qemu-arm" >> "$GITHUB_ENV"
 
       - name: Test KVLite
-        working-directory: kvlite
         run: go test -timeout=20m ./...
 
   vet:
@@ -82,20 +65,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-        with:
-          path: kvlite
-      - uses: actions/checkout@v5
-        with:
-          repository: Issaminu/blackout
-          path: blackout
       - uses: actions/setup-go@v6
         with:
           go-version: '1.26.8'
-          cache-dependency-path: kvlite/go.sum
 
       # go test runs only a subset of the vet checks, so this step runs all of them.
       - name: Vet KVLite
-        working-directory: kvlite
         run: go vet ./...
 
   build:
@@ -103,21 +78,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-        with:
-          path: kvlite
-      - uses: actions/checkout@v5
-        with:
-          repository: Issaminu/blackout
-          path: blackout
       - uses: actions/setup-go@v6
         with:
           go-version: '1.26.8'
-          cache-dependency-path: kvlite/go.sum
 
       # These targets only build. The test jobs above run the tests.
       # The loop reports every failing target before the step fails.
       - name: Build KVLite for each target
-        working-directory: kvlite
         run: |
           failed=0
           for target in aix/ppc64 android/arm64 linux/386 linux/amd64 linux/arm linux/arm64 linux/loong64 linux/mips linux/mips64 linux/mips64le linux/mipsle linux/ppc64 linux/ppc64le linux/riscv64 linux/s390x openbsd/386 openbsd/amd64 openbsd/arm openbsd/arm64 openbsd/ppc64 openbsd/riscv64 solaris/amd64 windows/386 windows/amd64 windows/arm64; do
