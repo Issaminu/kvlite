@@ -3,7 +3,20 @@ name: Blackout
 on:
   push:
     branches: [main]
+    # These files do not change a build or a test.
+    paths-ignore:
+      - '**/*.md'
+      - 'assets/**'
+      - LICENSE
+      - .gitignore
+      - '*.code-workspace'
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'assets/**'
+      - LICENSE
+      - .gitignore
+      - '*.code-workspace'
 
 permissions:
   contents: read
