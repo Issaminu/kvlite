@@ -151,6 +151,7 @@ func prepareCursorBucket(t *testing.T, db *DB) {
 }
 
 func TestCursor_Traversal(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(t.TempDir() + "/database")
 	if err != nil {
 		t.Fatal(err)
@@ -202,6 +203,7 @@ func TestCursor_Traversal(t *testing.T) {
 }
 
 func TestCursor_Seek(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(t.TempDir() + "/database")
 	if err != nil {
 		t.Fatal(err)
@@ -238,6 +240,7 @@ func TestCursor_Seek(t *testing.T) {
 }
 
 func TestCursor_ValueKinds(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(t.TempDir() + "/database")
 	if err != nil {
 		t.Fatal(err)
@@ -299,6 +302,7 @@ func TestBucketCursor_AllocatesOneCursor(t *testing.T) {
 }
 
 func TestCursor_ClosedTransaction(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(t.TempDir() + "/database")
 	if err != nil {
 		t.Fatal(err)
@@ -339,6 +343,7 @@ func TestCursor_ClosedTransaction(t *testing.T) {
 }
 
 func TestCursor_BucketChange(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(t.TempDir() + "/database")
 	if err != nil {
 		t.Fatal(err)
@@ -369,6 +374,7 @@ func TestCursor_BucketChange(t *testing.T) {
 }
 
 func TestCursor_RejectedWriteDoesNotInvalidate(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(t.TempDir() + "/database")
 	if err != nil {
 		t.Fatal(err)
@@ -447,6 +453,7 @@ func requireScanKeys(t *testing.T, got [][]byte, want ...string) {
 }
 
 func TestBucketScan_Prefix(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(t.TempDir() + "/database")
 	if err != nil {
 		t.Fatal(err)
@@ -490,6 +497,7 @@ func TestBucketScan_Prefix(t *testing.T) {
 }
 
 func TestBucketScan_FullPrefixPersistsAfterReopen(t *testing.T) {
+	t.Parallel()
 	path := t.TempDir() + "/database"
 	db, err := openDB(path)
 	if err != nil {
@@ -550,6 +558,7 @@ func TestBucketScan_FullPrefixPersistsAfterReopen(t *testing.T) {
 }
 
 func TestBucketScanReverse(t *testing.T) {
+	t.Parallel()
 	for _, mapped := range []bool{false, true} {
 		name := "wal"
 		if mapped {
@@ -621,6 +630,7 @@ func TestBucketScanReverse(t *testing.T) {
 }
 
 func TestBucketScan_Range(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(t.TempDir() + "/database")
 	if err != nil {
 		t.Fatal(err)
@@ -664,6 +674,7 @@ func TestBucketScan_Range(t *testing.T) {
 }
 
 func TestBucketScan_Callback(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(t.TempDir() + "/database")
 	if err != nil {
 		t.Fatal(err)
@@ -699,6 +710,7 @@ func TestBucketScan_Callback(t *testing.T) {
 }
 
 func TestBucketScan_ClosedTransactionPrecedesBounds(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(t.TempDir() + "/database")
 	if err != nil {
 		t.Fatal(err)
@@ -721,6 +733,7 @@ func TestBucketScan_ClosedTransactionPrecedesBounds(t *testing.T) {
 }
 
 func TestPrefixRangeEnd(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name   string
 		prefix []byte
@@ -741,6 +754,7 @@ func TestPrefixRangeEnd(t *testing.T) {
 }
 
 func TestCursor_TraversalPersistsAfterReopen(t *testing.T) {
+	t.Parallel()
 	path := t.TempDir() + "/database"
 	db, err := openDB(path)
 	if err != nil {
@@ -786,6 +800,7 @@ func TestCursor_TraversalPersistsAfterReopen(t *testing.T) {
 // TestCursor_EmptyLeaves checks complete reads through a stored tree with gaps.
 // It keeps empty leaves in the fixture so a merge cannot remove the condition.
 func TestCursor_EmptyLeaves(t *testing.T) {
+	t.Parallel()
 	for _, empty := range []bool{false, true} {
 		t.Run(fmt.Sprintf("empty=%t", empty), func(t *testing.T) {
 			path := t.TempDir() + "/database"
@@ -919,6 +934,7 @@ func TestCursor_EmptyLeaves(t *testing.T) {
 }
 
 func TestBucketScans_ContinuedAfterReopen(t *testing.T) {
+	t.Parallel()
 	for _, checksums := range []bool{false, true} {
 		for _, largeKeys := range []bool{false, true} {
 			t.Run(fmt.Sprintf("checksums=%t/largeKeys=%t", checksums, largeKeys), func(t *testing.T) {
@@ -1045,6 +1061,7 @@ func TestBucketScans_ContinuedAfterReopen(t *testing.T) {
 }
 
 func TestCursorEncodedReadsDoNotPopulateNodeCaches(t *testing.T) {
+	t.Parallel()
 	for _, source := range []string{"main", "wal"} {
 		for _, checksums := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/checksums=%t", source, checksums), func(t *testing.T) {

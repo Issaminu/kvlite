@@ -66,6 +66,7 @@ func simulatedGet(t *testing.T, fsys *diskFS, sync Sync, key string) (string, er
 // A SyncFull commit is durable when Update returns. A SyncNormal commit is durable after Close.
 // Each seed makes other power-failure decisions about the unsynced changes.
 func TestSimulatedDisk_DurableCommitSurvivesPowerFailure(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	for _, sync := range []Sync{SyncFull, SyncNormal} {
 		for seed := range uint64(50) {
@@ -92,6 +93,7 @@ func TestSimulatedDisk_DurableCommitSurvivesPowerFailure(t *testing.T) {
 // So nil options give the same page size and checkpoint threshold on every host, and a seed gives the same run on macOS and on Linux.
 // Before, Open read the page size of the host, and the seed of issue 4 failed only on hosts with 4 KiB pages.
 func TestSimulatedDisk_NilOptionsUseTheSimulatedPageSize(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	const simulatedPageSize = 4096
 	db, err := open(simulatedPath, 0o600, nil, newDiskFS(1, disk.Config{}))
@@ -109,6 +111,7 @@ func TestSimulatedDisk_NilOptionsUseTheSimulatedPageSize(t *testing.T) {
 
 // A process crash keeps the operating-system cache, so it keeps a SyncNormal commit that no sync made durable.
 func TestSimulatedDisk_ProcessCrashKeepsUnsyncedCommit(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	fsys := newDiskFS(1, disk.Config{})
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
@@ -126,6 +129,7 @@ func TestSimulatedDisk_ProcessCrashKeepsUnsyncedCommit(t *testing.T) {
 // When file syncs do nothing, a power failure can lose a SyncFull commit.
 // The durability test above must be able to fail, so some seed must lose the commit here.
 func TestSimulatedDisk_SyncLieLosesCommit(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	for seed := range uint64(50) {
 		fsys := newDiskFS(seed, disk.Config{SyncLie: disk.SyncLieAllFiles})
@@ -154,6 +158,7 @@ func TestSimulatedDisk_SyncLieLosesCommit(t *testing.T) {
 // Recovery must replay the commits after it.
 // Blackout found this: a SyncFull Put of an unchanged value with continuation pages, and then recovery dropped two synced commits.
 func TestSimulatedDisk_EmptyWALTransactionKeepsLaterCommits(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	fsys := newDiskFS(1, disk.Config{})
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
@@ -209,6 +214,7 @@ func (file *statFailFile) Stat() (os.FileInfo, error) {
 // If that fails after the checkpoint cleared the WAL, reads must not use the old mapping.
 // Blackout found this: a Stat error in mainFile.refreshMapping kept the old mapping, and the page walk read old pages.
 func TestSimulatedDisk_FailedRemapDropsStaleMapping(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	fsys := &statFailFS{FS: newDiskFS(1, disk.Config{StaleMappings: true})}
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
@@ -268,6 +274,7 @@ func (file *corruptOneMainReadFile) ReadAt(p []byte, offset int64) (int, error) 
 // With data-page checksums, a read that returns a flipped bit must fail the backup, not make a damaged backup that Backup reports as complete.
 // Blackout found this: a flipped bit in the copy of the main file went into the backup, and Backup returned nil.
 func TestSimulatedDisk_CorruptedReadDoesNotMakeADamagedBackup(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	fsys := &corruptOneMainReadFS{FS: newDiskFS(1, disk.Config{DisableMap: true}), name: simulatedPath}
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncFull, DataPageChecksums: true, CheckpointThresholdBytes: 1}, fsys)
@@ -300,6 +307,7 @@ func TestSimulatedDisk_CorruptedReadDoesNotMakeADamagedBackup(t *testing.T) {
 // The old header then validates a prefix of the old records, which is older than the main file, and recovery must not apply it.
 // Blackout found this: recovery rolled back checkpointed data, or Open failed with "allocation high page does not match metadata page".
 func TestSimulatedDisk_NewWALGenerationCannotReviveOldRecords(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	for seed := range uint64(300) {
 		fsys := newDiskFS(seed, disk.Config{})
@@ -345,6 +353,7 @@ func TestSimulatedDisk_NewWALGenerationCannotReviveOldRecords(t *testing.T) {
 // Open must then succeed without that WAL, as SQLite ignores a WAL with a bad header.
 // Blackout found this with torn sectors: the header kept 17 of its 20 bytes, and Open failed for good.
 func TestSimulatedDisk_TornWALHeaderOpensWithoutTheWAL(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	fsys := newDiskFS(1, disk.Config{})
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
@@ -375,6 +384,7 @@ func TestSimulatedDisk_TornWALHeaderOpensWithoutTheWAL(t *testing.T) {
 // So every new WAL generation must sync its header first, not only one that this handle truncated.
 // Blackout found this: a damage probe truncated the WAL in its recovery, the next handle wrote a new generation, and a power failure revived part of the old one.
 func TestSimulatedDisk_NewHandleCannotReviveOldRecords(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	for seed := range uint64(300) {
 		fsys := newDiskFS(seed, disk.Config{})
@@ -424,6 +434,7 @@ func TestSimulatedDisk_NewHandleCannotReviveOldRecords(t *testing.T) {
 // The empty main file holds no database, so Open ignores the WAL, and every read of the handle, and of a later handle, shows the empty database.
 // Blackout found this: View showed no bucket, but DB.Get found it, and a clean reopen showed the bucket.
 func TestSimulatedDisk_NewMainFileWithOldWALShowsOneState(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	fsys := newDiskFS(1, disk.Config{})
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
@@ -468,6 +479,7 @@ func TestSimulatedDisk_NewMainFileWithOldWALShowsOneState(t *testing.T) {
 // So the next Open must give a usable empty database, after a process crash and after a power failure.
 // Blackout found this: the next Open failed with "metadata last page N exceeds main-file and WAL page IDs".
 func TestSimulatedDisk_CrashWhileOpenCreatesTheFile(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	for _, powerFailure := range []bool{false, true} {
 		for crashAt := 1; crashAt <= 12; crashAt++ {
@@ -516,6 +528,7 @@ func TestSimulatedDisk_CrashWhileOpenCreatesTheFile(t *testing.T) {
 // If a power failure then tears the main-file writes of recovery, the durable WAL must still repair them.
 // Blackout found this: the recovered tree had keys out of order.
 func TestSimulatedDisk_RecoveryStoresTheWALItReads(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	dropped := 0
 	for seed := range uint64(40) {
@@ -582,6 +595,7 @@ func TestSimulatedDisk_RecoveryStoresTheWALItReads(t *testing.T) {
 // Blackout found this: the WAL sync of a commit succeeded and the directory sync failed, so the commit failed and its rollback truncated the WAL without a sync.
 // A power failure then lost the truncate, and the commit came back.
 func TestSimulatedDisk_FailedCommitStaysLostAfterPowerFailure(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	// Keep almost no unsynced change at the power failure.
 	fsys := newDiskFS(1, disk.Config{SyncDirFault: disk.Always, KeepChange: disk.Ratio{Num: 1, Den: 1 << 30}})
@@ -627,6 +641,7 @@ func TestSimulatedDisk_FailedCommitStaysLostAfterPowerFailure(t *testing.T) {
 // The answer of that Open must be final too: the failed commit must not come back after a later power failure.
 // Blackout found this (issue 5): the Open showed the state before the failed commit, and after a power failure, recovery applied the failed commit.
 func TestSimulatedDisk_CrashInRollbackKeepsTheFailedCommitLost(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	reached := 0
 	for seed := range uint64(200) {
@@ -688,6 +703,7 @@ func TestSimulatedDisk_CrashInRollbackKeepsTheFailedCommitLost(t *testing.T) {
 // So a failed WAL sync in a checkpoint must stop the handle like a failed commit, and Close must keep the WAL for the next Open.
 // Blackout found this: a checkpoint retry after a failed WAL sync wrote main pages, a power failure tore them, and the recovered database was invalid.
 func TestSimulatedDisk_FailedWALSyncInCheckpointStopsTheHandle(t *testing.T) {
+	t.Parallel()
 	skipUnlessBlackout(t)
 	fsys := newDiskFS(1, disk.Config{SyncFault: disk.Always, DropCache: disk.Always})
 	db, err := open(simulatedPath, 0o600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)

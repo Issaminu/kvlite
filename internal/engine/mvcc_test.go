@@ -100,6 +100,7 @@ func accountValue(balance uint64) []byte {
 // Concurrent readers must always see the same total, and a read transaction must read the same values twice.
 // Large values and bucket changes make the writer split, merge, free, and reuse pages, and the small checkpoint threshold copies pages while readers run.
 func TestMVCC_TransfersKeepEachSnapshotConsistent(t *testing.T) {
+	t.Parallel()
 	const accounts = 400
 	const initialBalance = 1000
 	duration := 400 * time.Millisecond
@@ -293,6 +294,7 @@ func TestMVCC_TransfersKeepEachSnapshotConsistent(t *testing.T) {
 // TestMVCC_OldSnapshotReadsFreedAndReusedPages keeps a read transaction open while a writer deletes its bucket, reuses the freed pages, and checkpoints.
 // The reader must still read the old bucket, and values that it got before the writes must not change.
 func TestMVCC_OldSnapshotReadsFreedAndReusedPages(t *testing.T) {
+	t.Parallel()
 	for name, open := range mvccModes(t) {
 		t.Run(name, func(t *testing.T) {
 			db := open(t)
@@ -411,6 +413,7 @@ func TestMVCC_OldSnapshotReadsFreedAndReusedPages(t *testing.T) {
 // While an older snapshot is live, checkpoints copy only what it can read, and writers do not wait.
 // The next checkpoint after the snapshot ends copies everything and clears the WAL.
 func TestMVCC_CheckpointWaitsForOlderSnapshotWithoutBlockingWriters(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 16 << 10})
 	if err != nil {
 		t.Fatal(err)
@@ -483,6 +486,7 @@ func TestMVCC_CheckpointWaitsForOlderSnapshotWithoutBlockingWriters(t *testing.T
 
 // TestMVCC_ReadsDoNotWaitForWriteCallback holds a write callback open and checks that reads finish.
 func TestMVCC_ReadsDoNotWaitForWriteCallback(t *testing.T) {
+	t.Parallel()
 	for name, open := range mvccModes(t) {
 		t.Run(name, func(t *testing.T) {
 			db := open(t)
@@ -551,6 +555,7 @@ func TestMVCC_ReadsDoNotWaitForWriteCallback(t *testing.T) {
 
 // TestMVCC_OldVersionsLeaveTheIndex checks that the writer removes page versions after the snapshots that read them end.
 func TestMVCC_OldVersionsLeaveTheIndex(t *testing.T) {
+	t.Parallel()
 	for name, open := range mvccModes(t) {
 		t.Run(name, func(t *testing.T) {
 			db := open(t)
@@ -613,6 +618,7 @@ func TestMVCC_OldVersionsLeaveTheIndex(t *testing.T) {
 // The main file then holds the pages of an older snapshot, and the WAL holds every commit.
 // Read-only and writable recovery must both return the newest committed values.
 func TestMVCC_RecoveryAfterPartialCheckpoint(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40})
 	if err != nil {
@@ -712,6 +718,7 @@ func TestMVCC_RecoveryAfterPartialCheckpoint(t *testing.T) {
 // The first checkpoint is partial. Until the oldest snapshot changes, a later checkpoint has nothing new to copy.
 // So later commits must not request a checkpoint, and must not sync the WAL for it.
 func TestMVCC_LongReaderCostsNoSyncForEachCommit(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 16 << 10})
 	if err != nil {
 		t.Fatal(err)
@@ -764,6 +771,7 @@ func TestMVCC_LongReaderCostsNoSyncForEachCommit(t *testing.T) {
 // The main file already holds every page that the read sees, so no later checkpoint can copy a page until the read ends.
 // Without the checkpointedTxID rule, the first commit past the threshold started an empty checkpoint, which synced the WAL for nothing.
 func TestMVCC_ReaderAfterCompleteCheckpointCostsNoSync(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 16 << 10})
 	if err != nil {
 		t.Fatal(err)
@@ -826,6 +834,7 @@ func TestMVCC_ReaderAfterCompleteCheckpointCostsNoSync(t *testing.T) {
 // TestMVCC_CheckpointAfterPageReuseWithAMiddleSnapshot checks a checkpoint after a freed page is reused while an older snapshot and a middle snapshot are live.
 // The middle snapshot sees the page as deleted, so the checkpoint must not copy an old image of that page next to the node that reuses it.
 func TestMVCC_CheckpointAfterPageReuseWithAMiddleSnapshot(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, &Options{Synchronous: SyncNone, CheckpointThresholdBytes: 1 << 40})
 	if err != nil {
 		t.Fatal(err)
@@ -898,6 +907,7 @@ func (file *writeGateFile) WriteAt(data []byte, offset int64) (int, error) {
 // In SyncFull, the batcher returns the results before that checkpoint ends, so the writes of the callers have ended but the writer has not.
 // The race detector reports the walk of Close against the snapshot removal of the checkpoint without the fix.
 func TestMVCC_CloseWaitsForTheCheckpointOfTheLastBatch(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, &Options{Synchronous: SyncFull, CheckpointThresholdBytes: 1 << 40})
 	if err != nil {
 		t.Fatal(err)
