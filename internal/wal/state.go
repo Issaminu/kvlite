@@ -102,9 +102,10 @@ func (wal *WAL) CopyPages(mainFile io.WriterAt, records []CommittedPage, dataPag
 }
 
 // FinishCheckpoint clears the WAL after a checkpoint copied every committed page to the main file.
+// It keeps the file for the next generation (see [WAL.restart]).
 // A WAL truncate failure returns an error, but the main file then holds every committed page (see [WAL.Truncate]).
 func (wal *WAL) FinishCheckpoint() error {
-	err := wal.Truncate()
+	err := wal.restart()
 	wal.bytesSinceCheckpoint = 0
 	if err != nil {
 		return err

@@ -554,7 +554,13 @@ func TestRecovery_UsesSyncMode(t *testing.T) {
 				}
 				defer reopened.Close()
 			}
-			if info, err := os.Stat(path + "-wal"); err != nil || info.Size() != 0 {
+			// The recovery checkpoint keeps the WAL file for the next generation, and a writable Open then truncates it.
+			// SyncNone recovers without a new Open here, so only its WAL state is clear.
+			if mode == SyncNone {
+				if stats := db.wal.Stats(); stats.BytesSinceCheckpoint != 0 {
+					t.Fatalf("successful recovery did not clear the WAL: %+v", stats)
+				}
+			} else if info, err := os.Stat(path + "-wal"); err != nil || info.Size() != 0 {
 				t.Fatalf("successful recovery did not clear the WAL: %v", err)
 			}
 		})
@@ -1132,7 +1138,9 @@ func TestEntryPatchWALReplayAfterCheckpointWrite(t *testing.T) {
 	walFile := db.wal.FileForTesting()
 	truncateErr := errors.New("injected WAL truncate failure")
 	db.wal.ReplaceFileForTesting(&directWriteGuard{File: walFile, err: truncateErr})
+	db.wal.SetCheckpointThresholdBytes(0)
 	err = db.checkpointWAL()
+	db.wal.SetCheckpointThresholdBytes(db.options.CheckpointThresholdBytes)
 	db.wal.ReplaceFileForTesting(walFile)
 	if !errors.Is(err, truncateErr) {
 		t.Fatalf("checkpoint cleanup: got %v, want %v", err, truncateErr)
@@ -1194,7 +1202,9 @@ func TestEntryPatchWALReplayAfterFailedCleanupAndMoreWrites(t *testing.T) {
 	walFile := db.wal.FileForTesting()
 	truncateErr := errors.New("injected WAL truncate failure")
 	db.wal.ReplaceFileForTesting(&directWriteGuard{File: walFile, err: truncateErr})
+	db.wal.SetCheckpointThresholdBytes(0)
 	err = db.checkpointWAL()
+	db.wal.SetCheckpointThresholdBytes(db.options.CheckpointThresholdBytes)
 	db.wal.ReplaceFileForTesting(walFile)
 	if !errors.Is(err, truncateErr) {
 		t.Fatalf("checkpoint cleanup: got %v, want %v", err, truncateErr)

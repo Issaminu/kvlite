@@ -39,7 +39,7 @@ const (
 //	[16:20] CRC32C checksum of bytes [0:16]
 //
 // A generation starts when a commit writes at offset zero, after the WAL is created or cleared.
-// A checkpoint truncates the WAL to zero bytes, and the next commit writes a fresh file header with a new salt.
+// A checkpoint clears the WAL but usually keeps the file, so the next generation writes over the records of the earlier one (see [WAL.restart]).
 // Each generation selects a new random salt, and its checksum seed differs from the previous generation.
 // Every record checksum covers that salt.
 // A crash can keep new records but lose the truncate that cleared the WAL.
@@ -74,6 +74,7 @@ type WAL struct {
 	syncDirectory            func() error                // set until the first successful Sync syncs the database directory
 	create                   func() (fileio.File, error) // creates the WAL file at the first Commit when file is nil
 	fileKnownEmpty           bool                        // true while the file is known to hold no bytes, so Truncate makes no system call
+	truncatePending          bool                        // true after a failed Truncate until a later Truncate succeeds
 	closed                   bool                        // Close succeeded; a retry of Delete after a failed remove must not close the file again
 	headerSyncNeeded         bool                        // storage can still hold records of an earlier generation, so a new generation syncs its header before its records
 }
@@ -386,7 +387,7 @@ func (wal *WAL) ReadRecords() ([]WALRecord, error) {
 			}
 			break
 		}
-		// A lost truncate can leave records of an earlier generation after the new ones.
+		// A checkpoint keeps the records of the earlier generation after the new ones (see [WAL.restart]).
 		// Such a record passes the checksum of the new salt only by chance, and its transaction ID is always smaller, because transaction IDs only grow in one WAL file.
 		if record.Header.Type > RecordTypeEntryPatch || record.Header.TxID == 0 ||
 			(len(records) != 0 && record.Header.TxID < records[len(records)-1].Header.TxID) ||
@@ -473,16 +474,44 @@ func (wal *WAL) syncData() error {
 	return fileio.SyncData(wal.file)
 }
 
-// SyncTruncate makes an earlier truncate durable, so the first commit of the next generation need not sync its header.
+// SyncTruncate makes an earlier truncate or restart durable, so the first commit of the next generation need not sync its header.
+// After a restart that kept records of the earlier generation, it first writes the header of the next generation, because only a stored new salt makes those records invalid.
+// After a failed sync, the next commit writes the header again and syncs it before its records.
 // The database calls it after an automatic checkpoint, which already does maintenance syncs.
 // A writable Open that finds a WAL of an earlier process also calls it, so that storage holds the WAL state that recovery read.
-// It makes no system call when no truncate waits for a sync, or when the WAL does not sync.
+// It makes no system call when no truncate or restart waits for a sync, or when the WAL does not sync.
 func (wal *WAL) SyncTruncate() error {
 	if !wal.headerSyncNeeded || !wal.syncOnCheckpoint {
 		return nil
 	}
+	if wal.appendOffset != 0 || wal.fileKnownEmpty {
+		wal.hasUnsyncedWrites = true
+		return wal.Sync()
+	}
+	wal.startGeneration()
+	if err := wal.writeFileHeader(); err != nil {
+		return err
+	}
 	wal.hasUnsyncedWrites = true
-	return wal.Sync()
+	if err := wal.Sync(); err != nil {
+		return err
+	}
+	wal.appendOffset = walFileHeaderSize
+	wal.bytesSinceCheckpoint += walFileHeaderSize
+	return nil
+}
+
+// restart starts the next generation at offset zero and keeps the file.
+// The records of the next generation then go into disk blocks that the file already owns, and a sync of them stores no new block map of the file.
+// The salt of the next generation makes every record of the earlier generation invalid, as after a truncate that storage lost (see [WAL.Truncate]).
+// A WAL longer than twice the checkpoint threshold is truncated, so that one large transaction does not keep its disk space.
+func (wal *WAL) restart() error {
+	if wal.fileKnownEmpty || uint64(wal.appendOffset)/2 > wal.checkpointThresholdBytes {
+		return wal.Truncate()
+	}
+	wal.appendOffset = 0
+	wal.headerSyncNeeded = true
+	return nil
 }
 
 // Truncate clears the WAL file and resets [WAL.appendOffset].
@@ -495,16 +524,28 @@ func (wal *WAL) SyncTruncate() error {
 // The salt of the new generation makes every old record after it invalid.
 // A sync of the truncate (see [WAL.SyncTruncate]) or the header sync of the next generation makes that durable.
 // So the old records need not go away.
+// RetryTruncate retries a WAL truncate that failed during an earlier checkpoint.
+// When no truncate failed, it does nothing and keeps a restarted WAL file intact.
+func (wal *WAL) RetryTruncate() error {
+	if !wal.truncatePending {
+		return nil
+	}
+	return wal.Truncate()
+}
+
 func (wal *WAL) Truncate() error {
 	wal.appendOffset = 0
 	if wal.fileKnownEmpty {
+		wal.truncatePending = false
 		return nil
 	}
 	wal.headerSyncNeeded = true
+	wal.truncatePending = true
 	if err := wal.file.Truncate(0); err != nil {
 		return err
 	}
 	wal.fileKnownEmpty = true
+	wal.truncatePending = false
 	return nil
 }
 
@@ -551,11 +592,10 @@ func (wal *WAL) appendTransaction(transaction []byte, checkpointAllowed bool) (b
 	// A write that fails can still leave bytes in the file.
 	wal.fileKnownEmpty = false
 	if writeOffset == 0 {
-		header := encodeWALFileHeader(wal.salt)
-		if err := fileio.WriteFullAt(wal.file, header[:], 0); err != nil {
-			return false, fmt.Errorf("persist WAL header: %w", err)
+		if err := wal.writeFileHeader(); err != nil {
+			return false, err
 		}
-		// A checkpoint does not sync its WAL truncate, and an earlier process can have truncated this file without a sync, so storage can still hold old records.
+		// A checkpoint does not sync its WAL truncate or restart, and an earlier process can have truncated this file without a sync, so storage can still hold old records.
 		// Without this sync, a power failure can keep records of the new generation but lose the truncate and the new header.
 		// The old header then validates a prefix of the old records, and recovery applies a state older than the main file.
 		// SQLite syncs a new WAL header for the same reason (ticket ff5be73dee).
@@ -604,6 +644,19 @@ func saltChecksumSeed(salt uint64) uint32 {
 	var data [8]byte
 	binary.LittleEndian.PutUint64(data[:], salt)
 	return checksum.Sum32(data[:])
+}
+
+// writeFileHeader writes the header of the current generation and clears the record header after it.
+// A file that a checkpoint kept can hold a record of the earlier generation there.
+// Such a record passes the checksum of the new salt only by chance, so the cleared bytes stop recovery until the first commit of the generation.
+func (wal *WAL) writeFileHeader() error {
+	var data [walFileHeaderSize + HeaderSize]byte
+	header := encodeWALFileHeader(wal.salt)
+	copy(data[:], header[:])
+	if err := fileio.WriteFullAt(wal.file, data[:], 0); err != nil {
+		return fmt.Errorf("persist WAL header: %w", err)
+	}
+	return nil
 }
 
 func encodeWALFileHeader(salt uint64) [walFileHeaderSize]byte {

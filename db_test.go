@@ -1444,7 +1444,10 @@ func TestCheckpoint_TruncateFailureKeepsCommittedWAL(t *testing.T) {
 	db.wal.ReplaceFileForTesting(&directWriteGuard{File: walFile, err: truncateErr})
 	defer db.wal.ReplaceFileForTesting(walFile)
 
-	if err := db.checkpointWAL(); !errors.Is(err, truncateErr) {
+	db.wal.SetCheckpointThresholdBytes(0)
+	err = db.checkpointWAL()
+	db.wal.SetCheckpointThresholdBytes(db.options.CheckpointThresholdBytes)
+	if !errors.Is(err, truncateErr) {
 		t.Fatalf("checkpoint cleanup: got %v, want %v", err, truncateErr)
 	}
 	stats, err := db.Stats()
@@ -1526,7 +1529,9 @@ func TestCheckpoint_WALTruncateFailureKeepsLaterCommits(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.operationMu.Lock()
+	db.wal.SetCheckpointThresholdBytes(0)
 	err = db.checkpointWAL()
+	db.wal.SetCheckpointThresholdBytes(db.options.CheckpointThresholdBytes)
 	db.operationMu.Unlock()
 	if !errors.Is(err, truncateErr) {
 		t.Fatalf("checkpoint: got %v, want %v", err, truncateErr)
@@ -8133,8 +8138,9 @@ func TestAudit_WALSyncFailureRollsBackBeforePublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if walAfter.Size() != walBefore.Size() {
-		t.Fatalf("failed transaction WAL size: got %d, want %d", walAfter.Size(), walBefore.Size())
+	// The rollback truncates the WAL to the start of the failed append, so it can also remove space that the checkpoint kept.
+	if walAfter.Size() > walBefore.Size() {
+		t.Fatalf("failed transaction WAL size: got %d, want at most %d", walAfter.Size(), walBefore.Size())
 	}
 	db = reopenAfterWALWriteFailure(t, db, path, &Options{Synchronous: SyncNormal})
 	if got, err := db.Get(testBucketName, []byte("key")); err != nil || !bytes.Equal(got, []byte("old")) {
@@ -9483,7 +9489,10 @@ func TestRecovery_ContinuedDeletesAndReuse(t *testing.T) {
 	db.wal.ReplaceFileForTesting(&directWriteGuard{File: walFile, err: truncateErr})
 	defer db.wal.ReplaceFileForTesting(walFile)
 
-	if err := db.checkpointWAL(); !errors.Is(err, truncateErr) {
+	db.wal.SetCheckpointThresholdBytes(0)
+	err = db.checkpointWAL()
+	db.wal.SetCheckpointThresholdBytes(db.options.CheckpointThresholdBytes)
+	if !errors.Is(err, truncateErr) {
 		t.Fatalf("checkpoint cleanup: got %v, want %v", err, truncateErr)
 	}
 	afterCheckpoint, err := os.ReadFile(path)

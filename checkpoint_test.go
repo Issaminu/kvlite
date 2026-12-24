@@ -232,7 +232,11 @@ func TestDBCheckpointRetriesWALCleanup(t *testing.T) {
 	truncateErr := errors.New("injected WAL truncate failure")
 	db.wal.ReplaceFileForTesting(&directWriteGuard{File: walFile, err: truncateErr})
 	defer db.wal.ReplaceFileForTesting(walFile)
-	if err := db.Checkpoint(); !errors.Is(err, truncateErr) {
+	// A checkpoint keeps a short WAL file without a system call, so a zero threshold makes this cleanup truncate the WAL, as it does for a long one.
+	db.wal.SetCheckpointThresholdBytes(0)
+	err = db.Checkpoint()
+	db.wal.SetCheckpointThresholdBytes(db.options.CheckpointThresholdBytes)
+	if !errors.Is(err, truncateErr) {
 		t.Fatalf("checkpoint cleanup: got %v, want %v", err, truncateErr)
 	}
 	if db.index.Len() != 0 {
@@ -530,7 +534,9 @@ func TestCheckpointWALCleanupFailureKeepsPendingTail(t *testing.T) {
 	walFile := db.wal.FileForTesting()
 	truncateErr := errors.New("injected WAL truncate failure")
 	db.wal.ReplaceFileForTesting(&directWriteGuard{File: walFile, err: truncateErr})
+	db.wal.SetCheckpointThresholdBytes(0)
 	err = db.Checkpoint()
+	db.wal.SetCheckpointThresholdBytes(db.options.CheckpointThresholdBytes)
 	db.wal.ReplaceFileForTesting(walFile)
 	db.index.unpin(pin)
 	if !errors.Is(err, truncateErr) {

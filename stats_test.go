@@ -116,7 +116,7 @@ func TestStatsStorageAndWriteCounters(t *testing.T) {
 	}
 	checkpointed := readStats(t, db)
 	delta := checkpointed.Sub(&deleted)
-	if delta.CheckpointCount != 1 || delta.WALSize != 0 || delta.WALPageCount != 0 || delta.WALBytesSinceCheckpoint != 0 || delta.FileSize != delta.DataSize || delta.WALCommitCount != 0 || delta.WALBytesWritten != 0 {
+	if delta.CheckpointCount != 1 || delta.WALSize != deleted.WALSize || delta.WALPageCount != 0 || delta.WALBytesSinceCheckpoint != 0 || delta.FileSize != delta.DataSize || delta.WALCommitCount != 0 || delta.WALBytesWritten != 0 {
 		t.Fatalf("checkpoint state: %+v", delta)
 	}
 	path := db.Path()

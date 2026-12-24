@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"maps"
@@ -528,6 +529,52 @@ func TestWALCommit_SyncsHeaderOnlyAfterAnUnsyncedTruncate(t *testing.T) {
 	expectSyncs("first commit after a synced truncate", 1, commit)
 }
 
+// A checkpoint keeps the WAL file, so the next generation writes over blocks that the file already owns.
+// A sync of such a record stores no new block map of the file.
+func TestWALFinishCheckpoint_KeepsTheFileForTheNextGeneration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal")
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	log := New(Config{File: file, PageSize: 64, SyncOnCommit: true, SyncOnCheckpoint: true, CheckpointThresholdBytes: 1 << 20})
+	for _, value := range []string{"old-1", "old-2", "old-3"} {
+		if _, _, _, err := log.Commit(nil, nil, []byte(value), noPatchBase, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := log.FinishCheckpoint(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() != before.Size() || log.appendOffset != 0 {
+		t.Fatalf("after the checkpoint: file length %d, append offset %d, want length %d and offset 0", after.Size(), log.appendOffset, before.Size())
+	}
+	if _, _, _, err := log.Commit(nil, nil, []byte("new-1"), noPatchBase, true); err != nil {
+		t.Fatal(err)
+	}
+	records, err := New(Config{File: file, PageSize: 64}).ReadRecords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) == 0 || !bytes.Equal(records[0].Payload, []byte("new-1")) {
+		t.Fatalf("recovered %d records, want the records of the new generation first", len(records))
+	}
+	for _, record := range records {
+		if record.Header.TxID != records[0].Header.TxID {
+			t.Fatalf("recovered transaction %d of an earlier generation after transaction %d", record.Header.TxID, records[0].Header.TxID)
+		}
+	}
+}
+
 // A WAL longer than twice the checkpoint threshold goes back to zero length, so one large transaction does not keep its disk space.
 func TestWALFinishCheckpoint_TruncatesALongFile(t *testing.T) {
 	file, err := os.CreateTemp(t.TempDir(), "wal")
@@ -551,7 +598,80 @@ func TestWALFinishCheckpoint_TruncatesALongFile(t *testing.T) {
 	}
 }
 
-// A lost truncate can leave records of an earlier generation after the new ones.
+// After a checkpoint that keeps the file, SyncTruncate writes and syncs the header of the next generation.
+// The first commit then needs no header sync, and recovery ignores the records of the earlier generation.
+// A failed sync leaves the header unsynced, so the first commit writes and syncs it again.
+func TestWALSyncTruncate_WritesTheHeaderOfTheNextGeneration(t *testing.T) {
+	for _, failSync := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failSync=%t", failSync), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "wal")
+			file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			log := New(Config{File: file, PageSize: 64, SyncOnCommit: true, SyncOnCheckpoint: true, CheckpointThresholdBytes: 1 << 20})
+			syncs, syncErr := 0, error(nil)
+			log.SetSyncFileForTesting(func() error {
+				syncs++
+				if syncErr != nil {
+					return syncErr
+				}
+				return file.Sync()
+			})
+			commit := func(value string) {
+				t.Helper()
+				if _, _, _, err := log.Commit(nil, nil, []byte(value), noPatchBase, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			commit("old-1")
+			commit("old-2")
+			oldSalt := log.salt
+			if err := log.FinishCheckpoint(); err != nil {
+				t.Fatal(err)
+			}
+			syncs = 0
+			if failSync {
+				syncErr = errors.New("sync failed")
+			}
+			err = log.SyncTruncate()
+			if (err != nil) != failSync || syncs != 1 {
+				t.Fatalf("SyncTruncate: error %v after %d syncs, want 1 sync and failure %t", err, syncs, failSync)
+			}
+			syncErr = nil
+			if !failSync {
+				var header [walFileHeaderSize]byte
+				if _, err := file.ReadAt(header[:], 0); err != nil {
+					t.Fatal(err)
+				}
+				salt, complete, err := parseFileHeader(header[:])
+				if err != nil || !complete || salt == oldSalt || salt != log.salt {
+					t.Fatalf("header after SyncTruncate: salt %d, complete %t, error %v; old salt %d, current salt %d", salt, complete, err, oldSalt, log.salt)
+				}
+			}
+			syncs = 0
+			commit("new-1")
+			if want := map[bool]int{false: 1, true: 2}[failSync]; syncs != want {
+				t.Fatalf("first commit of the next generation: %d syncs, want %d", syncs, want)
+			}
+			records, err := New(Config{File: file, PageSize: 64}).ReadRecords()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(records) == 0 || !bytes.Equal(records[0].Payload, []byte("new-1")) {
+				t.Fatalf("recovered %d records, want the records of the new generation first", len(records))
+			}
+			for _, record := range records {
+				if record.Header.TxID != records[0].Header.TxID {
+					t.Fatalf("recovered transaction %d of an earlier generation", record.Header.TxID)
+				}
+			}
+		})
+	}
+}
+
+// A checkpoint keeps the records of the earlier generation after the new ones.
 // The checksum seed of a new salt rejects such a record only with a high probability, but its transaction ID is always smaller.
 // So recovery stops at the first record with a smaller transaction ID than the record before it.
 func TestWALReadRecords_StopsAtAnOlderTransaction(t *testing.T) {
@@ -579,6 +699,34 @@ func TestWALReadRecords_StopsAtAnOlderTransaction(t *testing.T) {
 	}
 	if last := records[len(records)-1].Header.TxID; last != 3 {
 		t.Fatalf("last recovered transaction %d, want 3", last)
+	}
+}
+
+// The header of a generation that goes over an earlier generation also clears the record header after it.
+// Until the first commit of the new generation, recovery then stops at that cleared record.
+func TestWALSyncTruncate_ClearsTheFirstRecordHeader(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal")
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	log := New(Config{File: file, PageSize: 64, SyncOnCommit: true, SyncOnCheckpoint: true, CheckpointThresholdBytes: 1 << 20})
+	if _, _, _, err := log.Commit(nil, nil, []byte("old-1"), noPatchBase, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.FinishCheckpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.SyncTruncate(); err != nil {
+		t.Fatal(err)
+	}
+	cleared := make([]byte, HeaderSize)
+	if _, err := file.ReadAt(cleared, walFileHeaderSize); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(cleared, make([]byte, HeaderSize)) {
+		t.Fatalf("first record header after the new WAL header: %x, want zeros", cleared)
 	}
 }
 

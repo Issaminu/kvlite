@@ -63,8 +63,8 @@ func (db *DB) checkpointWAL() (err error) {
 	}()
 	if db.index.Empty() {
 		// A failed WAL truncate can leave the main file current and the index empty.
-		// Retry that cleanup; Truncate does no file work when the WAL is already empty.
-		if err := db.wal.Truncate(); err != nil {
+		// Retry that cleanup without discarding a restarted WAL file that succeeded.
+		if err := db.wal.RetryTruncate(); err != nil {
 			return err
 		}
 		return db.shrinkMainFile(targetSize, false, true)
