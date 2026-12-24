@@ -500,12 +500,11 @@ The current [KVBench report](BENCHMARKS.md) contains the median of 15 measured `
 | Random reads with 32 KiB keys | 114,901 keys/s | 67,294 keys/s | Not supported | 35,984 keys/s | **KVLite: 1.71x bbolt; 3.19x Redis** |
 | Create and load a database | 49.00 ms | 65.68 ms | 55.52 ms | Not comparable | **KVLite: 1.34x advantage over bbolt; 1.13x over LMDB** |
 
-The results apply only to the tested machine and workloads. The Docker volume path includes the OrbStack virtual machine and host storage path. It does not prove bare-metal device performance. Durable and no-commit-sync results have different guarantees. KVLite ran with the default `DataPageChecksums=false`. LMDB led most no-commit-sync cases. bbolt read 64 KiB and 1 MiB values faster than KVLite, and bbolt and LMDB opened a clean database faster. See the [complete benchmark report](BENCHMARKS.md) and the [benchmark suite guide](benchmarks/kvbench/README.md).
+The results apply only to the tested machine and workloads. The Docker volume path includes the OrbStack virtual machine and host storage path. It does not prove bare-metal device performance. Durable and no-commit-sync results have different guarantees. KVLite ran with the default `DataPageChecksums=false`. LMDB led most no-commit-sync cases. bbolt read 64 KiB and 1 MiB values faster than KVLite, and bbolt and LMDB opened a clean database faster. See the [complete benchmark report](BENCHMARKS.md) and the [KVBench suite](https://github.com/Issaminu/kvbench).
 
-Run the light benchmark profile in its Linux containers:
+Run the light benchmark profile in its Linux containers from the [KVBench repository](https://github.com/Issaminu/kvbench):
 
 ```sh
-cd benchmarks/kvbench
 ./run-docker.sh
 ```
 

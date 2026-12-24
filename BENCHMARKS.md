@@ -161,8 +161,9 @@ These statements apply only to this run and its tested workloads.
 
 ## Reproduce
 
+From the [KVBench repository](https://github.com/Issaminu/kvbench):
+
 ```sh
-cd benchmarks/kvbench
 ./run-docker.sh large --workloads=all --storage=volume --profile-engines=kvlite
 ```
 

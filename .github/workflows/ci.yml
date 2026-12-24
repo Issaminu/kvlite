@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test:
-    name: Test both Go modules with the race detector
+    name: Test KVLite with the race detector
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -21,10 +21,6 @@ jobs:
           go-version: '1.26.8'
 
       - name: Test KVLite
-        run: go test -race -timeout=10m ./...
-
-      - name: Test KVBench
-        working-directory: benchmarks/kvbench
         run: go test -race -timeout=10m ./...
 
   test-platforms:
@@ -66,7 +62,7 @@ jobs:
         run: go test -timeout=20m ./...
 
   vet:
-    name: Vet both Go modules on linux/amd64
+    name: Vet KVLite on linux/amd64
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -76,10 +72,6 @@ jobs:
 
       # go test runs only a subset of the vet checks, so this step runs all of them.
       - name: Vet KVLite
-        run: go vet ./...
-
-      - name: Vet KVBench
-        working-directory: benchmarks/kvbench
         run: go vet ./...
 
   build:
