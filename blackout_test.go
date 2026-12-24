@@ -226,7 +226,8 @@ func TestBlackoutCoverage(t *testing.T) {
 		t.Skip("the coverage test runs many seeds")
 	}
 	t.Parallel()
-	const seeds = 96
+	// Some cases, such as a failed sync that reverts the file, come from a few seeds only, so the test runs enough seeds that a change of the call sequence does not lose them.
+	const seeds = 128
 	results := make([]blackout.Result, seeds)
 	// Run returns after all parallel subtests of the group, so the coverage check below sees every result.
 	t.Run("seeds", func(t *testing.T) {

@@ -59,22 +59,23 @@ type WAL struct {
 	totalBytesWritten        uint64
 	commitCount              uint64
 	checkpointCount          uint64
-	nextTxid                 TxID                  // sequence number stamped on the next committed transaction
-	hasUnsyncedWrites        bool                  // true when WAL bytes need a storage sync
-	appendOffset             int64                 // byte offset of the next WAL append; independent of the file read/write cursor
-	encodingBuffer           []byte                // reusable transaction encoding buffer; capacity may be cleared after large commits
-	largeEncodingBuffers     sync.Pool             // *[]byte encoding buffers larger than maxRetainedEncodingBufferBytes
-	checkpointBuffer         []byte                // reusable checkpoint write storage; never shared with backup
-	patchBuffer              []byte                // reusable byte patch or entry patch; copied into encodingBuffer before reuse
-	pending                  []CommittedPage       // page images of the last Commit; Commit returns them
-	appendFailure            atomic.Pointer[error] // set when an append fails after it starts to write; blocks every later commit on this WAL
-	salt                     uint64                // salt of the current generation; written in the file header
-	checksumSeed             uint32                // CRC32C checksum of salt; every record checksum starts from it
-	syncFile                 func() error          // syncFile is a test hook for sync failures and call counts.
-	syncDirectory            func() error          // set until the first successful Sync syncs the database directory
-	fileKnownEmpty           bool                  // true while the file is known to hold no bytes, so Truncate makes no system call
-	closed                   bool                  // Close succeeded; a retry of Delete after a failed remove must not close the file again
-	headerSyncNeeded         bool                  // storage can still hold records of an earlier generation, so a new generation syncs its header before its records
+	nextTxid                 TxID                        // sequence number stamped on the next committed transaction
+	hasUnsyncedWrites        bool                        // true when WAL bytes need a storage sync
+	appendOffset             int64                       // byte offset of the next WAL append; independent of the file read/write cursor
+	encodingBuffer           []byte                      // reusable transaction encoding buffer; capacity may be cleared after large commits
+	largeEncodingBuffers     sync.Pool                   // *[]byte encoding buffers larger than maxRetainedEncodingBufferBytes
+	checkpointBuffer         []byte                      // reusable checkpoint write storage; never shared with backup
+	patchBuffer              []byte                      // reusable byte patch or entry patch; copied into encodingBuffer before reuse
+	pending                  []CommittedPage             // page images of the last Commit; Commit returns them
+	appendFailure            atomic.Pointer[error]       // set when an append fails after it starts to write; blocks every later commit on this WAL
+	salt                     uint64                      // salt of the current generation; written in the file header
+	checksumSeed             uint32                      // CRC32C checksum of salt; every record checksum starts from it
+	syncFile                 func() error                // syncFile is a test hook for sync failures and call counts.
+	syncDirectory            func() error                // set until the first successful Sync syncs the database directory
+	create                   func() (fileio.File, error) // creates the WAL file at the first Commit when file is nil
+	fileKnownEmpty           bool                        // true while the file is known to hold no bytes, so Truncate makes no system call
+	closed                   bool                        // Close succeeded; a retry of Delete after a failed remove must not close the file again
+	headerSyncNeeded         bool                        // storage can still hold records of an earlier generation, so a new generation syncs its header before its records
 }
 
 // Commit appends one transaction.
@@ -113,6 +114,18 @@ func (wal *WAL) Commit(nodes []NodeRecord, allocationPages []AllocationRecord, e
 		return 0, nil, false, nil
 	}
 
+	if wal.file == nil {
+		// A handle creates its WAL file at its first commit, so a session without commits creates and removes no file.
+		// A create failure happens before the append starts, so it changes nothing.
+		if wal.create == nil {
+			return 0, nil, false, errNoWALFile
+		}
+		file, err := wal.create()
+		if err != nil {
+			return 0, nil, false, fmt.Errorf("create WAL file: %w", err)
+		}
+		wal.file = file
+	}
 	if wal.appendOffset == 0 {
 		// Record checksums depend on the salt, so select it before encoding.
 		wal.startGeneration()
@@ -492,7 +505,9 @@ func (wal *WAL) RewriteRecords(records []WALRecord) error {
 }
 
 func (wal *WAL) Sync() error {
-	if !wal.hasUnsyncedWrites {
+	if !wal.hasUnsyncedWrites || wal.file == nil {
+		// Without a WAL file, no commit of this handle wrote a record, so nothing waits for a sync.
+		wal.hasUnsyncedWrites = false
 		return nil
 	}
 

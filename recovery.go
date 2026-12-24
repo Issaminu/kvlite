@@ -59,18 +59,10 @@ func (db *DB) readOrCreateWal(fsys fileio.FS, path string, pageSize int64, syncD
 		walFile, err = fsys.OpenFile(walPath, os.O_RDONLY, 0)
 		found = err == nil
 	} else {
-		info, statErr := db.main.file.Stat()
-		if statErr != nil {
-			return nil, nil, false, statErr
-		}
-		// Close removes the WAL, so the Open of a cleanly closed database creates it.
-		// O_EXCL creates a missing WAL and reports an existing one in the same call, so that Open makes no failed open call.
-		walFile, err = fsys.OpenFile(walPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
-		if errors.Is(err, os.ErrExist) {
-			// O_CREATE also creates the target of a dangling symbolic link, which O_EXCL refuses.
-			walFile, err = fsys.OpenFile(walPath, os.O_RDWR|os.O_CREATE, info.Mode().Perm())
-			found = err == nil
-		}
+		// Close removes the WAL, so a cleanly closed database has none.
+		// Open does not create it: the first commit does (see createWAL), so a session without commits creates and removes no file.
+		walFile, err = fsys.OpenFile(walPath, os.O_RDWR, 0)
+		found = err == nil
 	}
 
 	if err != nil {
@@ -81,12 +73,17 @@ func (db *DB) readOrCreateWal(fsys fileio.FS, path string, pageSize int64, syncD
 		}
 	}
 
+	var create func() (fileio.File, error)
 	if !db.options.ReadOnly {
-		walFile = mapWALWrites(walFile)
+		if walFile != nil {
+			walFile = mapWALWrites(walFile)
+		}
+		create = func() (fileio.File, error) { return db.createWAL(fsys, walPath) }
 	}
 	log := wal.New(wal.Config{
 		Path:                     walPath,
 		File:                     walFile,
+		Create:                   create,
 		FS:                       fsys,
 		PageSize:                 pageSize,
 		SyncOnCommit:             db.options.Synchronous == SyncFull,
@@ -109,6 +106,24 @@ func (db *DB) readOrCreateWal(fsys fileio.FS, path string, pageSize int64, syncD
 	}
 
 	return log, records, found, nil
+}
+
+// createWAL creates the missing WAL file of a writable handle with the permissions of the main file.
+// O_EXCL creates the file and refuses an existing name in one call.
+// O_CREATE without O_EXCL also creates the target of a dangling symbolic link, which O_EXCL refuses.
+func (db *DB) createWAL(fsys fileio.FS, walPath string) (fileio.File, error) {
+	info, err := db.main.file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	file, err := fsys.OpenFile(walPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
+	if errors.Is(err, os.ErrExist) {
+		file, err = fsys.OpenFile(walPath, os.O_RDWR|os.O_CREATE, info.Mode().Perm())
+	}
+	if err != nil {
+		return nil, err
+	}
+	return mapWALWrites(file), nil
 }
 
 func (db *DB) ingestWalRecords(committed []wal.WALRecord, meta *page.Meta, allocation *allocationBitmap) error {

@@ -17,8 +17,11 @@ import (
 const checkpointWriteBatchBytes int64 = 1 << 20
 
 type Config struct {
-	Path                     string
-	File                     fileio.File
+	Path string
+	// File is the WAL file. Nil means that no WAL file exists yet: the first [WAL.Commit] creates it with Create.
+	File fileio.File
+	// Create creates the missing WAL file. Nil means that the WAL cannot create one, as for a read-only handle.
+	Create                   func() (fileio.File, error)
 	FS                       fileio.FS // FS removes the WAL file in [WAL.Delete]. Nil uses [fileio.OSFS].
 	PageSize                 int64
 	SyncOnCommit             bool
@@ -46,6 +49,8 @@ func New(config Config) *WAL {
 	return &WAL{
 		path:                     config.Path,
 		file:                     config.File,
+		create:                   config.Create,
+		fileKnownEmpty:           config.File == nil,
 		fs:                       fs,
 		pageSize:                 config.PageSize,
 		syncOnCommit:             config.SyncOnCommit,

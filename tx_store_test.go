@@ -147,7 +147,8 @@ func TestLargeLeafDeleteWALFailure(t *testing.T) {
 				restore = func() { db.wal.SetSyncFileForTesting(nil) }
 			} else {
 				writable := db.wal.FileForTesting()
-				readOnly, err := os.Open(path + "-wal")
+				// The first commit of a handle creates the WAL file, so the file can be missing here.
+				readOnly, err := os.OpenFile(path+"-wal", os.O_RDONLY|os.O_CREATE, 0600)
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/Issaminu/kvlite/internal/btree"
 	"github.com/Issaminu/kvlite/internal/checksum"
+	"github.com/Issaminu/kvlite/internal/fileio"
 	"github.com/Issaminu/kvlite/internal/page"
 )
 
@@ -1695,4 +1697,51 @@ func TestReleasePagesDropsCommittedNodes(t *testing.T) {
 		t.Fatalf("a checkpointed node is still reachable: the WAL page list holds %d images", len(log.pending))
 	}
 	runtime.KeepAlive(log)
+}
+
+// TestCommitCreatesTheMissingFile checks the WAL of a handle that found no WAL file: the first Commit creates the file.
+// A create failure happens before the append starts, so it changes nothing, and a later Commit can still succeed.
+func TestCommitCreatesTheMissingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal")
+	injected := errors.New("injected create failure")
+	failCreate := true
+	creates := 0
+	log := New(Config{Path: path, PageSize: 4096, Create: func() (fileio.File, error) {
+		creates++
+		if failCreate {
+			return nil, injected
+		}
+		return os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	}})
+	defer log.Close()
+	if err := log.Truncate(); err != nil {
+		t.Fatalf("truncate without a file: %v", err)
+	}
+	if err := log.ForceSync(); err != nil {
+		t.Fatalf("sync without a file: %v", err)
+	}
+	if size, err := log.Size(); err != nil || size != 0 {
+		t.Fatalf("size without a file: %d, %v", size, err)
+	}
+	pages := testPages{}
+	if _, _, _, err := pages.commit(log, nil, nil, []byte("first")); !errors.Is(err, injected) || errors.Is(err, ErrWriteFailed) {
+		t.Fatalf("commit with a failed create: %v, want the create error without ErrWriteFailed", err)
+	}
+	if log.AppendFailure() != nil {
+		t.Fatal("a failed create stopped the WAL")
+	}
+	failCreate = false
+	if _, _, _, err := pages.commit(log, nil, nil, []byte("second")); err != nil {
+		t.Fatalf("commit after the create works again: %v", err)
+	}
+	if _, _, _, err := pages.commit(log, nil, nil, []byte("third")); err != nil {
+		t.Fatal(err)
+	}
+	if creates != 2 {
+		t.Fatalf("create calls: %d, want 2 (one failure, then one file for every later commit)", creates)
+	}
+	records, err := log.ReadRecords()
+	if err != nil || len(records) == 0 {
+		t.Fatalf("records in the created file: %d, %v", len(records), err)
+	}
 }

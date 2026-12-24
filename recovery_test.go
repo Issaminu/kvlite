@@ -130,9 +130,9 @@ func (file *walSyncCountFile) Sync() error {
 	return file.File.Sync()
 }
 
-// Close removes the WAL, so the Open of a cleanly closed database creates the WAL again.
-// That Open must create it with one call and must not sync it.
-func TestRecovery_CleanOpenCreatesWALWithOneCall(t *testing.T) {
+// Close removes the WAL, and the Open of a cleanly closed database does not create it again: the first commit does.
+// So a session without commits creates and removes no file.
+func TestRecovery_CleanOpenCreatesWALAtFirstCommit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, nil)
 	if err != nil {
@@ -148,11 +148,34 @@ func TestRecovery_CleanOpenCreatesWALWithOneCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fsys.opens != 1 || fsys.failedOpens != 0 || fsys.syncs != 0 {
-		t.Errorf("Open of a cleanly closed database: %d WAL opens, %d failed, %d WAL syncs; want 1, 0, 0", fsys.opens, fsys.failedOpens, fsys.syncs)
+	if fsys.opens != 1 || fsys.failedOpens != 1 || fsys.syncs != 0 {
+		t.Errorf("Open of a cleanly closed database: %d WAL opens, %d failed, %d WAL syncs; want 1, 1, 0", fsys.opens, fsys.failedOpens, fsys.syncs)
+	}
+	if _, err := os.Stat(path + "-wal"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Open created a WAL file: %v", err)
+	}
+	if err := db.Put(testBucketName, []byte("key"), []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	if fsys.opens != 2 || fsys.failedOpens != 1 || fsys.syncs == 0 {
+		t.Errorf("first commit: %d WAL opens, %d failed, %d WAL syncs; want 2, 1, and a sync", fsys.opens, fsys.failedOpens, fsys.syncs)
+	}
+	if _, err := os.Stat(path + "-wal"); err != nil {
+		t.Fatalf("the first commit did not create the WAL file: %v", err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(path + "-wal"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Close kept the WAL file: %v", err)
+	}
+	reopened, err := Open(path, 0600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if value, err := reopened.Get(testBucketName, []byte("key")); err != nil || string(value) != "value" {
+		t.Fatalf("value after reopen: %q, %v", value, err)
 	}
 }
 

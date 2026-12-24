@@ -293,7 +293,7 @@ For a database at `app.db`, KVLite can use two files:
 | `app.db`     | Stores metadata, page allocation data, and fixed-size B+ tree pages.         |
 | `app.db-wal` | Stores committed tree, allocation, and metadata changes until a checkpoint. |
 
-A writable open creates the log. A clean writable close removes it. An application or system failure can leave the log beside the main file.
+The first commit of a writable handle creates the log, so a session without commits creates no log. A clean writable close removes it. An application or system failure can leave the log beside the main file.
 
 `Open` checks WAL records in order. It stops at the first invalid record or transaction and recovers only earlier complete transactions. Unsupported file formats, invalid main-file data, and file I/O errors still return an error.
 

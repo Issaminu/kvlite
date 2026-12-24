@@ -643,9 +643,9 @@ func TestSimulatedDisk_CrashInRollbackKeepsTheFailedCommitLost(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// The commit writes the WAL header, syncs the WAL and the directory, and writes its records.
-		// When the record write fails, the fifth mutating call is the rollback truncate, and the crash stops the process in it.
-		fsys.ScheduleCrash(5)
+		// The commit creates the WAL file, writes the WAL header, syncs the WAL and the directory, and writes its records.
+		// When the record write fails, the sixth mutating call is the rollback truncate, and the crash stops the process in it.
+		fsys.ScheduleCrash(6)
 		fsys.SetFaults(true)
 		_ = db.Update(func(tx *Tx) error {
 			bucket, err := tx.Bucket(testBucketName)
