@@ -1,4 +1,4 @@
-package kvlite
+package engine
 
 import (
 	"bytes"
@@ -217,13 +217,13 @@ func TestSimulatedDisk_FailedRemapDropsStaleMapping(t *testing.T) {
 	}
 	defer db.Close()
 	simulatedPut(t, db, "key", "old")
-	if err := BlackoutCheckpoint(db); err != nil {
+	if err := db.BlackoutCheckpoint(); err != nil {
 		t.Fatal(err)
 	}
 	simulatedPut(t, db, "key", "new")
 	// The 2 Stat calls of the checkpoint itself succeed (the shrink check and the copy), so the checkpoint completes, and the Stat of the remap fails.
 	fsys.armed, fsys.skip = true, 2
-	if err := BlackoutCheckpoint(db); err == nil {
+	if err := db.BlackoutCheckpoint(); err == nil {
 		t.Fatal("the checkpoint did not report the failed remap")
 	}
 	if db.index.Len() != 0 {
@@ -309,7 +309,7 @@ func TestSimulatedDisk_NewWALGenerationCannotReviveOldRecords(t *testing.T) {
 		}
 		checkpoint := func() {
 			t.Helper()
-			if err := BlackoutCheckpoint(db); err != nil {
+			if err := db.BlackoutCheckpoint(); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -384,7 +384,7 @@ func TestSimulatedDisk_NewHandleCannotReviveOldRecords(t *testing.T) {
 			t.Fatal(err)
 		}
 		simulatedPut(t, db, "filler", "")
-		if err := BlackoutCheckpoint(db); err != nil {
+		if err := db.BlackoutCheckpoint(); err != nil {
 			t.Fatal(err)
 		}
 		simulatedPut(t, db, "key", "T1")
@@ -400,7 +400,7 @@ func TestSimulatedDisk_NewHandleCannotReviveOldRecords(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := BlackoutCheckpoint(db); err != nil {
+		if err := db.BlackoutCheckpoint(); err != nil {
 			t.Fatal(err)
 		}
 		// The process crashes after the unsynced truncate, so the next handle finds an empty WAL.
@@ -526,12 +526,12 @@ func TestSimulatedDisk_RecoveryStoresTheWALItReads(t *testing.T) {
 				t.Fatal(err)
 			}
 			simulatedPut(t, db, "base", "v0")
-			if err := BlackoutCheckpoint(db); err != nil {
+			if err := db.BlackoutCheckpoint(); err != nil {
 				t.Fatal(err)
 			}
 			simulatedPut(t, db, "key", strings.Repeat("v", 3*fsys.PageSize()))
 			fsys.SetFaults(true)
-			_ = BlackoutCheckpoint(db)
+			_ = db.BlackoutCheckpoint()
 			fsys.SetFaults(false)
 			if cache, durable, _ := fsys.FileData(simulatedPath + "-wal"); bytes.Equal(cache, durable) {
 				// The failed sync stored every WAL write.
@@ -551,14 +551,14 @@ func TestSimulatedDisk_RecoveryStoresTheWALItReads(t *testing.T) {
 					}
 					break
 				}
-				BlackoutAbandon(db)
+				db.BlackoutAbandon()
 			}
 			fsys.Restart(true)
 			db, err = open(simulatedPath, 0o600, &Options{Synchronous: SyncNormal}, fsys)
 			if err != nil {
 				t.Fatalf("seed %d, crash point %d: Open after a power failure in recovery: %v", seed, crashAt, err)
 			}
-			if err := BlackoutCheckPages(db); err != nil {
+			if err := db.BlackoutCheckPages(); err != nil {
 				t.Fatalf("seed %d, crash point %d: pages after a power failure in recovery: %v", seed, crashAt, err)
 			}
 			if value, err := db.Get(testBucketName, []byte("base")); err != nil || value == nil {
@@ -696,7 +696,7 @@ func TestSimulatedDisk_FailedWALSyncInCheckpointStopsTheHandle(t *testing.T) {
 	}
 	simulatedPut(t, db, "key", "value")
 	fsys.SetFaults(true)
-	err = BlackoutCheckpoint(db)
+	err = db.BlackoutCheckpoint()
 	fsys.SetFaults(false)
 	if err == nil {
 		t.Fatal("the checkpoint with a failed WAL sync succeeded")

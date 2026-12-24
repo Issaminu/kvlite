@@ -1,4 +1,4 @@
-package kvlite
+package engine
 
 // Some tests here are adapted from etcd-io/bbolt
 // (https://github.com/etcd-io/bbolt), MIT License, Copyright (c) 2013 Ben Johnson.
