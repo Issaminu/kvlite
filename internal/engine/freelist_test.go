@@ -94,6 +94,7 @@ func (db *DB) validatePageOwnershipWith(readNode func(page.ID) (*btree.MutableNo
 }
 
 func TestReadAllocationBitmapReadsNewDatabase(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
@@ -114,6 +115,7 @@ func TestReadAllocationBitmapReadsNewDatabase(t *testing.T) {
 }
 
 func TestReadAllocationBitmapReadsOnlySegmentPages(t *testing.T) {
+	t.Parallel()
 	const pageSize = int64(4096)
 	file, err := os.Create(filepath.Join(t.TempDir(), "database"))
 	if err != nil {
@@ -158,6 +160,7 @@ func TestReadAllocationBitmapReadsOnlySegmentPages(t *testing.T) {
 }
 
 func TestReadAllocationBitmapRejectsMissingTail(t *testing.T) {
+	t.Parallel()
 	file, err := os.Create(filepath.Join(t.TempDir(), "database"))
 	if err != nil {
 		t.Fatal(err)
@@ -172,6 +175,7 @@ func TestReadAllocationBitmapRejectsMissingTail(t *testing.T) {
 }
 
 func TestReadAllocationBitmapAcceptsCommittedWALTail(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNormal})
 	if err != nil {
@@ -200,6 +204,7 @@ func TestReadAllocationBitmapAcceptsCommittedWALTail(t *testing.T) {
 }
 
 func TestAllocationBitmapSurvivesPutAndReopen(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name string
 		mode Sync
@@ -239,6 +244,7 @@ func TestAllocationBitmapSurvivesPutAndReopen(t *testing.T) {
 }
 
 func TestAllocationBitmapUsesCommittedWALOnReadOnlyOpen(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNormal})
 	if err != nil {
@@ -274,6 +280,7 @@ func TestAllocationBitmapUsesCommittedWALOnReadOnlyOpen(t *testing.T) {
 }
 
 func TestOpenRejectsDamagedWALAllocationBeforeCheckpoint(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
@@ -313,6 +320,7 @@ func TestOpenRejectsDamagedWALAllocationBeforeCheckpoint(t *testing.T) {
 }
 
 func TestDeleteReusesRetiredPageAfterReopen(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name string
 		mode Sync
@@ -455,6 +463,7 @@ func TestDeleteReusesRetiredPageAfterReopen(t *testing.T) {
 }
 
 func TestDeleteAPIContracts(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
@@ -545,6 +554,7 @@ func TestDeleteAPIContracts(t *testing.T) {
 }
 
 func TestAllocationStatsCountCommittedDeleteAndReuse(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(filepath.Join(t.TempDir(), "database"))
 	if err != nil {
 		t.Fatal(err)
@@ -621,6 +631,7 @@ func TestAllocationStatsCountCommittedDeleteAndReuse(t *testing.T) {
 }
 
 func TestDeleteRemovesRetiredTreePagesFromWAL(t *testing.T) {
+	t.Parallel()
 	for _, checkpointBeforeDelete := range []bool{true, false} {
 		name := "older WAL pages"
 		if checkpointBeforeDelete {
@@ -685,6 +696,7 @@ func TestDeleteRemovesRetiredTreePagesFromWAL(t *testing.T) {
 }
 
 func TestCheckRejectsReachablePageMarkedFree(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -748,6 +760,7 @@ func TestCheckRejectsReachablePageMarkedFree(t *testing.T) {
 }
 
 func TestCheckRejectsAllocatedPageWithoutOwner(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(filepath.Join(t.TempDir(), "database"))
 	if err != nil {
 		t.Fatal(err)
@@ -794,6 +807,7 @@ func TestCheckRejectsAllocatedPageWithoutOwner(t *testing.T) {
 }
 
 func TestAllocationReopensAndReusesPageFromSecondSegment(t *testing.T) {
+	t.Parallel()
 	const pageSize int64 = 4096
 	path := filepath.Join(t.TempDir(), "database")
 	bitmap := freelist.NewBitmap(pageSize)
@@ -886,6 +900,7 @@ func TestAllocationReopensAndReusesPageFromSecondSegment(t *testing.T) {
 }
 
 func TestDeleteWALFailureKeepsTreeAndAllocationState(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncFull})
 	if err != nil {
@@ -943,6 +958,7 @@ func TestDeleteWALFailureKeepsTreeAndAllocationState(t *testing.T) {
 }
 
 func TestOpenRejectsCorruptAllocationSegment(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNormal})
 	if err != nil {
@@ -977,6 +993,7 @@ func TestOpenRejectsCorruptAllocationSegment(t *testing.T) {
 }
 
 func TestOpenRejectsLastPageBeyondFileAndWAL(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
@@ -1015,6 +1032,7 @@ func TestOpenRejectsLastPageBeyondFileAndWAL(t *testing.T) {
 }
 
 func TestBucketDeleteIsVisibleInsideTransactionAndAfterCommit(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(filepath.Join(t.TempDir(), "database"))
 	if err != nil {
 		t.Fatal(err)
@@ -1044,6 +1062,7 @@ func TestBucketDeleteIsVisibleInsideTransactionAndAfterCommit(t *testing.T) {
 }
 
 func TestNativeUnchangedSpansStillFinalizeRetirement(t *testing.T) {
+	t.Parallel()
 	db := OpenMemory()
 	defer db.Close()
 	var retired page.ID
@@ -1091,6 +1110,7 @@ func TestNativeUnchangedSpansStillFinalizeRetirement(t *testing.T) {
 }
 
 func TestNativeNodeSpanRepairsNestedRootAndKeepsRollbackPrivate(t *testing.T) {
+	t.Parallel()
 	db := OpenMemory()
 	defer db.Close()
 	var oldHead page.ID
@@ -1184,6 +1204,7 @@ func TestNativeNodeSpanRepairsNestedRootAndKeepsRollbackPrivate(t *testing.T) {
 }
 
 func TestNativeNodeSpanMovesCatalogRoot(t *testing.T) {
+	t.Parallel()
 	db := OpenMemory()
 	defer db.Close()
 	oldRoot := memoryNode(db, db.committedMeta().Root())
@@ -1206,6 +1227,7 @@ func TestNativeNodeSpanMovesCatalogRoot(t *testing.T) {
 }
 
 func TestNativeNodeSpanBatchParentsStayPrivate(t *testing.T) {
+	t.Parallel()
 	db := OpenMemory()
 	defer db.Close()
 	if err := db.Update(func(tx *Tx) error {
@@ -1267,6 +1289,7 @@ func TestNativeNodeSpanBatchParentsStayPrivate(t *testing.T) {
 }
 
 func TestNativeNodeSpanRepairsUnchangedBranch(t *testing.T) {
+	t.Parallel()
 	db := OpenMemory()
 	defer db.Close()
 	if err := db.Update(func(tx *Tx) error {
@@ -1325,6 +1348,7 @@ func TestNativeNodeSpanRepairsUnchangedBranch(t *testing.T) {
 }
 
 func TestNativeNodeSpanGrowsAndShrinksInPlace(t *testing.T) {
+	t.Parallel()
 	db := OpenMemory()
 	defer db.Close()
 	name, key := []byte("data"), []byte("key")
@@ -1395,6 +1419,7 @@ func TestNativeNodeSpanGrowsAndShrinksInPlace(t *testing.T) {
 }
 
 func TestNativeNodeSpanBatchParentChanges(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"split", "split-large-keys", "root-collapse", "split-then-delete"} {
 		t.Run(name, func(t *testing.T) {
 			db := OpenMemory()
@@ -1509,6 +1534,7 @@ func TestNativeNodeSpanBatchParentChanges(t *testing.T) {
 }
 
 func TestNativeNodeSpanBatchCatalogRootCollapse(t *testing.T) {
+	t.Parallel()
 	db := OpenMemory()
 	defer db.Close()
 	key := func(number, size int) []byte {

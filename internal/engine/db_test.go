@@ -40,6 +40,7 @@ var testBucketName = []byte("test-data")
 var errDiscardTx = errors.New("discard transaction")
 
 func TestWriteTxMetadataStaysPrivateOnChange(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNone, SyncNormal, SyncFull} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: mode})
@@ -95,6 +96,7 @@ func TestWriteTxMetadataStaysPrivateOnChange(t *testing.T) {
 }
 
 func TestContinuedMainFileReads(t *testing.T) {
+	t.Parallel()
 	for _, testCase := range []struct {
 		mapped, fromWAL bool
 	}{{true, false}, {false, false}, {true, true}, {false, true}} {
@@ -199,6 +201,7 @@ func TestContinuedMainFileReads(t *testing.T) {
 }
 
 func TestContinuedMainFileReadsRejectDamagedPage(t *testing.T) {
+	t.Parallel()
 	path, bucketName, entries, continuationID := writeContinuedReadDatabase(t, true)
 	file, err := os.OpenFile(path, os.O_RDWR, 0600)
 	if err != nil {
@@ -327,6 +330,7 @@ func writeContinuedReadDatabase(t *testing.T, checksums bool) (string, []byte, [
 }
 
 func TestMakeWALCommitData_DoesNotCalculateDatabasePageChecksum(t *testing.T) {
+	t.Parallel()
 	meta := page.NewMeta(4096)
 	node := btree.NewLeafNode(meta.Root())
 	if err := node.InsertEntry(btree.NewEntry(0, []byte("key"), []byte("value"))); err != nil {
@@ -346,6 +350,7 @@ func TestMakeWALCommitData_DoesNotCalculateDatabasePageChecksum(t *testing.T) {
 }
 
 func TestMakeWALCommitData_EncodesChangedMetadata(t *testing.T) {
+	t.Parallel()
 	meta := page.NewMeta(4096)
 	nodes, encodedMeta := makeWALCommitData(nil, nil, meta, true, meta.PageSize())
 	if len(nodes) != 0 || len(encodedMeta) == 0 {
@@ -365,6 +370,7 @@ func TestMakeWALCommitData_EncodesChangedMetadata(t *testing.T) {
 }
 
 func TestWriteTx_PreservesOriginalNodeAcrossWriteBatchCallbacks(t *testing.T) {
+	t.Parallel()
 	meta := page.NewMeta(4096)
 	root := btree.NewLeafNode(meta.Root())
 	db := newTestMemoryDB(meta, root)
@@ -399,6 +405,7 @@ func TestWriteTx_PreservesOriginalNodeAcrossWriteBatchCallbacks(t *testing.T) {
 }
 
 func TestOpen_RecoversBytePatch(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -469,9 +476,13 @@ func TestOpen_RecoversBytePatch(t *testing.T) {
 	}
 }
 
+// tempfileCount makes each tempfile path unique in this process.
+var tempfileCount atomic.Uint64
+
 // tempfile returns a temporary file path for a database.
+// Parallel tests can read the same clock value, so the counter keeps their paths different.
 func tempfile() string {
-	return filepath.Join(os.TempDir(), fmt.Sprintf("kvlite-%d.db", time.Now().UnixNano()))
+	return filepath.Join(os.TempDir(), fmt.Sprintf("kvlite-%d-%d.db", time.Now().UnixNano(), tempfileCount.Add(1)))
 }
 
 // openDB opens a test database in SyncNormal mode with the default checksum policy.
@@ -711,6 +722,7 @@ func TestBucketGet_ReadOnlyBranchDoesNotAllocate(t *testing.T) {
 }
 
 func TestTxBucketKeepsMultipleTopLevelHandlesStable(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -767,6 +779,7 @@ func TestViewOneBucketLookupUsesAtMostThreeAllocations(t *testing.T) {
 // TestBucketPut_ReusesTransactionOwnedRoot catches a write path that copies an
 // already private leaf again for each Put in the same transaction.
 func TestBucketPut_ReusesTransactionOwnedRoot(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -802,6 +815,7 @@ func TestBucketPut_ReusesTransactionOwnedRoot(t *testing.T) {
 // TestBucketPut_RootSplitUpdatesCatalog catches a bucket root split that does
 // not record the replacement root page in the catalog.
 func TestBucketPut_RootSplitUpdatesCatalog(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -881,6 +895,7 @@ func (file *failMainPageReadFile) ReadAt(p []byte, offset int64) (int, error) {
 // A write transaction keeps no node that it reads, so the new bucket root goes into the catalog through a new catalog read.
 // Blackout found that an I/O error in that read made KVLite panic.
 func TestBucketPut_RootSplitReturnsCatalogReadError(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	fsys := &failMainPageReadFS{name: path}
 	// SyncNormal runs the callback on this goroutine, so a panic fails this test directly.
@@ -920,6 +935,7 @@ func TestBucketPut_RootSplitReturnsCatalogReadError(t *testing.T) {
 // The callback ignores the error and returns nil, so Update must refuse to commit the half-changed tree.
 // LMDB marks such a transaction with MDB_TXN_ERROR, and PostgreSQL aborts it, in the same way.
 func TestUpdate_FailedWriteStopsTheTransaction(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []struct {
 		name string
 		sync Sync
@@ -975,6 +991,7 @@ func TestUpdate_FailedWriteStopsTheTransaction(t *testing.T) {
 }
 
 func TestBucketPut_RejectedEntryLeavesTransactionUsable(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
@@ -1018,6 +1035,7 @@ func TestBucketPut_RejectedEntryLeavesTransactionUsable(t *testing.T) {
 
 // TestPut_Overwrite_BoundedGrowth checks that repeated writes to one key do not grow the main file without a bound.
 func TestPut_Overwrite_BoundedGrowth(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -1047,6 +1065,7 @@ func TestPut_Overwrite_BoundedGrowth(t *testing.T) {
 // TestPutGet_Stress checks reads after keys arrive in reverse order and some values change.
 // It checks all values again after reopen.
 func TestPutGet_Stress(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -1099,6 +1118,7 @@ func TestPutGet_Stress(t *testing.T) {
 
 // TestFile_SinglePage checks the fixed page layout for a small bucket.
 func TestFile_SinglePage(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -1125,6 +1145,7 @@ func TestFile_SinglePage(t *testing.T) {
 
 // TestSplit_TreeGrows checks that a full root leaf becomes a branch with readable children.
 func TestSplit_TreeGrows(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -1153,6 +1174,7 @@ func TestSplit_TreeGrows(t *testing.T) {
 // TestSplit_SurvivesReopen: after splits, close + reopen must locate the (now
 // multi-node) root and descend to read every key back.
 func TestSplit_SurvivesReopen(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -1211,6 +1233,7 @@ func walkNodes(t *testing.T, db *DB, root *btree.MutableNode, visit func(n *btre
 
 // TestSplit_RootBecomesBranch checks both sides of a root leaf split.
 func TestSplit_RootBecomesBranch(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -1249,6 +1272,7 @@ func TestSplit_RootBecomesBranch(t *testing.T) {
 
 // TestSplit_EveryNodeFitsInOnePage checks that each reachable node fits in one page.
 func TestSplit_EveryNodeFitsInOnePage(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -1279,6 +1303,7 @@ func TestSplit_EveryNodeFitsInOnePage(t *testing.T) {
 // root. Proven by reaching >= 3 reachable leaves (walk reads each by pgid) and by
 // every key still being readable in-session.
 func TestSplit_PropagatesToParent(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -1320,6 +1345,7 @@ func TestSplit_PropagatesToParent(t *testing.T) {
 // TestSplit_Cascades: force the tree to depth 3 — enough leaves that the ROOT BRANCH itself overflows a page and must split, minting a new root above two BRANCH children.
 // This is the first test that exercises a BRANCH split (not just a leaf split). Large, same-size keys bloat the separators so the root branch fills fast.
 func TestSplit_Cascades(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -1386,6 +1412,7 @@ func TestSplit_Cascades(t *testing.T) {
 // TestWAL_WrittenThenCheckpointed: the plumbing. During operation the WAL exists and is
 // non-empty; a clean Close checkpoints it away → single file at rest, data intact.
 func TestWAL_WrittenThenCheckpointed(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	wal := path + "-wal"
 	defer os.RemoveAll(path)
@@ -1424,6 +1451,7 @@ func TestWAL_WrittenThenCheckpointed(t *testing.T) {
 }
 
 func TestCheckpoint_TruncateFailureKeepsCommittedWAL(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -1512,6 +1540,7 @@ func (file *appliedTruncateFailureFile) Truncate(size int64) error {
 // A process crash must keep a commit after a checkpoint whose WAL truncate failed but changed the size.
 // Blackout found this: the commit went to the old WAL offset without a header, and recovery found no WAL.
 func TestCheckpoint_WALTruncateFailureKeepsLaterCommits(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	truncateErr := errors.New("truncate failed")
 	// The checkpoint of the new database in Open must not fail.
@@ -1571,6 +1600,7 @@ func TestCheckpoint_WALTruncateFailureKeepsLaterCommits(t *testing.T) {
 // opening the DB REPLAYS the WAL to recover the committed data. (We capture the file
 // bytes directly, so this exercises the recovery *logic* independent of fsync.)
 func TestWAL_RecoversAfterCrash(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	wal := path + "-wal"
 	defer os.RemoveAll(path)
@@ -1632,6 +1662,7 @@ func TestWAL_RecoversAfterCrash(t *testing.T) {
 // in-memory meta must reflect it afterward. Otherwise recovery rebuilds the tree but the
 // root pointer still aims at the old (now-leaf) page.
 func TestWAL_RecoversAfterSplitCrash(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	wal := path + "-wal"
 	defer os.RemoveAll(path)
@@ -1713,6 +1744,7 @@ func TestWAL_RecoversAfterSplitCrash(t *testing.T) {
 // post-T1 state — "a" present, "b" absent — and Open must SUCCEED (a torn tail is
 // normal recovery, not an error).
 func TestWAL_TornTransaction_DiscardedAtomically(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	wal := path + "-wal"
 	defer os.RemoveAll(path)
@@ -1813,6 +1845,7 @@ func TestWAL_TornTransaction_DiscardedAtomically(t *testing.T) {
 // WAL — so the WAL at rest stays near the threshold instead of growing with the
 // data. Every key must be readable before the close and after a reopen.
 func TestCheckpoint_BoundsWALAndPreservesData(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	wal := path + "-wal"
 	defer os.RemoveAll(path)
@@ -1876,6 +1909,7 @@ func TestCheckpoint_BoundsWALAndPreservesData(t *testing.T) {
 // TestCommitDefersMainWriteUntilCheckpoint checks that a commit below the checkpoint threshold leaves the main file unchanged.
 // Reads use the committed WAL data. Close moves that data to the main file.
 func TestCommitDefersMainWriteUntilCheckpoint(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -1934,6 +1968,7 @@ func TestCommitDefersMainWriteUntilCheckpoint(t *testing.T) {
 // TestRecoveryAppliesWALOverCheckpointedMainFile checks recovery when the main file has older committed data.
 // Keys 0 to 9 have newer values in the WAL. Keys 10 to 99 exist only in the main file. Keys 100 to 149 exist only in the WAL.
 func TestRecoveryAppliesWALOverCheckpointedMainFile(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	wal := path + "-wal"
 	defer os.RemoveAll(path)
@@ -2038,6 +2073,7 @@ func TestRecoveryAppliesWALOverCheckpointedMainFile(t *testing.T) {
 
 // TestPutGet: a value can be written and read back within one session.
 func TestPutGet(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -2061,6 +2097,7 @@ func TestPutGet(t *testing.T) {
 
 // TestPutGet_Persists checks that a value survives Close and reopen.
 func TestPutGet_Persists(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -2092,6 +2129,7 @@ func TestPutGet_Persists(t *testing.T) {
 
 // TestPut_Overwrite: writing the same key twice keeps the latest value.
 func TestPut_Overwrite(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -2118,6 +2156,7 @@ func TestPut_Overwrite(t *testing.T) {
 
 // TestGet_Missing: reading a key that was never written returns an error.
 func TestGet_Missing(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -2133,6 +2172,7 @@ func TestGet_Missing(t *testing.T) {
 }
 
 func TestGet_WALValueIsOwnedByCaller(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{
 		Synchronous:              SyncNormal,
@@ -2220,6 +2260,7 @@ func TestGet_ValueUsesSingleBuffer(t *testing.T) {
 
 // TestPutGet_MultipleKeys: several keys coexist and all survive a reopen.
 func TestPutGet_MultipleKeys(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -2261,6 +2302,7 @@ func TestPutGet_MultipleKeys(t *testing.T) {
 
 // TestOpen ensures that a database can be created and opened without error.
 func TestOpen(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -2282,6 +2324,7 @@ func TestOpen(t *testing.T) {
 
 // TestOpen_ErrPathRequired checks the error from an empty path.
 func TestOpen_ErrPathRequired(t *testing.T) {
+	t.Parallel()
 	_, err := Open("", 0600, nil)
 	if !errors.Is(err, ErrPathRequired) {
 		t.Fatalf("Open with an empty path: got %v, want ErrPathRequired", err)
@@ -2290,6 +2333,7 @@ func TestOpen_ErrPathRequired(t *testing.T) {
 
 // TestOpen_ErrNotExists ensures that opening in a non-existent directory errors.
 func TestOpen_ErrNotExists(t *testing.T) {
+	t.Parallel()
 	_, err := Open(filepath.Join(tempfile(), "bad-path"), 0600, nil)
 	if err == nil {
 		t.Fatal("expected error")
@@ -2298,6 +2342,7 @@ func TestOpen_ErrNotExists(t *testing.T) {
 
 // TestOpen_Reopen ensures a created database can be closed and reopened.
 func TestOpen_Reopen(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -2322,6 +2367,7 @@ func TestOpen_Reopen(t *testing.T) {
 }
 
 func TestDefaultOptions(t *testing.T) {
+	t.Parallel()
 	const osPageSize = 4096
 	options := defaultOptions(osPageSize)
 	if options.ReadOnly {
@@ -2336,6 +2382,7 @@ func TestDefaultOptions(t *testing.T) {
 }
 
 func TestOpen_NewDatabaseUsesOperatingSystemPageSize(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -2380,6 +2427,7 @@ func TestOpen_NewDatabaseUsesOperatingSystemPageSize(t *testing.T) {
 }
 
 func TestOpen_ExistingDatabaseUsesStoredPageSize(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	storedPageSize := int64(os.Getpagesize()) * 2
 	writeEmptyDatabaseWithPageSize(t, path, storedPageSize)
@@ -2395,6 +2443,7 @@ func TestOpen_ExistingDatabaseUsesStoredPageSize(t *testing.T) {
 }
 
 func TestOpen_InvalidSynchronousModeDoesNotCreateDatabase(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -2412,6 +2461,7 @@ func TestOpen_InvalidSynchronousModeDoesNotCreateDatabase(t *testing.T) {
 }
 
 func TestOpen_UsesModeForDatabaseAndWAL(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -2435,6 +2485,7 @@ func TestOpen_UsesModeForDatabaseAndWAL(t *testing.T) {
 }
 
 func TestOpen_NilOptionsCreatesWritableDatabase(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -2452,6 +2503,7 @@ func TestOpen_NilOptionsCreatesWritableDatabase(t *testing.T) {
 }
 
 func TestOpen_SyncsParentDirectoryAtFirstWALSync(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name     string
 		options  *Options
@@ -2534,6 +2586,7 @@ func TestOpen_SyncsParentDirectoryAtFirstWALSync(t *testing.T) {
 }
 
 func TestOpen_DirectorySyncFailure(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, nil)
 	if err != nil {
@@ -2606,6 +2659,7 @@ func (file *failFirstStatFile) Stat() (os.FileInfo, error) {
 // Open must fail, not write a new database over the old one.
 // Blackout found this: Open read the failure as an empty file.
 func TestOpen_StatFailureDoesNotReinitializeDatabase(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -2670,6 +2724,7 @@ func (file *failFirstMetaReadFile) ReadAt(p []byte, offset int64) (int, error) {
 // A failed read says nothing about a metadata page, so Open must fail and let the caller try again.
 // Blackout found this: Open took an I/O error on page 0 for a damaged copy, looked for page 1 at the operating-system page size, and gave the WAL a wrong page size.
 func TestOpen_MetadataReadFailureFailsOpen(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -2690,6 +2745,7 @@ func TestOpen_MetadataReadFailureFailsOpen(t *testing.T) {
 }
 
 func TestOpen_RelaxedSyncModesDoNotSyncEachCommit(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		mode Sync
@@ -2730,6 +2786,7 @@ func TestOpen_RelaxedSyncModesDoNotSyncEachCommit(t *testing.T) {
 }
 
 func TestOpen_CheckpointThresholdOptionTriggersCheckpoint(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -2766,6 +2823,7 @@ func TestOpen_CheckpointThresholdOptionTriggersCheckpoint(t *testing.T) {
 // An automatic checkpoint syncs its WAL truncate, so the first commit of the next WAL generation need not sync its header.
 // SyncFull checkpoints in the write batcher, and SyncNormal checkpoints in Update.
 func TestIdenticalPutAfterSyncNoneCloseIsDurable(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncFull, SyncNormal} {
 		t.Run(map[Sync]string{SyncFull: "full", SyncNormal: "normal"}[mode], func(t *testing.T) {
 			fsys := newDiskFS(1, disk.Config{KeepChange: disk.Ratio{Num: 0, Den: 1}})
@@ -2812,6 +2870,7 @@ func TestIdenticalPutAfterSyncNoneCloseIsDurable(t *testing.T) {
 }
 
 func TestIdenticalPutCommitDependsOnSyncMode(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncFull, SyncNormal, SyncNone} {
 		t.Run(map[Sync]string{SyncFull: "full", SyncNormal: "normal", SyncNone: "none"}[mode], func(t *testing.T) {
 			fsys := newDiskFS(1, disk.Config{})
@@ -2871,6 +2930,7 @@ func (file *mainSyncCountFile) Sync() error {
 
 // The WAL holds every commit after the last Sync, so a Sync syncs the main file only after a checkpoint wrote it, and the directory only after a new file name.
 func TestSync_SyncsTheMainFileAndDirectoryOnlyAfterAChange(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	directorySyncs := 0
 	fsys := &mainSyncCountFS{OSFS: fileio.OSFS{SyncDirectory: func(dir *os.File) error {
@@ -2907,6 +2967,7 @@ func TestSync_SyncsTheMainFileAndDirectoryOnlyAfterAChange(t *testing.T) {
 }
 
 func TestUpdate_AutomaticCheckpointSyncsTheWALTruncate(t *testing.T) {
+	t.Parallel()
 	for name, mode := range map[string]Sync{"full": SyncFull, "normal": SyncNormal} {
 		t.Run(name, func(t *testing.T) {
 			db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, &Options{Synchronous: mode, CheckpointThresholdBytes: 1})
@@ -2931,6 +2992,7 @@ func TestUpdate_AutomaticCheckpointSyncsTheWALTruncate(t *testing.T) {
 
 // TestDB_Path ensures Path returns the database's file path.
 func TestDB_Path(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -2946,6 +3008,7 @@ func TestDB_Path(t *testing.T) {
 }
 
 func TestOpen_RecoversWALThroughSymlink(t *testing.T) {
+	t.Parallel()
 	for _, writeThroughLink := range []bool{false, true} {
 		for _, readOnly := range []bool{false, true} {
 			t.Run(fmt.Sprintf("write-link=%t/read-only=%t", writeThroughLink, readOnly), func(t *testing.T) {
@@ -3096,6 +3159,7 @@ func TestDB_CloseAfterWorkingDirectoryChange(t *testing.T) {
 
 // TestOpen_ErrInvalid checks that opening a non-KVLite file returns ErrInvalid.
 func TestOpen_ErrInvalid(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -3117,6 +3181,7 @@ func TestOpen_ErrInvalid(t *testing.T) {
 
 // TestOpen_FileTooSmall checks that a file too small for metadata cannot open.
 func TestOpen_FileTooSmall(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -3130,6 +3195,7 @@ func TestOpen_FileTooSmall(t *testing.T) {
 
 // TestOpen_ErrVersionMismatch checks that two unsupported metadata versions fail.
 func TestOpen_ErrVersionMismatch(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -3161,6 +3227,7 @@ func TestOpen_ErrVersionMismatch(t *testing.T) {
 
 // TestOpen_ErrChecksum checks that corruption in both metadata copies fails.
 func TestOpen_ErrChecksum(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 
@@ -3213,6 +3280,7 @@ func readMetaCopy(t *testing.T, path string, pageSize int64, pageID page.ID) *pa
 }
 
 func TestCheckpoint_PersistsCurrentMetadataToBothCopies(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -3240,6 +3308,7 @@ func TestCheckpoint_PersistsCurrentMetadataToBothCopies(t *testing.T) {
 }
 
 func TestOpen_RecoversFromCorruptMetadataPage1(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -3284,6 +3353,7 @@ func TestOpen_RecoversFromCorruptMetadataPage1(t *testing.T) {
 }
 
 func TestOpen_SelectsValidMetadataWithHighestGeneration(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -3320,6 +3390,7 @@ func TestOpen_SelectsValidMetadataWithHighestGeneration(t *testing.T) {
 }
 
 func TestOpen_RejectsDifferentMetadataAtSameGeneration(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -3355,6 +3426,7 @@ func TestOpen_RejectsDifferentMetadataAtSameGeneration(t *testing.T) {
 }
 
 func TestOpen_ErrChecksumForCorruptedBTreePage(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -3400,6 +3472,7 @@ func TestOpen_ErrChecksumForCorruptedBTreePage(t *testing.T) {
 // TestOpen_ReadPageSize_FromMeta1 checks that a valid second metadata page can
 // recover the stored page size when the first metadata page is corrupt.
 func TestOpen_ReadPageSize_FromMeta1(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	pageSize := int64(os.Getpagesize())
 
@@ -3447,6 +3520,7 @@ func TestOpen_ReadPageSize_FromMeta1(t *testing.T) {
 }
 
 func TestPageOwnershipValidOnNewAndReopenedDatabase(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -3476,6 +3550,7 @@ func TestPageOwnershipValidOnNewAndReopenedDatabase(t *testing.T) {
 // mutate the files (no main-file write, no WAL created or deleted).
 // (Concurrent read-only openers need file locking — deferred, see TestOpen_MultipleGoroutines.)
 func TestDB_Open_ReadOnly(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	wal := path + "-wal"
 	defer os.RemoveAll(path)
@@ -3534,6 +3609,7 @@ func TestDB_Open_ReadOnly(t *testing.T) {
 // TestDB_Open_ReadOnly_NoCreate: a read-only open of a missing path must error and
 // must not create the file.
 func TestDB_Open_ReadOnly_NoCreate(t *testing.T) {
+	t.Parallel()
 	path := tempfile() // does not exist yet
 	defer os.RemoveAll(path)
 
@@ -3547,6 +3623,7 @@ func TestDB_Open_ReadOnly_NoCreate(t *testing.T) {
 }
 
 func TestOpen_EnforcesProcessLockModes(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -3608,6 +3685,7 @@ func TestOpen_EnforcesProcessLockModes(t *testing.T) {
 }
 
 func TestOpen_DefaultWaitsForProcessLock(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -3654,6 +3732,7 @@ func TestOpen_DefaultWaitsForProcessLock(t *testing.T) {
 }
 
 func TestOpen_ProcessLockTimeout(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -3681,6 +3760,7 @@ func TestOpen_ProcessLockTimeout(t *testing.T) {
 }
 
 func TestOpen_RejectsNegativeLockTimeout(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -3696,6 +3776,7 @@ func TestOpen_RejectsNegativeLockTimeout(t *testing.T) {
 
 // TestOpen_MetaInitWriteError: write errors during meta init must surface from Open.
 func TestOpen_MetaInitWriteError(t *testing.T) {
+	t.Parallel()
 	t.Skip("deferred (fault injection)")
 }
 
@@ -3869,6 +3950,7 @@ func BenchmarkGet_ReusedBucket(b *testing.B) {
 // -----------------------------------------------------------------------------
 
 func TestUpdate_DoesNotStageWALBeforeCallbackReturns(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -3896,6 +3978,7 @@ func TestUpdate_DoesNotStageWALBeforeCallbackReturns(t *testing.T) {
 }
 
 func TestUpdate_OverwriteDoesNotCommitUnchangedMetadata(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -3926,6 +4009,7 @@ func TestUpdate_OverwriteDoesNotCommitUnchangedMetadata(t *testing.T) {
 // TestOpen_RejectsDamagedCatalogRoot checks that Open reads the complete catalog root.
 // A damaged entry makes Open fail, and not a later transaction.
 func TestOpen_RejectsDamagedCatalogRoot(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -3954,6 +4038,7 @@ func TestOpen_RejectsDamagedCatalogRoot(t *testing.T) {
 }
 
 func TestReadNode_DoesNotChangeMainFileOffset(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -3981,6 +4066,7 @@ func TestReadNode_DoesNotChangeMainFileOffset(t *testing.T) {
 }
 
 func TestReadValidMainMeta_DoesNotChangeMainFileOffset(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -4005,6 +4091,7 @@ func TestReadValidMainMeta_DoesNotChangeMainFileOffset(t *testing.T) {
 }
 
 func TestCheckpoint_DoesNotChangeMainFileOffset(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -4034,6 +4121,7 @@ func TestCheckpoint_DoesNotChangeMainFileOffset(t *testing.T) {
 // TestTx_UpdateCommitsAtomically checks that one Update commits all bucket
 // writes together and makes them visible inside the same transaction.
 func TestTx_UpdateCommitsAtomically(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -4081,6 +4169,7 @@ func TestTx_UpdateCommitsAtomically(t *testing.T) {
 // SAME open handle (no reopen), so it also catches the in-memory-rollback trap:
 // discarding the WAL buffer is not enough if a committed node was mutated in place.
 func TestTx_UpdateRollsBackOnError(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -4128,6 +4217,7 @@ func TestTx_UpdateRollsBackOnError(t *testing.T) {
 }
 
 func TestTx_UpdateRollsBackOnPanic(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -4169,6 +4259,7 @@ func TestTx_UpdateRollsBackOnPanic(t *testing.T) {
 // TestTx_ViewIsReadOnly: a write attempted inside db.View fails with ErrTxNotWritable
 // and mutates nothing.
 func TestTx_ViewIsReadOnly(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -4201,6 +4292,7 @@ func TestTx_ViewIsReadOnly(t *testing.T) {
 }
 
 func TestTx_GetAfterViewReturnsTxClosed(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -4236,6 +4328,7 @@ func TestTx_GetAfterViewReturnsTxClosed(t *testing.T) {
 }
 
 func TestBucketReadsAfterViewStopAtClosedTransaction(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -4291,6 +4384,7 @@ func TestBucketReadsAfterViewStopAtClosedTransaction(t *testing.T) {
 // TestTx_ViewCannotCreateBucket checks that a read-only transaction cannot add a bucket.
 // It also checks that a later write cannot commit a bucket from the rejected call.
 func TestTx_ViewCannotCreateBucket(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -4327,6 +4421,7 @@ func TestTx_ViewCannotCreateBucket(t *testing.T) {
 }
 
 func TestBucketPutAfterUpdateReturnsTxClosed(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -4368,6 +4463,7 @@ func TestBucketPutAfterUpdateReturnsTxClosed(t *testing.T) {
 }
 
 func TestTreePutEntry_DoesNotPublishPrivateRoot(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -4424,6 +4520,7 @@ func TestTreePutEntry_DoesNotPublishPrivateRoot(t *testing.T) {
 // TestBucketPutErrorLeavesDataIntact verifies that a rejected bucket write does
 // not damage data committed before it.
 func TestBucketPutErrorLeavesDataIntact(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -4453,6 +4550,7 @@ func TestBucketPutErrorLeavesDataIntact(t *testing.T) {
 }
 
 func TestEmptyKeysReturnErrKeyRequired(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -4493,6 +4591,7 @@ func TestEmptyKeysReturnErrKeyRequired(t *testing.T) {
 }
 
 func TestCreateBucketRequiresName(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -4529,6 +4628,7 @@ func TestCreateBucketRequiresName(t *testing.T) {
 }
 
 func TestNestedBucketLookupContracts(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -4571,6 +4671,7 @@ func TestNestedBucketLookupContracts(t *testing.T) {
 }
 
 func TestBucketGetReturnsLookupErrors(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -4607,6 +4708,7 @@ func TestBucketGetReturnsLookupErrors(t *testing.T) {
 }
 
 func TestDeleteBucketVisitsMappedDescendants(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
@@ -4654,6 +4756,7 @@ func TestDeleteBucketVisitsMappedDescendants(t *testing.T) {
 }
 
 func TestDeleteBucketTopLevelInvalidatesOldHandles(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
@@ -4715,6 +4818,7 @@ func TestDeleteBucketTopLevelInvalidatesOldHandles(t *testing.T) {
 }
 
 func TestDeleteBucketNestedReclaimsPagesAndRollsBack(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone, CheckpointThresholdBytes: 1 << 30})
 	if err != nil {
@@ -4893,6 +4997,7 @@ func TestDeleteBucketNestedReclaimsPagesAndRollsBack(t *testing.T) {
 }
 
 func TestDeleteBucketErrors(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
@@ -4944,6 +5049,7 @@ func TestDeleteBucketErrors(t *testing.T) {
 }
 
 func TestDeleteBucketRepairsNestedParentRoot(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, &Options{Synchronous: SyncNone, CheckpointThresholdBytes: 1 << 30})
 	if err != nil {
 		t.Fatal(err)
@@ -5007,6 +5113,7 @@ func TestDeleteBucketRepairsNestedParentRoot(t *testing.T) {
 }
 
 func TestDeleteBucketRepairsCatalogRoot(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone, CheckpointThresholdBytes: 1 << 30})
 	if err != nil {
@@ -5063,6 +5170,7 @@ func TestDeleteBucketRepairsCatalogRoot(t *testing.T) {
 }
 
 func TestDeleteBucketWALFailureKeepsTreeAndAllocation(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncFull})
 	if err != nil {
@@ -5113,6 +5221,7 @@ func TestDeleteBucketWALFailureKeepsTreeAndAllocation(t *testing.T) {
 
 // TestBucket_PutGetRoundTrip checks reads in the write transaction and after commit.
 func TestBucket_PutGetRoundTrip(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -5152,6 +5261,7 @@ func TestBucket_PutGetRoundTrip(t *testing.T) {
 
 // TestBucket_IsolatesSameKey checks that two buckets can store different values under the same key.
 func TestBucket_IsolatesSameKey(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -5197,6 +5307,7 @@ func TestBucket_IsolatesSameKey(t *testing.T) {
 // TestBucket_MissingAndDoubleCreateErrors: opening an absent bucket returns
 // ErrBucketNotFound; creating the same bucket twice returns ErrBucketExists.
 func TestBucket_MissingAndDoubleCreateErrors(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -5233,6 +5344,7 @@ func TestBucket_MissingAndDoubleCreateErrors(t *testing.T) {
 // Forces the new bucket's root page to be really materialized + persisted, and the
 // name->pgid entry to survive, and reopen to descend from the stored pgid.
 func TestBucket_SurvivesReopen(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -5274,6 +5386,7 @@ func TestBucket_SurvivesReopen(t *testing.T) {
 // root changes from a leaf into a branch. A second small bucket checks
 // that page allocation for the large bucket does not change another bucket.
 func TestBucket_SurvivesOwnSplit(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -5350,6 +5463,7 @@ func TestBucket_SurvivesOwnSplit(t *testing.T) {
 // catalog root and a large bucket tree at the same time. Every bucket and value
 // must remain readable in the transaction and after reopen.
 func TestBucket_ManyBucketsSurviveRootCatalogSplit(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -5428,6 +5542,7 @@ func TestBucket_ManyBucketsSurviveRootCatalogSplit(t *testing.T) {
 // TestBucket_NestedInSplitParent checks child lookup after the parent tree splits.
 // It checks the child before and after reopen.
 func TestBucket_NestedInSplitParent(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -5502,6 +5617,7 @@ func TestBucket_NestedInSplitParent(t *testing.T) {
 // TestBucket_Nested checks that values and nested buckets can share one parent.
 // A nested bucket name does not act as a plain value. The child survives reopen.
 func TestBucket_Nested(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -5581,6 +5697,7 @@ func TestBucket_Nested(t *testing.T) {
 // TestSplit_LargeValuesGetOwnNode checks that a split keeps one large value in each leaf.
 // Each value fits in one page, but two values do not fit together.
 func TestSplit_LargeValuesGetOwnNode(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -5641,6 +5758,7 @@ func TestSplit_LargeValuesGetOwnNode(t *testing.T) {
 // TestBucket_HandleSurvivesCatalogSplit checks that a live bucket handle remains
 // usable while the catalog root changes from a leaf into a branch.
 func TestBucket_HandleSurvivesCatalogSplit(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -5714,6 +5832,7 @@ func TestBucket_HandleSurvivesCatalogSplit(t *testing.T) {
 // TestSplit_LargeInsertKeepsEveryLeafWithinPage catches a split that leaves an
 // oversized sibling after one large entry is added to a nearly full leaf.
 func TestSplit_LargeInsertKeepsEveryLeafWithinPage(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -5791,6 +5910,7 @@ func TestSplit_LargeInsertKeepsEveryLeafWithinPage(t *testing.T) {
 // TestCreateBucket_ParentRootSplitUpdatesCatalog catches nested bucket creation
 // that does not write the parent bucket's replacement root into the catalog.
 func TestCreateBucket_ParentRootSplitUpdatesCatalog(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -5885,6 +6005,7 @@ func TestCreateBucket_ParentRootSplitUpdatesCatalog(t *testing.T) {
 // BytesSinceCheckpoint starts a checkpoint at the set limit. Only the final page image enters the WAL.
 // The count excludes unused allocated file space.
 func TestWAL_BytesSinceCheckpointTracksWALSize(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -5929,6 +6050,7 @@ func TestWAL_BytesSinceCheckpointTracksWALSize(t *testing.T) {
 //
 // The first handle sees a root split. The second lookup must return that same handle.
 func TestBucket_SharedHandleSeesWrites(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -5965,6 +6087,7 @@ func TestBucket_SharedHandleSeesWrites(t *testing.T) {
 }
 
 func TestBucket_NestedHandlesSurviveSiblingChanges(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
@@ -6037,6 +6160,7 @@ func TestBucket_NestedHandlesSurviveSiblingChanges(t *testing.T) {
 
 // TestGet_NilValueIsFoundNotMissing checks that a stored empty value differs from a missing key.
 func TestGet_NilValueIsFoundNotMissing(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	db, err := openDB(path)
 	if err != nil {
@@ -6065,6 +6189,7 @@ func TestGet_NilValueIsFoundNotMissing(t *testing.T) {
 }
 
 func TestGet_EmptyValueRoundTrips(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	db, err := openDB(path)
 	if err != nil {
@@ -6085,6 +6210,7 @@ func TestGet_EmptyValueRoundTrips(t *testing.T) {
 }
 
 func TestGet_MissingStillErrKeyNotFound(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	db, err := openDB(path)
 	if err != nil {
@@ -6098,6 +6224,7 @@ func TestGet_MissingStillErrKeyNotFound(t *testing.T) {
 }
 
 func TestTreeFindEntryRef_DistinguishesEmptyValueFromMissing(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	db, err := openDB(path)
 	if err != nil {
@@ -6147,6 +6274,7 @@ func TestTreeFindEntryRef_DistinguishesEmptyValueFromMissing(t *testing.T) {
 // round-trip. This guards the encode/decode path, where a zero-length value could
 // re-emerge as nil.
 func TestGet_EmptyValueSurvivesReopen(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	db, err := openDB(path)
 	if err != nil {
@@ -6176,6 +6304,7 @@ func TestGet_EmptyValueSurvivesReopen(t *testing.T) {
 
 // A bucket Put must not overwrite a nested bucket entry inside its parent.
 func TestBucketPut_RefusesOverwritingNestedBucket(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	db, err := openDB(path)
 	if err != nil {
@@ -6218,6 +6347,7 @@ func TestBucketPut_RefusesOverwritingNestedBucket(t *testing.T) {
 }
 
 func TestDBPut_OverwritesBucketValue(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	db, err := openDB(path)
 	if err != nil {
@@ -6241,6 +6371,7 @@ func TestDBPut_OverwritesBucketValue(t *testing.T) {
 }
 
 func TestBucketCreateBucket_RefusesOverwritingNestedValue(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	db, err := openDB(path)
 	if err != nil {
@@ -6271,6 +6402,7 @@ func TestBucketCreateBucket_RefusesOverwritingNestedValue(t *testing.T) {
 
 // TestWAL_OverlayRecordsCarryCommittedTxid checks the transaction ID on each committed WAL record.
 func TestWAL_OverlayRecordsCarryCommittedTxid(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	db, err := openDB(path)
 	if err != nil {
@@ -6300,6 +6432,7 @@ func TestWAL_OverlayRecordsCarryCommittedTxid(t *testing.T) {
 
 // TestPut_EntryBeyondOnePage checks that a value can use continuation pages.
 func TestPut_EntryBeyondOnePage(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -6317,6 +6450,7 @@ func TestPut_EntryBeyondOnePage(t *testing.T) {
 }
 
 func TestPut_KeyTooLargeDoesNotChangeDatabase(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := openDB(path)
 	if err != nil {
@@ -6348,6 +6482,7 @@ func TestPut_KeyTooLargeDoesNotChangeDatabase(t *testing.T) {
 
 // TestCreateBucket_OwnsNameAfterCallerMutatesBuffer checks that the bucket does not keep the caller's mutable name slice.
 func TestCreateBucket_OwnsNameAfterCallerMutatesBuffer(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	db, err := openDB(path)
 	if err != nil {
@@ -6400,6 +6535,7 @@ func TestCreateBucket_OwnsNameAfterCallerMutatesBuffer(t *testing.T) {
 }
 
 func TestBucketCreateBucket_OwnsNameAfterCallerMutatesBuffer(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	db, err := openDB(path)
 	if err != nil {
@@ -6460,6 +6596,7 @@ func TestBucketCreateBucket_OwnsNameAfterCallerMutatesBuffer(t *testing.T) {
 
 // TestUpdate_FailedCheckpointDoesNotLeakOverlayData checks that a checkpoint failure does not undo a committed WAL write.
 func TestUpdate_FailedCheckpointDoesNotLeakOverlayData(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -6509,6 +6646,7 @@ func TestUpdate_FailedCheckpointDoesNotLeakOverlayData(t *testing.T) {
 }
 
 func TestPut_FailedCheckpointDoesNotChangeReadableValue(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -6564,6 +6702,7 @@ func TestPut_FailedCheckpointDoesNotChangeReadableValue(t *testing.T) {
 }
 
 func TestAudit_TwoWritableHandlesDoNotLoseCommittedData(t *testing.T) {
+	t.Parallel()
 	t.Skip("deferred until kvlite implements multiple-writer coordination")
 
 	path := tempfile()
@@ -6607,6 +6746,7 @@ func TestAudit_TwoWritableHandlesDoNotLoseCommittedData(t *testing.T) {
 }
 
 func TestAudit_GoexitRollsBackUpdate(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -6650,6 +6790,7 @@ func TestAudit_GoexitRollsBackUpdate(t *testing.T) {
 }
 
 func TestAudit_MidWALChecksumFailureStopsRecovery(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -6709,6 +6850,7 @@ func TestAudit_MidWALChecksumFailureStopsRecovery(t *testing.T) {
 }
 
 func TestAudit_FinalWALChecksumFailureDiscardsTransaction(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -6758,6 +6900,7 @@ func TestAudit_FinalWALChecksumFailureDiscardsTransaction(t *testing.T) {
 }
 
 func TestAudit_GetAfterCloseReturnsDatabaseNotOpen(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -6779,6 +6922,7 @@ func TestAudit_GetAfterCloseReturnsDatabaseNotOpen(t *testing.T) {
 }
 
 func TestUpdate_SerializesConcurrentCallbacks(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -6834,6 +6978,7 @@ func TestUpdate_SerializesConcurrentCallbacks(t *testing.T) {
 }
 
 func TestView_AllowsConcurrentCallbacks(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -6883,6 +7028,7 @@ func TestView_AllowsConcurrentCallbacks(t *testing.T) {
 }
 
 func TestGet_AllowsConcurrentReads(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -6932,6 +7078,7 @@ func TestGet_AllowsConcurrentReads(t *testing.T) {
 // TestUpdate_DoesNotWaitForActiveView checks that a write commits while a View callback reads its snapshot.
 // The View keeps the value from its start.
 func TestUpdate_DoesNotWaitForActiveView(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncFull, SyncNormal} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, &Options{Synchronous: mode})
@@ -6990,6 +7137,7 @@ func TestUpdate_DoesNotWaitForActiveView(t *testing.T) {
 }
 
 func TestUpdate_GroupsConcurrentDurableWrites(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -7089,6 +7237,7 @@ func TestUpdate_GroupsConcurrentDurableWrites(t *testing.T) {
 }
 
 func TestUpdate_GroupsWriteThatArrivesDuringCallback(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name      string
 		limit     int
@@ -7202,6 +7351,7 @@ func (db *DB) executeWriteBatch(requests []*writeRequest) {
 // TestUpdate_DurableGoexitKeepsLaterWritesWorking checks a runtime.Goexit in the callback of a commit leader and of a follower.
 // The goroutine of that callback ends, its changes are discarded, and the other callers of the queue still commit.
 func TestUpdate_DurableGoexitKeepsLaterWritesWorking(t *testing.T) {
+	t.Parallel()
 	for _, exiting := range []string{"leader", "follower"} {
 		t.Run(exiting, func(t *testing.T) {
 			path := tempfile()
@@ -7303,6 +7453,7 @@ func TestExecuteWriteCallback_UsesAtMostTwoAllocations(t *testing.T) {
 }
 
 func TestWriteBatch_LaterCallbackSeesEarlierWrite(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -7354,6 +7505,7 @@ func TestWriteBatch_LaterCallbackSeesEarlierWrite(t *testing.T) {
 }
 
 func TestWriteBatch_RetirementReusesPrivateAllocationPage(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -7400,6 +7552,7 @@ func TestWriteBatch_RetirementReusesPrivateAllocationPage(t *testing.T) {
 }
 
 func TestWriteBatch_CallbackErrorDiscardsOnlyItsChanges(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -7460,6 +7613,7 @@ func TestWriteBatch_CallbackErrorDiscardsOnlyItsChanges(t *testing.T) {
 }
 
 func TestWriteBatch_WALFailurePublishesNoCallback(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -7511,6 +7665,7 @@ func TestWriteBatch_WALFailurePublishesNoCallback(t *testing.T) {
 }
 
 func TestWriteBatch_WALFailureReplacesErrorAfterPendingWrite(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -7567,6 +7722,7 @@ func TestWriteBatch_WALFailureReplacesErrorAfterPendingWrite(t *testing.T) {
 }
 
 func TestWriteBatch_WALFailureKeepsResultsWithoutPendingDependency(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -7648,6 +7804,7 @@ func (fsys *failFirstRemoveFS) Remove(name string) error {
 // Close documents that the caller can retry after an error.
 // Blackout found that after a failed WAL remove, every retry failed with "file already closed".
 func TestClose_RetryAfterWALRemoveFailure(t *testing.T) {
+	t.Parallel()
 	for _, removeAnyway := range []bool{false, true} {
 		t.Run(fmt.Sprintf("removed=%t", removeAnyway), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "database")
@@ -7687,6 +7844,7 @@ func TestClose_RetryAfterWALRemoveFailure(t *testing.T) {
 }
 
 func TestClose_WaitsForActiveUpdate(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -7740,6 +7898,7 @@ func TestClose_WaitsForActiveUpdate(t *testing.T) {
 }
 
 func TestClose_WithConcurrentGets(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -7796,6 +7955,7 @@ func TestClose_WithConcurrentGets(t *testing.T) {
 }
 
 func TestView_DoesNotCreatePrivateNodeMaps(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -7817,6 +7977,7 @@ func TestView_DoesNotCreatePrivateNodeMaps(t *testing.T) {
 }
 
 func TestAudit_RejectedTxPutDoesNotChangeReadableState(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -7844,6 +8005,7 @@ func TestAudit_RejectedTxPutDoesNotChangeReadableState(t *testing.T) {
 }
 
 func TestAudit_CommittedWALSurvivesCheckpointFailure(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -7896,6 +8058,7 @@ func TestAudit_CommittedWALSurvivesCheckpointFailure(t *testing.T) {
 }
 
 func TestAudit_AutomaticCheckpointUsesSelectedSyncMode(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		mode      Sync
@@ -7940,6 +8103,7 @@ func TestAudit_AutomaticCheckpointUsesSelectedSyncMode(t *testing.T) {
 }
 
 func TestAudit_CloseAfterFullCommitDoesNotResyncWAL(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -7974,6 +8138,7 @@ func TestAudit_CloseAfterFullCommitDoesNotResyncWAL(t *testing.T) {
 }
 
 func TestAudit_CloseDoesNotSyncWALInSyncNoneMode(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -8008,6 +8173,7 @@ func TestAudit_CloseDoesNotSyncWALInSyncNoneMode(t *testing.T) {
 }
 
 func TestAudit_CloseSyncsWALInSyncNormalMode(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{
 		Synchronous:              SyncNormal,
@@ -8044,6 +8210,7 @@ func TestAudit_CloseSyncsWALInSyncNormalMode(t *testing.T) {
 }
 
 func TestAudit_FailedSyncRestoresPriorWALSyncState(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -8087,6 +8254,7 @@ func TestAudit_FailedSyncRestoresPriorWALSyncState(t *testing.T) {
 }
 
 func TestAudit_WALSyncFailureRollsBackBeforePublication(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -8154,6 +8322,7 @@ func TestAudit_WALSyncFailureRollsBackBeforePublication(t *testing.T) {
 }
 
 func TestUpdate_WALWriteFailureStopsDatabaseUntilReopen(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name        string
 		synchronous Sync
@@ -8262,6 +8431,7 @@ func reopenAfterWALWriteFailure(t *testing.T, db *DB, path string, options *Opti
 }
 
 func TestAudit_CheckpointFailureRetriesOnNextCommit(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -8344,6 +8514,7 @@ func TestAudit_CheckpointFailureRetriesOnNextCommit(t *testing.T) {
 }
 
 func TestAudit_ValidWALRecoversDamagedMainMeta(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -8383,6 +8554,7 @@ func TestAudit_ValidWALRecoversDamagedMainMeta(t *testing.T) {
 }
 
 func TestAudit_MainNodeLookupCannotCrossPageBoundary(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -8444,6 +8616,7 @@ func TestAudit_MainNodeLookupCannotCrossPageBoundary(t *testing.T) {
 }
 
 func TestAudit_CommitMarkerMustMatchRecordTransaction(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -8501,6 +8674,7 @@ func TestAudit_CommitMarkerMustMatchRecordTransaction(t *testing.T) {
 }
 
 func TestAudit_RecoveryFailureKeepsCommittedWAL(t *testing.T) {
+	t.Parallel()
 	path := tempfile()
 	defer os.RemoveAll(path)
 	defer os.RemoveAll(path + "-wal")
@@ -8539,6 +8713,7 @@ func TestAudit_RecoveryFailureKeepsCommittedWAL(t *testing.T) {
 }
 
 func TestDeleteBatchAcrossLeaves(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "batch.db")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
@@ -8628,6 +8803,7 @@ func TestDeleteBatchAcrossLeaves(t *testing.T) {
 }
 
 func TestDeleteBatchRejectsBucketAndRollsBack(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "batch.db"), 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
 		t.Fatal(err)
@@ -8678,6 +8854,7 @@ func TestDeleteBatchRejectsBucketAndRollsBack(t *testing.T) {
 
 // TestPut_ContinuedTree covers leaf and branch writes through both commit paths.
 func TestPut_ContinuedTree(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNone, SyncFull} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "continued.db")
@@ -8827,6 +9004,7 @@ func TestPut_ContinuedTree(t *testing.T) {
 
 // TestPut_ConsecutivePageOwnership checks growth, splits, replacement, and page ownership.
 func TestPut_ConsecutivePageOwnership(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNone, SyncFull} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, &Options{Synchronous: mode, CheckpointThresholdBytes: 1 << 30})
@@ -8968,6 +9146,7 @@ func TestPut_ConsecutivePageOwnership(t *testing.T) {
 
 // TestPut_ContinuedCommitFailure keeps the old data and allocation state on failure.
 func TestPut_ContinuedCommitFailure(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	options := &Options{Synchronous: SyncFull, CheckpointThresholdBytes: 1 << 30}
 	db, err := Open(path, 0600, options)
@@ -9031,6 +9210,7 @@ func TestPut_ContinuedCommitFailure(t *testing.T) {
 
 // TestPut_ContinuedWriteBatch commits successful callbacks and drops a failed one.
 func TestPut_ContinuedWriteBatch(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, &Options{Synchronous: SyncFull, CheckpointThresholdBytes: 1 << 30})
 	if err != nil {
 		t.Fatal(err)
@@ -9230,6 +9410,7 @@ func TestBucketGet_ReadTransactionSkipsContinuedKey(t *testing.T) {
 
 // TestDelete_ContinuedTree releases removed leaves and branches and repairs the root.
 func TestDelete_ContinuedTree(t *testing.T) {
+	t.Parallel()
 	for _, batch := range []bool{false, true} {
 		t.Run(fmt.Sprintf("batch=%t", batch), func(t *testing.T) {
 			db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, &Options{Synchronous: SyncNone, CheckpointThresholdBytes: 1 << 30})
@@ -9312,6 +9493,7 @@ func TestDelete_ContinuedTree(t *testing.T) {
 
 // TestDeleteBucket_ContinuedPages checks mapped, WAL, and private node ownership.
 func TestDeleteBucket_ContinuedPages(t *testing.T) {
+	t.Parallel()
 	for _, checkpoint := range []bool{false, true} {
 		t.Run(fmt.Sprintf("checkpoint=%t", checkpoint), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "database")
@@ -9424,6 +9606,7 @@ func TestDeleteBucket_ContinuedPages(t *testing.T) {
 // TestRecovery_ContinuedDeletesAndReuse replays file snapshots before checkpoint.
 // It checks replay and commit-marker handling, not physical power-loss behavior.
 func TestRecovery_ContinuedDeletesAndReuse(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "source")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 30})
 	if err != nil {
@@ -9566,6 +9749,7 @@ func TestRecovery_ContinuedDeletesAndReuse(t *testing.T) {
 
 // TestDeleteBucket_ContinuedReadFailure keeps the bucket when a descendant is damaged.
 func TestDeleteBucket_ContinuedReadFailure(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	options := &Options{Synchronous: SyncNone, CheckpointThresholdBytes: 1 << 30, DataPageChecksums: true}
 	db, err := Open(path, 0600, options)
@@ -9647,6 +9831,7 @@ func TestDeleteBucket_ContinuedReadFailure(t *testing.T) {
 // TestPut_MaxValueSize checks the declared limit through write, checkpoint, and reopen.
 // Run it separately with KVLITE_TEST_MAX_VALUE=1. It uses several GiB of memory.
 func TestPut_MaxValueSize(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("KVLITE_TEST_MAX_VALUE") != "1" {
 		t.Skip("set KVLITE_TEST_MAX_VALUE=1 for the maximum-value test")
 	}
@@ -9709,6 +9894,7 @@ func TestPut_MaxValueSize(t *testing.T) {
 }
 
 func TestDelete_CompactPrivateLeafRollback(t *testing.T) {
+	t.Parallel()
 	for _, memory := range []bool{false, true} {
 		name := "file"
 		if memory {
@@ -9785,6 +9971,7 @@ func TestDelete_CompactPrivateLeafRollback(t *testing.T) {
 }
 
 func TestDeleteLeafEntries_PreservesWriteBatchImages(t *testing.T) {
+	t.Parallel()
 	meta := page.NewMeta(4096)
 	root := btree.NewLeafNode(meta.Root())
 	db := newTestMemoryDB(meta, root)
@@ -9818,6 +10005,7 @@ func TestDeleteLeafEntries_PreservesWriteBatchImages(t *testing.T) {
 }
 
 func TestRecoveryWholeNodePatchChain(t *testing.T) {
+	t.Parallel()
 	const pageSize = 4096
 	meta := page.NewMeta(pageSize)
 	base := btree.NewLeafNode(20)
@@ -9897,6 +10085,7 @@ func TestRecoveryWholeNodePatchChain(t *testing.T) {
 }
 
 func TestRecoveryWholeNodeSpanReuseAndBounds(t *testing.T) {
+	t.Parallel()
 	const pageSize = 4096
 	for _, fault := range []string{"stale-head", "same-transaction-overlap", "newer-overlap", "free-tail", "allocation-page", "past-end"} {
 		t.Run(fault, func(t *testing.T) {
@@ -9948,6 +10137,7 @@ func TestRecoveryWholeNodeSpanReuseAndBounds(t *testing.T) {
 // TestRecoveryOldHeadReusedInsideRawSpan checks a stale WAL node that becomes raw tail storage.
 // Recovery must retain the new span and discard the older head image.
 func TestRecoveryOldHeadReusedInsideRawSpan(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNone, SyncNormal, SyncFull} {
 		for _, checksums := range []bool{false, true} {
 			t.Run(fmt.Sprintf("sync=%d/checksums=%t", mode, checksums), func(t *testing.T) {
@@ -10069,6 +10259,7 @@ type changedSpanHeaderFile struct {
 }
 
 func TestMainSpanReadChecksReturnedHeader(t *testing.T) {
+	t.Parallel()
 	for _, checksums := range []bool{false, true} {
 		t.Run(fmt.Sprint(checksums), func(t *testing.T) {
 			db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone, DataPageChecksums: checksums})
@@ -10147,6 +10338,7 @@ func (file *changedSpanHeaderFile) ReadAt(data []byte, offset int64) (int, error
 }
 
 func TestMainSpanReadRejectsShortBody(t *testing.T) {
+	t.Parallel()
 	path, bucket, entries, _ := writeContinuedReadDatabase(t, false)
 	db, err := Open(path, 0600, &Options{ReadOnly: true})
 	if err != nil {
@@ -10173,6 +10365,7 @@ func TestMainSpanReadRejectsShortBody(t *testing.T) {
 // un-checkpointed WAL pages already extended meta.LastPage() and the allocation bitmap).
 // snapshotReadNodePages must wrap short main-file reads with ErrInvalid.
 func TestMainSpanReadCorruptedBodyLengthPastMainEOF(t *testing.T) {
+	t.Parallel()
 	fsys := newDiskFS(1, disk.Config{DisableMap: true})
 	db, err := open(simulatedPath, 0o600, &Options{
 		Synchronous:              SyncNormal,
@@ -10270,6 +10463,7 @@ func (file *directWriteGuard) Truncate(size int64) error {
 }
 
 func TestSyncModesSelectWAL(t *testing.T) {
+	t.Parallel()
 	for _, options := range []Options{
 		{Synchronous: SyncDefault},
 		{Synchronous: SyncFull},
@@ -10316,6 +10510,7 @@ func TestSyncModesSelectWAL(t *testing.T) {
 
 // The child exits with mapped WAL records and unused file space, without Close.
 func TestMappedWALProcessExit(t *testing.T) {
+	t.Parallel()
 	if path := os.Getenv("KV_WAL_MAPPED_CRASH_PATH"); path != "" {
 		fileio.SkipDriveCacheFlushForTesting = false
 		mode := SyncNormal
@@ -10434,6 +10629,7 @@ func TestMappedWALProcessExit(t *testing.T) {
 
 // Fixture damage must cut at a record boundary, not the unused allocation tail.
 func TestWALMappingInEverySyncMode(t *testing.T) {
+	t.Parallel()
 	for _, options := range []Options{
 		{Synchronous: SyncNone},
 		{Synchronous: SyncNormal},
@@ -10536,6 +10732,7 @@ func copyReplacementFixtureWithChecksums(t *testing.T, checksums bool) (string, 
 }
 
 func TestPutContinuedReplacementDoesNotDecodeOldLeaf(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncFull, SyncNormal, SyncNone} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			path, leafID, oldValue := copyReplacementFixture(t)
@@ -10569,6 +10766,7 @@ func TestPutContinuedReplacementDoesNotDecodeOldLeaf(t *testing.T) {
 }
 
 func TestPutContinuedReplacementStorageAndOwnership(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNone, SyncNormal, SyncFull} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			for _, size := range []int{0, 128, 64 << 10, 128 << 10} {
@@ -10629,6 +10827,7 @@ func TestPutContinuedReplacementStorageAndOwnership(t *testing.T) {
 }
 
 func TestPutContinuedReplacementBatchKeepsOriginalFootprint(t *testing.T) {
+	t.Parallel()
 	path, _, oldValue := copyReplacementFixture(t)
 	db, err := Open(path, 0o600, &Options{Synchronous: SyncFull})
 	if err != nil {
@@ -10685,6 +10884,7 @@ func TestPutContinuedReplacementBatchKeepsOriginalFootprint(t *testing.T) {
 }
 
 func TestPutContinuedReplacementRecoversCompleteFirstImage(t *testing.T) {
+	t.Parallel()
 	path, leafID, oldValue := copyReplacementFixture(t)
 	db, err := Open(path, 0o600, &Options{Synchronous: SyncNormal})
 	if err != nil {
@@ -10736,6 +10936,7 @@ func TestPutContinuedReplacementRecoversCompleteFirstImage(t *testing.T) {
 }
 
 func TestPutContinuedReplacementIdenticalPreservesSyncMode(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncFull, SyncNormal, SyncNone} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			path, _, value := copyReplacementFixture(t)
@@ -10767,6 +10968,7 @@ func TestPutContinuedReplacementIdenticalPreservesSyncMode(t *testing.T) {
 }
 
 func TestNeighborInsertKeepsOldLargeLeaf(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNone, SyncNormal, SyncFull} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			for _, checksums := range []bool{false, true} {
@@ -10838,6 +11040,7 @@ func TestNeighborInsertKeepsOldLargeLeaf(t *testing.T) {
 }
 
 func TestNeighborInsertRollbackAndPanic(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNone, SyncNormal, SyncFull} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			for _, panicCallback := range []bool{false, true} {
@@ -10895,6 +11098,7 @@ func TestNeighborInsertRollbackAndPanic(t *testing.T) {
 }
 
 func TestNeighborInsertAncestorSplitsAndNestedBuckets(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNone, SyncNormal, SyncFull} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "db")
@@ -11012,6 +11216,7 @@ func TestNeighborInsertAncestorSplitsAndNestedBuckets(t *testing.T) {
 }
 
 func TestNeighborInsertWALSkipsOldLeafImage(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncFull, SyncNormal} {
 		path, oldID, _ := copyReplacementFixture(t)
 		db, err := Open(path, 0600, &Options{Synchronous: mode})
@@ -11039,6 +11244,7 @@ func TestNeighborInsertWALSkipsOldLeafImage(t *testing.T) {
 }
 
 func TestNeighborInsertWALRecovery(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNormal, SyncFull} {
 		for _, key := range []string{"0", "b"} {
 			t.Run(fmt.Sprintf("mode=%d/key=%s", mode, key), func(t *testing.T) {
@@ -11082,6 +11288,7 @@ func TestNeighborInsertWALRecovery(t *testing.T) {
 }
 
 func TestNeighborInsertBatchRepairsCurrentParent(t *testing.T) {
+	t.Parallel()
 	for _, key := range []string{"0", "b"} {
 		t.Run(key, func(t *testing.T) {
 			path, oldID, oldValue := copyReplacementFixture(t)
@@ -11154,6 +11361,7 @@ func TestNeighborInsertBatchRepairsCurrentParent(t *testing.T) {
 }
 
 func TestManagedPutReplacesEncodedBucketRoot(t *testing.T) {
+	t.Parallel()
 	for _, checksums := range []bool{false, true} {
 		t.Run(fmt.Sprint(checksums), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "db")
@@ -11238,6 +11446,7 @@ func TestManagedPutReplacesEncodedBucketRoot(t *testing.T) {
 }
 
 func TestManagedPutEncodedRootKeepsLookupErrors(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone, DataPageChecksums: true})
 	if err != nil {
 		t.Fatal(err)
@@ -11273,6 +11482,7 @@ func TestManagedPutEncodedRootKeepsLookupErrors(t *testing.T) {
 }
 
 func TestManagedPutValueLifetime(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNone, SyncNormal, SyncFull} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) { testManagedPutValueLifetime(t, mode) })
 	}
@@ -11382,6 +11592,7 @@ func testManagedPutValueLifetime(t *testing.T, mode Sync) {
 }
 
 func TestManagedPutKeepsPublicCallbackCopyRules(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
 		t.Fatal(err)
@@ -11509,6 +11720,7 @@ func BenchmarkManagedPutGroup(b *testing.B) {
 }
 
 func TestManagedPutGroupOwnsFinalValue(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncFull})
 	if err != nil {
 		t.Fatal(err)
@@ -11545,6 +11757,7 @@ func TestManagedPutGroupOwnsFinalValue(t *testing.T) {
 }
 
 func TestIdenticalPutKeepsPrivateStateClean(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"None", "Normal", "Full", "Memory"} {
 		for _, size := range []int{0, 128, 64 << 10} {
 			t.Run(fmt.Sprintf("%s/%d", mode, size), func(t *testing.T) {
@@ -11617,6 +11830,7 @@ func TestIdenticalPutKeepsPrivateStateClean(t *testing.T) {
 }
 
 func TestSyncDurabilityAcrossModes(t *testing.T) {
+	t.Parallel()
 	for _, options := range []Options{
 		{Synchronous: SyncNone},
 		{Synchronous: SyncNormal},
@@ -11718,6 +11932,7 @@ func TestSyncNativeWALWrites(t *testing.T) {
 }
 
 func TestSyncMemoryReadOnlyAndClosed(t *testing.T) {
+	t.Parallel()
 	memory := OpenMemory()
 	if err := memory.Sync(); err != nil {
 		t.Fatal(err)
@@ -11750,6 +11965,7 @@ func TestSyncMemoryReadOnlyAndClosed(t *testing.T) {
 }
 
 func TestSyncFailureStopsDataOperations(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNone, SyncNormal, SyncFull} {
 		for _, step := range []string{"wal", "main", "directory"} {
 			t.Run(fmt.Sprintf("mode=%d/%s", mode, step), func(t *testing.T) {
@@ -11820,6 +12036,7 @@ func TestSyncFailureStopsDataOperations(t *testing.T) {
 
 // TestSyncDoesNotWaitForActiveView checks that Sync runs while a View callback reads its snapshot.
 func TestSyncDoesNotWaitForActiveView(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, &Options{Synchronous: SyncNormal})
 	if err != nil {
 		t.Fatal(err)
@@ -11848,6 +12065,7 @@ func TestSyncDoesNotWaitForActiveView(t *testing.T) {
 }
 
 func TestGetBatchOrderAndOwnedResults(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"None", "Normal", "Full", "Memory"} {
 		for _, checkpoint := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/checkpoint=%t", mode, checkpoint), func(t *testing.T) {
@@ -11963,6 +12181,7 @@ func TestGetBatchOrderAndOwnedResults(t *testing.T) {
 }
 
 func TestBucketGetBatchSeesWritesAndPreservesRollback(t *testing.T) {
+	t.Parallel()
 	db := OpenMemory()
 	defer db.Close()
 	createBucket(t, db, testBucketName)
@@ -12023,6 +12242,7 @@ func TestBucketGetBatchSeesWritesAndPreservesRollback(t *testing.T) {
 }
 
 func TestGetBatchReadsOneCommittedState(t *testing.T) {
+	t.Parallel()
 	db := OpenMemory()
 	defer db.Close()
 	createBucket(t, db, testBucketName)
@@ -12070,6 +12290,7 @@ func TestGetBatchReadsOneCommittedState(t *testing.T) {
 }
 
 func TestGetBatchGroupsDeepMainTreeWithAndWithoutMapping(t *testing.T) {
+	t.Parallel()
 	for _, disableMap := range []bool{false, true} {
 		t.Run(fmt.Sprintf("disableMap=%t", disableMap), func(t *testing.T) {
 			fsys := newDiskFS(1, disk.Config{DisableMap: disableMap})
@@ -12173,6 +12394,7 @@ func ExampleDB_GetBatch() {
 }
 
 func TestPutAndDeleteBatchContracts(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"None", "Normal", "Full", "Memory"} {
 		t.Run(mode, func(t *testing.T) {
 			var db *DB
@@ -12298,6 +12520,7 @@ func TestPutAndDeleteBatchContracts(t *testing.T) {
 }
 
 func TestTailAppendSplitsPreserveRollbackOwnershipAndReopen(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"None", "Normal", "Full", "Memory"} {
 		for _, checksums := range []bool{false, true} {
 			if mode == "Memory" && checksums {
@@ -12387,6 +12610,7 @@ func TestTailAppendSplitsPreserveRollbackOwnershipAndReopen(t *testing.T) {
 }
 
 func TestBucketPutBatchOwnershipAndTransactionErrors(t *testing.T) {
+	t.Parallel()
 	db := OpenMemory()
 	defer db.Close()
 	var ended *Bucket
@@ -12473,6 +12697,7 @@ func TestBucketPutBatchOwnershipAndTransactionErrors(t *testing.T) {
 // TestBucketPutBatch_RunsKeepEveryEntry puts batches that have more entries than one run of sorted entries.
 // The second batch gives each key the value of the key before it, with bytes that the callback read from the leaves that the batch changes.
 func TestBucketPutBatch_RunsKeepEveryEntry(t *testing.T) {
+	t.Parallel()
 	db := OpenMemory()
 	defer db.Close()
 	const count = 700
@@ -12540,6 +12765,7 @@ func ExampleDB_PutBatch() {
 }
 
 func TestCloseWaitsForBlockedGet(t *testing.T) {
+	t.Parallel()
 	for _, readOnly := range []bool{false, true} {
 		t.Run(fmt.Sprintf("readOnly=%t", readOnly), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "db")
@@ -12609,6 +12835,7 @@ func TestCloseWaitsForBlockedGet(t *testing.T) {
 }
 
 func TestGetBatchAcrossCleanAndDirtyWriteViews(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNone, SyncNormal, SyncFull} {
 		for _, rollback := range []bool{false, true} {
 			t.Run(fmt.Sprintf("mode=%d/rollback=%t", mode, rollback), func(t *testing.T) {
@@ -12703,6 +12930,7 @@ func TestGetBatchAcrossCleanAndDirtyWriteViews(t *testing.T) {
 }
 
 func TestSeparatorRecoveryAndMappedReads(t *testing.T) {
+	t.Parallel()
 	for _, checksums := range []bool{false, true} {
 		t.Run(fmt.Sprint(checksums), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "database")
@@ -12931,12 +13159,14 @@ func separatorFileKeys(kind string, count int) [][]byte {
 
 
 func TestOptions_DoesNotExposePageSize(t *testing.T) {
+	t.Parallel()
 	if _, ok := reflect.TypeFor[Options]().FieldByName("PageSize"); ok {
 		t.Fatal("Options exposes PageSize")
 	}
 }
 
 func TestOptions_MaxWriteBatchSize(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name  string
 		input int

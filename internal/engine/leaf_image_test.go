@@ -23,6 +23,7 @@ import (
 // Even generations use PutBatch, which changes its own image in place.
 // Checkpoints between the writes remove versions without a return to the pool.
 func TestLeafImagePool_ReadsKeepSnapshotBytes(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
 		t.Fatal(err)
@@ -129,6 +130,7 @@ func TestLeafImagePool_ReadsKeepSnapshotBytes(t *testing.T) {
 // TestLeafImage_MainFileKeysOutOfOrderFailWrites checks that an image change of a main-file leaf makes the key-order check of the write path.
 // The leaf has a valid structure, but two keys are swapped, so a write must report ErrInvalid and must not commit a new image.
 func TestLeafImage_MainFileKeysOutOfOrderFailWrites(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	name := []byte("bucket")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
@@ -182,6 +184,7 @@ func TestLeafImage_MainFileKeysOutOfOrderFailWrites(t *testing.T) {
 // Same-size value changes write byte patches, other changes write entry patches, and a split writes entry operations for its left leaf.
 // Both recovery modes must give the same keys and values as the model.
 func TestLeafImageWAL_RandomChangesRecover(t *testing.T) {
+	t.Parallel()
 	name := []byte("bucket")
 	seen := map[wal.RecordType]int{}
 	for seed := range uint64(8) {
@@ -334,6 +337,7 @@ func TestLeafImageWAL_RandomChangesRecover(t *testing.T) {
 // Each callback reads the values of the callback before it after the pool gave that buffer out again, so a reused buffer must not hold bytes that the batch still reads.
 // A failed callback changes the leaf too, and the batch must keep the node of the last successful callback.
 func TestLeafImagePool_BatchReusesBuffersOfReplacedNodes(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, nil)
 	if err != nil {
 		t.Fatal(err)

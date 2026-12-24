@@ -17,6 +17,7 @@ import (
 )
 
 func TestDBCheckpointMovesCommittedWAL(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncFull, SyncNormal, SyncNone} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "db")
@@ -69,6 +70,7 @@ func TestDBCheckpointMovesCommittedWAL(t *testing.T) {
 }
 
 func TestSyncNoneSkipsAutomaticSync(t *testing.T) {
+	t.Parallel()
 	for _, threshold := range []uint64{1, 1 << 30} {
 		t.Run(fmt.Sprint(threshold), func(t *testing.T) {
 			syncCalls := 0
@@ -111,6 +113,7 @@ func TestSyncNoneSkipsAutomaticSync(t *testing.T) {
 }
 
 func TestDBCheckpointPersistsMainFile(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncFull, SyncNormal} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			fsys := newDiskFS(1, disk.Config{KeepChange: disk.Ratio{Num: 0, Den: 1}})
@@ -137,6 +140,7 @@ func TestDBCheckpointPersistsMainFile(t *testing.T) {
 }
 
 func TestDBCheckpointNoOpAndHandleErrors(t *testing.T) {
+	t.Parallel()
 	memory := OpenMemory()
 	if err := memory.Checkpoint(); err != nil {
 		t.Fatal(err)
@@ -171,6 +175,7 @@ func TestDBCheckpointNoOpAndHandleErrors(t *testing.T) {
 }
 
 func TestDBCheckpointFailures(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"main", "wal"} {
 		t.Run(step, func(t *testing.T) {
 			fsys := newDiskFS(1, disk.Config{SyncFault: disk.Ratio{Num: 1, Den: 1}})
@@ -218,6 +223,7 @@ func TestDBCheckpointFailures(t *testing.T) {
 }
 
 func TestDBCheckpointRetriesWALCleanup(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "db")
 	db, err := Open(path, 0600, nil)
 	if err != nil {
@@ -262,6 +268,7 @@ func TestDBCheckpointRetriesWALCleanup(t *testing.T) {
 // TestDBCheckpointDoesNotWaitForBackup checks that Checkpoint runs while a backup copies its snapshot.
 // A checkpoint after a later commit is partial until the backup ends, and the backup keeps its state.
 func TestDBCheckpointDoesNotWaitForBackup(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := Open(filepath.Join(dir, "db"), 0600, &Options{Synchronous: SyncNormal})
 	if err != nil {
@@ -323,6 +330,7 @@ func TestDBCheckpointDoesNotWaitForBackup(t *testing.T) {
 
 // TestDBCheckpointDoesNotWaitForView checks that a checkpoint runs while a View callback reads its snapshot.
 func TestDBCheckpointDoesNotWaitForView(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 30})
 	if err != nil {
 		t.Fatal(err)
@@ -368,6 +376,7 @@ func TestDBCheckpointDoesNotWaitForView(t *testing.T) {
 // TestCopyVisible_MissingLastPageKeepsVersions copies into a main file that ends before the target size.
 // The copy must fail and keep every version in the index, so a later checkpoint can retry.
 func TestCopyVisible_MissingLastPageKeepsVersions(t *testing.T) {
+	t.Parallel()
 	db, err := Open(filepath.Join(t.TempDir(), "db"), 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
 		t.Fatal(err)
@@ -404,6 +413,7 @@ func TestCopyVisible_MissingLastPageKeepsVersions(t *testing.T) {
 // So the checkpoint must remove every view before the truncate, and map the file again after it.
 // While a read operation holds a view, the free tail must wait, and a later checkpoint and Close must still succeed.
 func TestCheckpointShrinksFileUnderWindowsMappings(t *testing.T) {
+	t.Parallel()
 	fsys := newDiskFS(1, disk.Config{StaleMappings: true})
 	db, err := open(simulatedPath, 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 	if err != nil {
@@ -507,6 +517,7 @@ func TestCheckpointShrinksFileUnderWindowsMappings(t *testing.T) {
 // TestCheckpointWALCleanupFailureKeepsPendingTail fails the WAL cleanup of a complete checkpoint that could not truncate the file, because a read held a mapping.
 // The main file then holds every committed page, so the free tail must stay pending, and a later checkpoint or Close must remove it.
 func TestCheckpointWALCleanupFailureKeepsPendingTail(t *testing.T) {
+	t.Parallel()
 	fsys := newDiskFS(1, disk.Config{StaleMappings: true})
 	db, err := open(simulatedPath, 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 	if err != nil {
@@ -563,6 +574,7 @@ func TestCheckpointWALCleanupFailureKeepsPendingTail(t *testing.T) {
 // TestCheckpointKeepsWindowsViewWhileAReadIsPinned repeats a checkpoint that cannot shrink the file, because a read is pinned, under the Windows mapping rule of the simulated disk.
 // Each attempt used to drop the current view and map the file again, so replaced views grew by one for each checkpoint while the read ran.
 func TestCheckpointKeepsWindowsViewWhileAReadIsPinned(t *testing.T) {
+	t.Parallel()
 	fsys := newDiskFS(1, disk.Config{StaleMappings: true})
 	db, err := open(simulatedPath, 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 	if err != nil {
@@ -626,6 +638,7 @@ func TestCheckpointKeepsWindowsViewWhileAReadIsPinned(t *testing.T) {
 // TestCheckpointHeldBackKeepsWindowsView repeats a checkpoint that an older snapshot holds back, so it copies no page, under the Windows mapping rule of the simulated disk.
 // Such a checkpoint used to count a main-file write, so each one made the current view stale, mapped the file again, and kept the old view for the pinned read.
 func TestCheckpointHeldBackKeepsWindowsView(t *testing.T) {
+	t.Parallel()
 	fsys := newDiskFS(1, disk.Config{StaleMappings: true})
 	db, err := open(simulatedPath, 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40}, fsys)
 	if err != nil {
@@ -674,6 +687,7 @@ func TestCheckpointHeldBackKeepsWindowsView(t *testing.T) {
 // A Get that starts after Close set closing pins for a moment before it sees the flag, and it reads no page.
 // Close must still remove the free tail, under the Unix rule and under the Windows rule of the simulated disk.
 func TestCloseTruncatesTailUnderALatePin(t *testing.T) {
+	t.Parallel()
 	for _, windows := range []bool{false, true} {
 		t.Run(fmt.Sprintf("windows=%t", windows), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "database")

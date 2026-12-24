@@ -14,6 +14,7 @@ import (
 )
 
 func TestOpenMemory_TransactionsAndClose(t *testing.T) {
+	t.Parallel()
 	db := OpenMemory()
 	if db.Path() != "" || db.main.File != nil || db.wal != nil || db.main.LoadMapping() != nil || db.writeBatchQueue != nil {
 		t.Fatal("memory database has file resources or a write worker")
@@ -71,6 +72,7 @@ func TestOpenMemory_TransactionsAndClose(t *testing.T) {
 }
 
 func TestStorageModes_LargeEntriesAndStats(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"file", "memory"} {
 		t.Run(mode, func(t *testing.T) {
 			var db *DB
@@ -216,6 +218,7 @@ func TestStorageModes_LargeEntriesAndStats(t *testing.T) {
 }
 
 func TestOpenMemory_BackupDoesNotAccessFiles(t *testing.T) {
+	t.Parallel()
 	db := newMemoryTestDB(t)
 	path := filepath.Join(t.TempDir(), "existing")
 	if err := os.WriteFile(path, []byte("unchanged"), 0o600); err != nil {
@@ -252,6 +255,7 @@ func newMemoryTestDB(t *testing.T) *DB {
 }
 
 func TestOpenMemory_TreeGrowthScansAndPageReuse(t *testing.T) {
+	t.Parallel()
 	db := newMemoryTestDB(t)
 	const count = 1124
 	value := bytes.Repeat([]byte("x"), int(db.committedMeta().PageSize()/2))
@@ -377,6 +381,7 @@ func TestOpenMemory_TreeGrowthScansAndPageReuse(t *testing.T) {
 }
 
 func TestOpenMemory_NestedBucketRollback(t *testing.T) {
+	t.Parallel()
 	db := newMemoryTestDB(t)
 	if err := db.Update(func(tx *Tx) error {
 		bucket, err := tx.Bucket(testBucketName)
@@ -473,6 +478,7 @@ func TestOpenMemory_NestedBucketRollback(t *testing.T) {
 }
 
 func TestOpenMemory_ByteOwnership(t *testing.T) {
+	t.Parallel()
 	db := newMemoryTestDB(t)
 	key, value := []byte("key"), []byte("value")
 	if err := db.Put(testBucketName, key, value); err != nil {
@@ -510,6 +516,7 @@ func TestOpenMemory_ByteOwnership(t *testing.T) {
 }
 
 func TestOpenMemory_ConcurrentTransactions(t *testing.T) {
+	t.Parallel()
 	db := newMemoryTestDB(t)
 	if err := db.Put(testBucketName, []byte("counter"), []byte("0")); err != nil {
 		t.Fatal(err)

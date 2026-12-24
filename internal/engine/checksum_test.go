@@ -54,6 +54,7 @@ func checkDataPageFields(t *testing.T, db *DB, enabled bool) {
 }
 
 func TestDataPageChecksums_DefaultOff(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
@@ -85,6 +86,7 @@ func TestDataPageChecksums_DefaultOff(t *testing.T) {
 }
 
 func TestDataPageChecksums_ReopenAndBackup(t *testing.T) {
+	t.Parallel()
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "database")
@@ -142,6 +144,7 @@ func TestDataPageChecksums_ReopenAndBackup(t *testing.T) {
 }
 
 func TestDataPageChecksums_ReadCorruption(t *testing.T) {
+	t.Parallel()
 	for _, enabled := range []bool{false, true} {
 		for _, continued := range []bool{false, true} {
 			t.Run(fmt.Sprintf("enabled=%t/continued=%t", enabled, continued), func(t *testing.T) {
@@ -240,6 +243,7 @@ func TestDataPageChecksums_ReadCorruption(t *testing.T) {
 }
 
 func TestDataPageChecksums_ZeroCannotDisableProtectedPage(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone, DataPageChecksums: true})
 	if err != nil {
@@ -266,6 +270,7 @@ func TestDataPageChecksums_ZeroCannotDisableProtectedPage(t *testing.T) {
 }
 
 func TestDataPageChecksums_ControlPagesStayProtected(t *testing.T) {
+	t.Parallel()
 	for _, enabled := range []bool{false, true} {
 		for _, target := range []string{"metadata", "allocation", "WAL"} {
 			t.Run(fmt.Sprintf("enabled=%t/%s", enabled, target), func(t *testing.T) {
@@ -331,6 +336,7 @@ func TestDataPageChecksums_ControlPagesStayProtected(t *testing.T) {
 }
 
 func TestDataPageChecksums_RecoveryUsesWALMetadata(t *testing.T) {
+	t.Parallel()
 	for _, enabled := range []bool{false, true} {
 		for _, readOnly := range []bool{false, true} {
 			t.Run(fmt.Sprintf("enabled=%t/readOnly=%t", enabled, readOnly), func(t *testing.T) {

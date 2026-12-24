@@ -49,6 +49,7 @@ func readStats(t *testing.T, db *DB) Stats {
 }
 
 func TestStatsStorageAndWriteCounters(t *testing.T) {
+	t.Parallel()
 	db := openStatsDB(t, &Options{Synchronous: SyncNormal})
 	initial := readStats(t, db)
 	if initial.WALCommitCount != 0 || initial.WALBytesWritten != 0 || initial.CheckpointFailureCount != 0 || initial.LastCheckpointError != nil {
@@ -138,6 +139,7 @@ func TestStatsStorageAndWriteCounters(t *testing.T) {
 }
 
 func TestStatsWriteBatchCountsOneCommit(t *testing.T) {
+	t.Parallel()
 	db := openStatsDB(t, nil)
 	createBucket(t, db, []byte("data"))
 	before := readStats(t, db)
@@ -181,6 +183,7 @@ func TestStatsWriteBatchCountsOneCommit(t *testing.T) {
 }
 
 func TestStatsFailedCommit(t *testing.T) {
+	t.Parallel()
 	options := &Options{Synchronous: SyncFull, MaxWriteBatchSize: 1}
 	db := openStatsDB(t, options)
 	createBucket(t, db, []byte("data"))
@@ -226,6 +229,7 @@ func TestStatsFailedCommit(t *testing.T) {
 }
 
 func TestStatsSubKeepsCurrentState(t *testing.T) {
+	t.Parallel()
 	var before, after Stats
 	old, current := reflect.ValueOf(&before).Elem(), reflect.ValueOf(&after).Elem()
 	counters := map[string]bool{
@@ -273,6 +277,7 @@ func TestStatsSubKeepsCurrentState(t *testing.T) {
 }
 
 func TestStatsAutomaticCheckpointFailure(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNormal, SyncFull} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			db := openStatsDB(t, &Options{Synchronous: mode, CheckpointThresholdBytes: 1})
@@ -323,6 +328,7 @@ func TestStatsAutomaticCheckpointFailure(t *testing.T) {
 }
 
 func TestStatsCheckpointSyncFailure(t *testing.T) {
+	t.Parallel()
 	db := openStatsDB(t, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: ^uint64(0)})
 	createBucket(t, db, []byte("data"))
 	before := readStats(t, db)
@@ -356,6 +362,7 @@ func TestStatsCheckpointSyncFailure(t *testing.T) {
 // TestStatsConcurrentReadersKeepCacheUnchanged checks that concurrent readers keep the cache size and statistics unchanged.
 // Readers mark each cached node that they use, so CLOCK eviction keeps the nodes that only readers use.
 func TestStatsConcurrentReadersKeepCacheUnchanged(t *testing.T) {
+	t.Parallel()
 	db := openStatsDB(t, &Options{Synchronous: SyncNone, CheckpointThresholdBytes: 1})
 	createBucket(t, db, []byte("data"))
 	recordCount := int(db.committedMeta().PageSize() / 64)
@@ -418,6 +425,7 @@ func TestStatsConcurrentReadersKeepCacheUnchanged(t *testing.T) {
 }
 
 func TestBucketStatsIncludesNestedAndUncommittedData(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNone, SyncFull} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			db := openStatsDB(t, &Options{Synchronous: mode})
@@ -508,6 +516,7 @@ func TestBucketStatsIncludesNestedAndUncommittedData(t *testing.T) {
 }
 
 func TestBucketStatsDeletedHandle(t *testing.T) {
+	t.Parallel()
 	db := openStatsDB(t, &Options{Synchronous: SyncNone})
 	if err := db.Update(func(tx *Tx) error {
 		parent, err := tx.CreateBucket([]byte("parent"))
@@ -531,6 +540,7 @@ func TestBucketStatsDeletedHandle(t *testing.T) {
 }
 
 func TestStatsReadOnlyRecoveredWAL(t *testing.T) {
+	t.Parallel()
 	source := openStatsDB(t, &Options{Synchronous: SyncNormal})
 	createBucket(t, source, []byte("data"))
 	value := bytes.Repeat([]byte("v"), 3*int(source.committedMeta().PageSize()))
@@ -579,6 +589,7 @@ func TestStatsReadOnlyRecoveredWAL(t *testing.T) {
 }
 
 func TestBucketStatsIncludesContinuationStorage(t *testing.T) {
+	t.Parallel()
 	for _, largeKeys := range []bool{false, true} {
 		t.Run(fmt.Sprintf("large-keys=%t", largeKeys), func(t *testing.T) {
 			db := openStatsDB(t, &Options{Synchronous: SyncNone})

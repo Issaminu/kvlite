@@ -23,6 +23,7 @@ func noPatchBase(page.ID) (wal.CommittedPage, bool) {
 }
 
 func TestRecovery_ZeroFilledWALHeaderOpens(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, nil)
 	if err != nil {
@@ -53,6 +54,7 @@ func TestRecovery_ZeroFilledWALHeaderOpens(t *testing.T) {
 // A person can delete a database file and keep its WAL.
 // Open then copied the pages of that WAL into the new file, and every later Open failed with "read allocation page 2: EOF".
 func TestRecovery_EmptyMainFileIgnoresTheWAL(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncFull, CheckpointThresholdBytes: 1 << 30})
 	if err != nil {
@@ -138,6 +140,7 @@ func (file *walSyncCountFile) Sync() error {
 // Close removes the WAL, and the Open of a cleanly closed database does not create it again: the first commit does.
 // So a session without commits creates and removes no file.
 func TestRecovery_CleanOpenCreatesWALAtFirstCommit(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, nil)
 	if err != nil {
@@ -187,6 +190,7 @@ func TestRecovery_CleanOpenCreatesWALAtFirstCommit(t *testing.T) {
 // A WAL that Open finds comes from a process that did not close the database.
 // A writable Open must sync it before it returns, also when it holds no record (see open).
 func TestRecovery_FoundEmptyWALIsSyncedBeforeOpenReturns(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, nil)
 	if err != nil {
@@ -214,6 +218,7 @@ func TestRecovery_FoundEmptyWALIsSyncedBeforeOpenReturns(t *testing.T) {
 }
 
 func TestRecovery_PartialCheckpoint(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name      string
 		checksums bool
@@ -335,6 +340,7 @@ func TestRecovery_PartialCheckpoint(t *testing.T) {
 }
 
 func TestRecovery_IncompleteWALTail(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{CheckpointThresholdBytes: 1 << 30})
 	if err != nil {
@@ -498,6 +504,7 @@ func TestRecovery_IncompleteWALTail(t *testing.T) {
 }
 
 func TestRecovery_UsesSyncMode(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncFull, SyncNormal, SyncNone} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "database")
@@ -577,6 +584,7 @@ func TestRecovery_UsesSyncMode(t *testing.T) {
 // a non-metadata page at offset 65536 (nor fail when both metadata copies are unreadable or carry a
 // corrupted power-of-two page size) while the WAL holds valid committed metadata.
 func TestRecovery_TornMainMetaRecoversFromWALMetadataPageSize(t *testing.T) {
+	t.Parallel()
 	const dbPageSize = 8192
 
 	for _, test := range []struct {
@@ -688,6 +696,7 @@ func TestRecovery_TornMainMetaRecoversFromWALMetadataPageSize(t *testing.T) {
 // Metadata page 1 was not at the operating-system page size, so Open read the WAL with 49152 and took the 16384 metadata from the WAL.
 // The recovery checkpoint then wrote each page at 3 times its offset and cleared the WAL, and every later Open failed.
 func TestRecovery_DamagedMetadataPageSizeKeepsCommittedData(t *testing.T) {
+	t.Parallel()
 	const databasePageSize, hostPageSize = 16384, 4096
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := open(path, 0o600, &Options{CheckpointThresholdBytes: 1 << 40, pageSize: databasePageSize}, fileio.OSFS{})
@@ -765,6 +774,7 @@ func TestRecovery_DamagedMetadataPageSizeKeepsCommittedData(t *testing.T) {
 // So Open tries every supported page size, as bbolt does.
 // Before, every Open of such a file failed, although page 1 and the WAL were intact.
 func TestRecovery_FindsMetadataPage1AfterPage0Damage(t *testing.T) {
+	t.Parallel()
 	const databasePageSize, hostPageSize = 16384, 4096
 	for _, test := range []struct {
 		name         string
@@ -842,6 +852,7 @@ func TestRecovery_FindsMetadataPage1AfterPage0Damage(t *testing.T) {
 }
 
 func TestCommittedWALRecords_StopsAtInvalidTransaction(t *testing.T) {
+	t.Parallel()
 	stable := wal.WALRecord{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: 3, TxID: 1}}
 	marker := wal.WALRecord{Header: wal.RecordHeader{Type: wal.RecordTypeCommit, TxID: 2}}
 	for _, fault := range []string{"empty", "mismatch", "mixed-records", "page-id", "payload"} {
@@ -873,6 +884,7 @@ func TestCommittedWALRecords_StopsAtInvalidTransaction(t *testing.T) {
 }
 
 func TestOpenIgnoresDroppedAllocationSegmentInWAL(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name     string
 		readOnly bool
@@ -942,6 +954,7 @@ func TestOpenIgnoresDroppedAllocationSegmentInWAL(t *testing.T) {
 }
 
 func TestRecoverySkipsOldPatchesAfterFreeOrFullNode(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
@@ -975,6 +988,7 @@ func TestRecoverySkipsOldPatchesAfterFreeOrFullNode(t *testing.T) {
 // TestRecoveryRejectsPatchWithoutCompleteImage checks that recovery never uses a main-file page as the base of a patch.
 // The first change to a page after a checkpoint is a complete image, so a WAL that has a patch without one is invalid.
 func TestRecoveryRejectsPatchWithoutCompleteImage(t *testing.T) {
+	t.Parallel()
 	for _, recordType := range []wal.RecordType{wal.RecordTypeBytePatch, wal.RecordTypeEntryPatch} {
 		t.Run(fmt.Sprintf("type=%d", recordType), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "database")
@@ -995,6 +1009,7 @@ func TestRecoveryRejectsPatchWithoutCompleteImage(t *testing.T) {
 
 // TestMixedPatchChainRecoversInReadOnlyAndWritableModes replays one leaf from a chain of byte patches and entry patches.
 func TestMixedPatchChainRecoversInReadOnlyAndWritableModes(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	name := []byte("bucket")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNormal})
@@ -1098,6 +1113,7 @@ func TestMixedPatchChainRecoversInReadOnlyAndWritableModes(t *testing.T) {
 }
 
 func TestEntryPatchWALRecoversInReadOnlyAndWritableModes(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	name := []byte("bucket")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNormal})
@@ -1218,6 +1234,7 @@ func TestEntryPatchWALRecoversInReadOnlyAndWritableModes(t *testing.T) {
 }
 
 func TestEntryPatchWALReplayAfterCheckpointWrite(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	name := []byte("bucket")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNormal})
@@ -1285,6 +1302,7 @@ func TestEntryPatchWALReplayAfterCheckpointWrite(t *testing.T) {
 }
 
 func TestEntryPatchWALReplayAfterFailedCleanupAndMoreWrites(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	name := []byte("bucket")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNormal})
@@ -1360,6 +1378,7 @@ func TestEntryPatchWALReplayAfterFailedCleanupAndMoreWrites(t *testing.T) {
 }
 
 func TestMetaFromCommittedRecords_RejectsInvalidPageSize(t *testing.T) {
+	t.Parallel()
 	encoded := page.EncodeMeta(page.NewMeta(4096))
 	binary.LittleEndian.PutUint64(encoded[8:16], uint64(MaxValueSize+1))
 	meta, err := page.DecodeMeta(encoded)
@@ -1386,6 +1405,7 @@ func TestMetaFromCommittedRecords_RejectsInvalidPageSize(t *testing.T) {
 // Every page size of KVLite is a power of two, as in SQLite.
 // One changed bit turns a power of two into a value that is not a power of two, so validation finds that damage although the checksum matches.
 func TestValidateMeta_RejectsPageSizeThatIsNotAPowerOfTwo(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		pageSize int64
 		valid    bool
@@ -1408,6 +1428,7 @@ func TestValidateMeta_RejectsPageSizeThatIsNotAPowerOfTwo(t *testing.T) {
 }
 
 func TestMetaFromCommittedRecords_NoMetadata(t *testing.T) {
+	t.Parallel()
 	meta, err := metaFromCommittedRecords([]wal.WALRecord{{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: 2, TxID: 1}}})
 	if err != nil || meta != nil {
 		t.Fatalf("metadata without metadata record: meta=%v err=%v", meta, err)
@@ -1415,6 +1436,7 @@ func TestMetaFromCommittedRecords_NoMetadata(t *testing.T) {
 }
 
 func TestLoadCommittedIntoIndex_RejectsInvalidLeafDescriptor(t *testing.T) {
+	t.Parallel()
 	meta := page.NewMeta(4096)
 	node := btree.NewLeafNode(meta.Root())
 	if err := node.InsertEntry(btree.NewEntry(0, []byte("key"), []byte("value"))); err != nil {
@@ -1457,6 +1479,7 @@ func closeWithoutCheckpoint(t *testing.T, db *DB) {
 }
 
 func TestRecovery_SyncNoneWAL(t *testing.T) {
+	t.Parallel()
 	for _, readOnly := range []bool{false, true} {
 		t.Run(fmt.Sprintf("readonly=%t", readOnly), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "db")
@@ -1488,6 +1511,7 @@ func TestRecovery_SyncNoneWAL(t *testing.T) {
 
 // TestAllocationBytePatchRecoversInReadOnlyAndWritableModes rebuilds an allocation page from a complete WAL image and later byte patches.
 func TestAllocationBytePatchRecoversInReadOnlyAndWritableModes(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	name := []byte("bucket")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNormal})
@@ -1543,6 +1567,7 @@ func TestAllocationBytePatchRecoversInReadOnlyAndWritableModes(t *testing.T) {
 
 // TestContinuedNodeBytePatchRecoversInReadOnlyAndWritableModes rebuilds a continued leaf from complete WAL page images and later byte patches.
 func TestContinuedNodeBytePatchRecoversInReadOnlyAndWritableModes(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	name := []byte("bucket")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNormal})

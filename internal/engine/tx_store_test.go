@@ -46,6 +46,7 @@ func largeDeleteFixture(t *testing.T, mode Sync, checksums bool) (*DB, string, [
 }
 
 func TestLargeLeafDeleteRollbackRetirementAndRecovery(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNone, SyncNormal, SyncFull} {
 		for _, checksums := range []bool{false, true} {
 			t.Run(fmt.Sprintf("mode=%d/checksums=%t", mode, checksums), func(t *testing.T) {
@@ -137,6 +138,7 @@ func TestLargeLeafDeleteRollbackRetirementAndRecovery(t *testing.T) {
 }
 
 func TestLargeLeafDeleteWALFailure(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNormal, SyncFull} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			db, path, entries := largeDeleteFixture(t, mode, true)
@@ -251,6 +253,7 @@ func testDeleteEntries(t *testing.T, store *txTreeStore, node *btree.MutableNode
 }
 
 func TestWriteTransactionReadsDoNotDecodeNodes(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "read-only-nodes.db")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
@@ -314,6 +317,7 @@ func TestWriteTransactionReadsDoNotDecodeNodes(t *testing.T) {
 }
 
 func TestReadNodeAndCheckNodeIgnoreDecodedMainFileCache(t *testing.T) {
+	t.Parallel()
 	for _, checksums := range []bool{false, true} {
 		t.Run(fmt.Sprint(checksums), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "cache.db")

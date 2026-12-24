@@ -19,6 +19,7 @@ import (
 )
 
 func TestBackupLiveSnapshot(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncFull, SyncNormal, SyncNone} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			dir := t.TempDir()
@@ -137,6 +138,7 @@ func TestBackupLiveSnapshot(t *testing.T) {
 }
 
 func TestBackupReadOnlyWAL(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := openDB(filepath.Join(dir, "source.db"))
 	if err != nil {
@@ -178,6 +180,7 @@ func TestBackupReadOnlyWAL(t *testing.T) {
 }
 
 func TestBackupContinuedTree(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []Sync{SyncNormal, SyncFull} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
 			dir := t.TempDir()
@@ -236,6 +239,7 @@ func TestBackupContinuedTree(t *testing.T) {
 }
 
 func TestBackupFailureAndPaths(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := openDB(filepath.Join(dir, "source.db"))
 	if err != nil {
@@ -286,6 +290,7 @@ func TestBackupFailureAndPaths(t *testing.T) {
 }
 
 func TestBackupCloseWaits(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := openDB(filepath.Join(dir, "source.db"))
 	if err != nil {
@@ -320,6 +325,7 @@ func TestBackupCloseWaits(t *testing.T) {
 }
 
 func TestBackupProcessExit(t *testing.T) {
+	t.Parallel()
 	if phase := os.Getenv("KVLITE_BACKUP_EXIT_PHASE"); phase != "" {
 		dir := os.Getenv("KVLITE_BACKUP_EXIT_DIR")
 		db, err := Open(filepath.Join(dir, "source.db"), 0600, &Options{Synchronous: SyncFull, CheckpointThresholdBytes: 1 << 30})
@@ -407,6 +413,7 @@ func TestBackupProcessExit(t *testing.T) {
 }
 
 func TestBackupSyncMode(t *testing.T) {
+	t.Parallel()
 	for _, readOnly := range []bool{false, true} {
 		for _, mode := range []Sync{SyncDefault, SyncFull, SyncNormal, SyncNone} {
 			t.Run(fmt.Sprintf("readonly=%t/mode=%d", readOnly, mode), func(t *testing.T) {
@@ -453,6 +460,7 @@ func TestBackupSyncMode(t *testing.T) {
 }
 
 func TestBackupSyncFailure(t *testing.T) {
+	t.Parallel()
 	for _, failDirectory := range []bool{false, true} {
 		t.Run(fmt.Sprintf("directory=%t", failDirectory), func(t *testing.T) {
 			dir := t.TempDir()
@@ -495,6 +503,7 @@ func TestBackupSyncFailure(t *testing.T) {
 }
 
 func TestBackupRawSpanAcrossAllocationFrames(t *testing.T) {
+	t.Parallel()
 	path, bucket, entries, _ := writeContinuedReadDatabase(t, true)
 	source, err := Open(path, 0600, &Options{ReadOnly: true})
 	if err != nil {
@@ -519,6 +528,7 @@ func TestBackupRawSpanAcrossAllocationFrames(t *testing.T) {
 }
 
 func TestBackupNestedRawSpanChecksums(t *testing.T) {
+	t.Parallel()
 	for _, pendingWAL := range []bool{false, true} {
 		t.Run(fmt.Sprintf("WAL=%t", pendingWAL), func(t *testing.T) {
 			dir := t.TempDir()
@@ -659,6 +669,7 @@ func (file *statHookFile) Stat() (os.FileInfo, error) {
 // TestBackup_CheckpointBetweenSaveAndStat checks a backup when a checkpoint grows the main file and removes page versions right after Backup reads the file size.
 // Backup saves the versions before it reads the size, so either the saved versions or the larger file hold every page.
 func TestBackup_CheckpointBetweenSaveAndStat(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := Open(filepath.Join(dir, "database"), 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 40})
 	if err != nil {
