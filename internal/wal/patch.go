@@ -14,7 +14,7 @@ import (
 const bytePatchRangeHeaderSize = 8
 
 // appendLimitedByteRanges stops before a dense edit copies a complete value
-// into a temporary patch. The full-image encoder handles that case.
+// into a temporary patch. The complete image record handles that case.
 func appendLimitedByteRanges(patch []byte, offset int, base, target []byte, limit int) ([]byte, bool) {
 	for at := 0; at < len(target); {
 		if at != 0 && bytes.Equal(base[at:], target[at:]) {
@@ -228,36 +228,50 @@ func appendEntryPatchDelete(patch []byte, key []byte) []byte {
 	return append(patch, key...)
 }
 
-// appendEntryPatch appends the set and delete operations that change base into target, two leaves or two branches.
+// appendEntryPatch appends the set and delete operations that change base into target, two leaf images or two branch images.
+// Both must be checked images (see [btree.Node.EntryAt]).
 // It merges both sorted entry lists once. An entry with equal key, flags, and value makes no operation.
 // A branch entry is a separator key with zero flags, and its value is the 8-byte ID of the child on its right side (see entryPatchEntry).
+// head and tail count the first and the last entries of target that equal those of base, so they need no operation.
+// The counts can overlap, and zero counts are always valid.
 // It returns false without new bytes when the node types differ, when a branch changes its first child, or when the payload would not be smaller than limit.
-func appendEntryPatch(patch []byte, base, target *btree.MutableNode, limit int) ([]byte, bool) {
+func appendEntryPatch(patch []byte, base, target btree.Node, head, tail, limit int) ([]byte, bool) {
 	if base.IsLeaf() != target.IsLeaf() {
 		return patch, false
 	}
+	leaf := base.IsLeaf()
 	// No separator owns the first child, so an entry patch cannot change it.
-	if !base.IsLeaf() && (len(base.Children) != base.EntryCount()+1 || len(target.Children) != target.EntryCount()+1 || base.Children[0] != target.Children[0]) {
+	if !leaf && base.ChildAt(0) != target.ChildAt(0) {
 		return patch, false
 	}
 	start := len(patch)
-	leaf := base.IsLeaf()
+	// Only the entries between the unchanged leading and trailing entries can need an operation.
+	limitEntries := min(base.EntryCount(), target.EntryCount())
+	prefix := min(head, limitEntries)
+	suffix := min(tail, limitEntries-prefix)
+	baseCount, targetCount := base.EntryCount()-suffix, target.EntryCount()-suffix
 	var child [page.IDSize]byte
-	baseIndex, targetIndex := 0, 0
-	for baseIndex < base.EntryCount() || targetIndex < target.EntryCount() {
+	baseIndex, targetIndex := prefix, prefix
+	for baseIndex < baseCount || targetIndex < targetCount {
+		// A run of equal entries needs no operation, and it takes few comparisons.
+		if run := btree.CommonEntries(base, target, baseIndex, targetIndex, min(baseCount-baseIndex, targetCount-targetIndex)); run > 0 {
+			baseIndex += run
+			targetIndex += run
+			continue
+		}
 		// A negative comparison deletes a base entry. A positive comparison sets a new target entry.
 		var comparison int
 		switch {
-		case baseIndex == base.EntryCount():
+		case baseIndex == baseCount:
 			comparison = 1
-		case targetIndex == target.EntryCount():
+		case targetIndex == targetCount:
 			comparison = -1
 		default:
-			comparison = bytes.Compare(base.EntryAt(baseIndex).Key(), target.EntryAt(targetIndex).Key())
+			comparison = bytes.Compare(entryPatchKey(base, baseIndex), entryPatchKey(target, targetIndex))
 		}
 		switch {
 		case comparison < 0:
-			key := base.EntryAt(baseIndex).Key()
+			key := entryPatchKey(base, baseIndex)
 			if len(patch)-start+entryPatchDeleteHeaderSize+len(key) >= limit {
 				return patch[:start], false
 			}
@@ -265,7 +279,7 @@ func appendEntryPatch(patch []byte, base, target *btree.MutableNode, limit int) 
 			baseIndex++
 			continue
 		case comparison == 0:
-			same := sameEntryPatchEntry(base, baseIndex, target, targetIndex, leaf)
+			same := sameEntryPatchEntry(base, baseIndex, target, targetIndex)
 			baseIndex++
 			if same {
 				targetIndex++
@@ -282,11 +296,19 @@ func appendEntryPatch(patch []byte, base, target *btree.MutableNode, limit int) 
 	return patch, true
 }
 
+// entryPatchKey returns the key of entry index of a checked leaf, or separator index of a checked branch.
+func entryPatchKey(node btree.Node, index int) []byte {
+	if node.IsLeaf() {
+		return node.EntryAt(index).Key()
+	}
+	return node.SeparatorAt(index)
+}
+
 // sameEntryPatchEntry reports whether entry baseIndex of base and entry targetIndex of target, which have the same key, store the same flags and value in an entry patch.
-// leaf selects the node type of both nodes. A branch compares the IDs of the right children as integers, so it needs no encoded copy of them.
-func sameEntryPatchEntry(base *btree.MutableNode, baseIndex int, target *btree.MutableNode, targetIndex int, leaf bool) bool {
-	if !leaf {
-		return base.Children[baseIndex+1] == target.Children[targetIndex+1]
+// A branch compares the IDs of the right children as integers, so it needs no byte copy of them.
+func sameEntryPatchEntry(base btree.Node, baseIndex int, target btree.Node, targetIndex int) bool {
+	if !base.IsLeaf() {
+		return base.ChildAt(baseIndex+1) == target.ChildAt(targetIndex+1)
 	}
 	before, after := base.EntryAt(baseIndex), target.EntryAt(targetIndex)
 	return before.Flags() == after.Flags() && bytes.Equal(before.Value(), after.Value())
@@ -294,17 +316,17 @@ func sameEntryPatchEntry(base *btree.MutableNode, baseIndex int, target *btree.M
 
 // entryPatchEntry returns the key, flags, and value that an entry patch stores for entry index of node.
 // A leaf returns its stored entry.
-// A branch returns separator index with zero flags, and the ID of the child on its right side, encoded into child.
-func entryPatchEntry(node *btree.MutableNode, index int, child *[page.IDSize]byte) ([]byte, uint32, []byte) {
-	entry := node.EntryAt(index)
+// A branch returns separator index with zero flags, and the ID of the child on its right side, written into child.
+func entryPatchEntry(node btree.Node, index int, child *[page.IDSize]byte) ([]byte, uint32, []byte) {
 	if node.IsLeaf() {
+		entry := node.EntryAt(index)
 		return entry.Key(), entry.Flags(), entry.Value()
 	}
-	binary.LittleEndian.PutUint64(child[:], uint64(node.Children[index+1]))
-	return entry.Key(), 0, child[:]
+	binary.LittleEndian.PutUint64(child[:], uint64(node.ChildAt(index+1)))
+	return node.SeparatorAt(index), 0, child[:]
 }
 
-// ApplyEntryPatch applies the operations of an encoded entry patch to node.
+// ApplyEntryPatch applies the operations of an entry patch to node.
 // A [RecordTypeEntryPatch] payload changes the entries of one logical leaf or branch.
 // Each operation names an entry by its key. The payload contains operations in ascending key order.
 // Each operation has this layout:
@@ -325,27 +347,31 @@ func entryPatchEntry(node *btree.MutableNode, index int, child *[page.IDSize]byt
 // Delete removes the entry that has the key. That entry must exist.
 // A branch patch cannot change the first child page ID. That change needs a complete image.
 //
-// node must be the image that the earlier WAL records of the page give, because Commit compares that image with the final node.
-// node must be a decoded leaf or branch. The caller preserves its span size.
-// Set operations copy their key and value bytes. An empty patch makes no change.
+// image must be the compact node image that the earlier WAL records of the page give, because Commit compares that image with the final image.
+// image must also be checked, as [ValidateNodeImage] checks it, because the image functions copy it without checks.
+// ApplyEntryPatch returns the changed image in new storage, and image stays unchanged.
+// Set operations copy their key and value bytes.
+// An empty patch returns image.
 // It does not limit the size of the result. The caller checks it.
-// It returns an error that wraps [page.ErrInvalid] when the patch is invalid for node. Then node can be partly changed.
-func ApplyEntryPatch(node *btree.MutableNode, patch []byte) error {
+// It returns an error that wraps [page.ErrInvalid] when image or the patch is invalid.
+func ApplyEntryPatch(image, patch []byte) ([]byte, error) {
+	// The node shares image until its first change, so image stays unchanged.
+	node := btree.ShareImage(image)
 	var previous []byte
 	for offset := 0; offset < len(patch); {
 		if len(patch)-offset < entryPatchDeleteHeaderSize {
-			return fmt.Errorf("read entry patch operation header: %w", page.ErrInvalid)
+			return nil, fmt.Errorf("read entry patch operation header: %w", page.ErrInvalid)
 		}
 		operation := patch[offset]
 		keySize := int(binary.LittleEndian.Uint16(patch[offset+1 : offset+3]))
 		offset += entryPatchDeleteHeaderSize
 		if keySize == 0 || keySize > btree.MaxKeySize || len(patch)-offset < keySize {
-			return fmt.Errorf("read entry patch key: %w", page.ErrInvalid)
+			return nil, fmt.Errorf("read entry patch key: %w", page.ErrInvalid)
 		}
 		key := patch[offset : offset+keySize]
 		offset += keySize
 		if previous != nil && bytes.Compare(previous, key) >= 0 {
-			return fmt.Errorf("read entry patch key order: %w", page.ErrInvalid)
+			return nil, fmt.Errorf("read entry patch key order: %w", page.ErrInvalid)
 		}
 		previous = key
 
@@ -359,37 +385,37 @@ func ApplyEntryPatch(node *btree.MutableNode, patch []byte) error {
 			}
 		case entryPatchSet:
 			if len(patch)-offset < entryPatchSetHeaderSize-entryPatchDeleteHeaderSize {
-				return fmt.Errorf("read entry patch value header: %w", page.ErrInvalid)
+				return nil, fmt.Errorf("read entry patch value header: %w", page.ErrInvalid)
 			}
 			flags := binary.LittleEndian.Uint32(patch[offset : offset+4])
 			valueSize := uint64(binary.LittleEndian.Uint32(patch[offset+4 : offset+8]))
 			offset += entryPatchSetHeaderSize - entryPatchDeleteHeaderSize
 			if valueSize > uint64(len(patch)-offset) {
-				return fmt.Errorf("read entry patch value: %w", page.ErrInvalid)
+				return nil, fmt.Errorf("read entry patch value: %w", page.ErrInvalid)
 			}
 			value := patch[offset : offset+int(valueSize)]
 			offset += int(valueSize)
 			if node.IsLeaf() {
 				if flags&^btree.BucketLeafFlag != 0 || flags&btree.BucketLeafFlag != 0 && len(value) != page.IDSize {
-					return fmt.Errorf("read entry patch leaf flags: %w", page.ErrInvalid)
+					return nil, fmt.Errorf("read entry patch leaf flags: %w", page.ErrInvalid)
 				}
 				err = node.InsertOrReplaceLeafEntry(btree.NewEntry(flags, key, value))
 			} else {
 				if flags != 0 || len(value) != page.IDSize {
-					return fmt.Errorf("read entry patch branch child: %w", page.ErrInvalid)
+					return nil, fmt.Errorf("read entry patch branch child: %w", page.ErrInvalid)
 				}
 				child := page.ID(binary.LittleEndian.Uint64(value))
 				if page.IsMetaID(child) {
-					return fmt.Errorf("read entry patch branch child %d: %w", child, page.ErrInvalid)
+					return nil, fmt.Errorf("read entry patch branch child %d: %w", child, page.ErrInvalid)
 				}
 				err = node.InsertOrReplaceSeparator(key, child)
 			}
 		default:
-			return fmt.Errorf("read entry patch operation %d: %w", operation, page.ErrInvalid)
+			return nil, fmt.Errorf("read entry patch operation %d: %w", operation, page.ErrInvalid)
 		}
 		if err != nil {
-			return fmt.Errorf("apply entry patch to page %d: %w: %w", node.PageID(), page.ErrInvalid, err)
+			return nil, fmt.Errorf("apply entry patch to page %d: %w: %w", node.PageID(), page.ErrInvalid, err)
 		}
 	}
-	return nil
+	return node.Image(), nil
 }

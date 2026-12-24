@@ -183,15 +183,9 @@ func checkBackupPages(file io.ReaderAt, allocation *allocationBitmap, pages map[
 		}
 		if committed, inWAL := pages[id]; inWAL {
 			if committed.Header.Type == wal.RecordTypeNode {
-				count := 0
-				if committed.Node != nil {
-					count = btree.NodePageCount(committed.Node, allocation.pageSize)
-				} else {
-					var err error
-					count, err = btree.EncodedNodePageCount(committed.Payload, id, allocation.pageSize)
-					if err != nil {
-						return err
-					}
+				count, err := btree.NodeSpan(committed.Payload, id, allocation.pageSize)
+				if err != nil {
+					return err
 				}
 				id += page.ID(count - 1)
 			}
@@ -204,7 +198,7 @@ func checkBackupPages(file io.ReaderAt, allocation *allocationBitmap, pages map[
 		if _, err := file.ReadAt(first, int64(id)*allocation.pageSize); err != nil {
 			return err
 		}
-		count, err := btree.EncodedNodePageCount(first, id, allocation.pageSize)
+		count, err := btree.NodeSpan(first, id, allocation.pageSize)
 		if err != nil {
 			return err
 		}

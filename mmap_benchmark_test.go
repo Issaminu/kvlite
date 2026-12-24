@@ -12,7 +12,7 @@ import (
 )
 
 // BenchmarkGet_LargeUniform measures point reads across a database that is
-// larger than the former decoded page cache.
+// larger than the former page cache.
 func BenchmarkGet_LargeUniform(b *testing.B) {
 	path, db, keys := prepareLargeGetBenchmark(b)
 	if err := db.Close(); err != nil {
@@ -169,7 +169,7 @@ func benchmarkLargeUniformGets(b *testing.B, db *DB, keys [][]byte) {
 }
 
 // BenchmarkCursorSeekParallel measures parallel read transactions that seek and read ten entries.
-// Read-only cursors borrow encoded nodes from the transaction-pinned storage.
+// Read-only cursors borrow node images from the transaction-pinned storage.
 func BenchmarkCursorSeekParallel(b *testing.B) {
 	path, db, keys := prepareLargeGetBenchmark(b)
 	if err := db.Close(); err != nil {

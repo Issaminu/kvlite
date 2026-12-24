@@ -68,6 +68,11 @@ type index struct {
 	released atomic.Pointer[snapshot]
 	// cleanMu serializes [index.cleanUp] with the checkpoint steps that remove versions. A commit does not take it.
 	cleanMu sync.Mutex
+	// unreadImages holds pooled node images that [index.cleanUp] unlinked after no live snapshot could read them.
+	// cleanMu guards unreadImages; maxUnreadImages bounds its length when readers release snapshots without a writer.
+	unreadImages    [][]byte
+	maxUnreadImages int
+	hasUnreadImages atomic.Bool
 	// checkpointedTxID is the highest transaction whose pages were already copied to the main file.
 	// The index holds no version <= checkpointedTxID, so a checkpoint has new work only after oldestLive() moves past it.
 	checkpointedTxID wal.TxID
@@ -316,9 +321,7 @@ func (index *index) committedPageCount(pageSize int64) int {
 		record := &version.Page
 		switch record.Header.Type {
 		case wal.RecordTypeNode:
-			if record.Node != nil {
-				count += btree.NodePageCount(record.Node, pageSize)
-			} else if pages, err := btree.EncodedNodePageCount(record.Payload, record.Header.PageID, pageSize); err == nil {
+			if pages, err := btree.NodeSpan(record.Payload, record.Header.PageID, pageSize); err == nil {
 				count += pages
 			}
 		case wal.RecordTypeAllocation, wal.RecordTypeMeta:
@@ -551,6 +554,10 @@ func (index *index) cleanUp(s *snapshot) {
 			older.reads.held = append(older.reads.held, version)
 		} else {
 			index.unlink(version)
+			if version.Page.Pooled && (index.maxUnreadImages == 0 || len(index.unreadImages) < index.maxUnreadImages) {
+				index.unreadImages = append(index.unreadImages, version.Page.Payload)
+				index.hasUnreadImages.Store(true)
+			}
 		}
 	}
 	newer.older = older

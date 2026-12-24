@@ -36,7 +36,7 @@ func BenchmarkRepeatedCheckpoint(b *testing.B) {
 					if err := node.InsertEntry(btree.NewEntry(0, []byte("key"), make([]byte, 128))); err != nil {
 						b.Fatal(err)
 					}
-					pages = append(pages, CommittedPage{Header: RecordHeader{Type: RecordTypeNode, PageID: id}, Node: node})
+					pages = append(pages, CommittedPage{Header: RecordHeader{Type: RecordTypeNode, PageID: id}, Payload: node.Image()})
 				}
 				if err := log.CopyPages(main, pages, checksums); err != nil {
 					b.Fatal(err)

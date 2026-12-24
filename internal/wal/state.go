@@ -1,13 +1,11 @@
 package wal
 
 import (
-	"encoding/binary"
 	"fmt"
 	"io"
 	"slices"
 
 	"github.com/Issaminu/kvlite/internal/btree"
-	"github.com/Issaminu/kvlite/internal/checksum"
 	"github.com/Issaminu/kvlite/internal/fileio"
 	"github.com/Issaminu/kvlite/internal/page"
 )
@@ -31,14 +29,13 @@ type Config struct {
 }
 
 // CommittedPage is the latest committed image at a node head, allocation page, or metadata page.
-// A node image can cover several consecutive physical pages. It holds Node or Payload.
-// Allocation and metadata pages hold Payload.
+// A node image can cover several consecutive physical pages.
 type CommittedPage struct {
 	Header RecordHeader
-	// Payload holds a recovered node image, a complete allocation page, or encoded metadata.
+	// Payload holds a compact node image, a complete allocation page, or encoded metadata.
 	Payload []byte
-	// Node holds an immutable committed data node from the current process. A page must not hold both Node and Payload.
-	Node *btree.MutableNode
+	// Pooled is true when Payload is the pooled image of a [NodeRecord], so its owner can use the storage again after no reader can read this image.
+	Pooled bool
 }
 
 func New(config Config) *WAL {
@@ -122,36 +119,25 @@ func checkpointRecordPages(record *CommittedPage, pageSize int64) (int, error) {
 		return 0, page.ErrInvalid
 	}
 	var count int
-	if record.Node != nil {
-		if record.Header.Type != RecordTypeNode || page.IsMetaID(record.Header.PageID) || record.Header.PageID != record.Node.PageID() || record.Payload != nil ||
-			int64(btree.WALNodeEncodedSize(record.Node)) > MaxNodeImageSize {
+	switch record.Header.Type {
+	case RecordTypeNode:
+		var err error
+		count, err = ValidateNodeImage(record.Payload, record.Header.PageID, pageSize)
+		if err != nil {
+			return 0, err
+		}
+	case RecordTypeAllocation:
+		if int64(len(record.Payload)) != pageSize {
 			return 0, page.ErrInvalid
 		}
-		count = btree.NodePageCount(record.Node, pageSize)
-		if count == 0 || record.Node.StoragePageCount() != count {
+		count = 1
+	case RecordTypeMeta:
+		if !page.IsMetaID(record.Header.PageID) || int64(len(record.Payload)) > pageSize {
 			return 0, page.ErrInvalid
 		}
-	} else {
-		switch record.Header.Type {
-		case RecordTypeNode:
-			var err error
-			count, err = ValidateNodeImage(record.Payload, record.Header.PageID, pageSize)
-			if err != nil {
-				return 0, err
-			}
-		case RecordTypeAllocation:
-			if int64(len(record.Payload)) != pageSize {
-				return 0, page.ErrInvalid
-			}
-			count = 1
-		case RecordTypeMeta:
-			if !page.IsMetaID(record.Header.PageID) || int64(len(record.Payload)) > pageSize {
-				return 0, page.ErrInvalid
-			}
-			count = 1
-		default:
-			return 0, page.ErrInvalid
-		}
+		count = 1
+	default:
+		return 0, page.ErrInvalid
 	}
 	maxPages := uint64(int64(^uint64(0)>>1) / pageSize)
 	if count <= 0 || uint64(count) > maxPages || uint64(record.Header.PageID) > maxPages-uint64(count) {
@@ -232,11 +218,7 @@ func writeCheckpointRecordRuns(mainFile io.WriterAt, records []CommittedPage, pa
 		buffer = buffer[:start+int(size)]
 		span := buffer[start:]
 		clear(span)
-		if record.Node != nil {
-			btree.AppendEncodedWALNode(span[:0], record.Node)
-		} else {
-			copy(span, record.Payload)
-		}
+		copy(span, record.Payload)
 		if record.Header.Type == RecordTypeNode {
 			if err := btree.VerifyNodeIDAndSetChecksum(span, record.Header.PageID, dataPageChecksums); err != nil {
 				return err
@@ -250,9 +232,6 @@ func writeCheckpointRecordRuns(mainFile io.WriterAt, records []CommittedPage, pa
 // a maximum-size node. The compact image stays private and unchanged.
 func writeLargeCheckpointSpan(dst io.WriterAt, record *CommittedPage, pageSize, spanSize int64, checksums bool) error {
 	image := record.Payload
-	if record.Node != nil {
-		image = btree.EncodeWALNode(record.Node)
-	}
 	if record.Header.Type != RecordTypeNode {
 		return page.ErrInvalid
 	}
@@ -261,17 +240,9 @@ func writeLargeCheckpointSpan(dst io.WriterAt, record *CommittedPage, pageSize, 
 	var zeros [4096]byte
 	var sum uint32
 	if checksums {
-		sum = checksum.Sum32(image[:14], image[18:])
-		for remaining := spanSize - int64(len(image)); remaining > 0; {
-			n := min(remaining, int64(len(zeros)))
-			sum = checksum.Update32(sum, zeros[:n])
-			remaining -= n
-		}
-		if sum == 0 {
-			sum = 1
-		}
+		sum = btree.SpanChecksum(image, spanSize)
 	}
-	binary.LittleEndian.PutUint32(header[14:18], sum)
+	btree.SetImageChecksum(header[:], sum)
 	writer := io.NewOffsetWriter(dst, int64(record.Header.PageID)*pageSize)
 	if err := fileio.WriteFull(writer, header[:]); err != nil {
 		return err

@@ -53,7 +53,7 @@ func BlackoutBucketNames(db *DB) ([]string, error) {
 			return nil, err
 		}
 		if !node.IsLeaf() {
-			pending = append(pending, node.Children...)
+			pending = append(pending, childrenForTest(node)...)
 			continue
 		}
 		for index := range node.EntryCount() {
@@ -64,19 +64,14 @@ func BlackoutBucketNames(db *DB) ([]string, error) {
 	return names, nil
 }
 
-// committedNode returns a checked decoded copy of a committed node. The copy owns its bytes.
+// committedNode returns a checked copy of a committed node. The copy owns its bytes.
 // Tests and Blackout use it to inspect stored nodes.
 func (db *DB) committedNode(pageID page.ID) (*btree.MutableNode, error) {
 	node, err := db.checkNode(pageID)
 	if err != nil {
 		return nil, err
 	}
-	decoded, err := node.Clone(db.committedMeta().PageSize())
-	if err != nil {
-		return nil, err
-	}
-	decoded.OwnImageBytes()
-	return decoded, nil
+	return cloneViewForTest(node, db.committedMeta().PageSize())
 }
 
 // BlackoutCheckpointCount returns the number of checkpoints that db completed.

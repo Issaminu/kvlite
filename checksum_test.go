@@ -44,7 +44,7 @@ func checkDataPageFields(t *testing.T, db *DB, enabled bool) {
 				t.Fatalf("page %d: checksum %x, want zero", id, sum)
 			}
 		}
-		count, err := btree.EncodedNodePageCount(data, id, db.committedMeta().PageSize())
+		count, err := btree.NodeSpan(data, id, db.committedMeta().PageSize())
 		if err != nil {
 			t.Fatal(err)
 		}

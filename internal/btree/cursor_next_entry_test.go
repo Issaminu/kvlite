@@ -55,26 +55,23 @@ func TestCursor_NextEntryMatchesNext(t *testing.T) {
 // TestCursor_NextEntryRejectsInvalidEntries checks that a forward step makes the same entry checks as Next.
 func TestCursor_NextEntryRejectsInvalidEntries(t *testing.T) {
 	const pageSize = 256
-	descriptorAt := func(index int) int {
-		return NodeHeaderSize + index*leafEntryDescriptorSize
-	}
 	damage := map[string]func(data []byte){
 		"key order": func(data []byte) {
 			_, start, _, _ := leafSpan(data, 2)
 			data[start] = 'a'
 		},
 		"entry start": func(data []byte) {
-			at := descriptorAt(2) + 4
+			at := leafDescriptorAt(2) + 4
 			binary.LittleEndian.PutUint32(data[at:], binary.LittleEndian.Uint32(data[at:])+1)
 		},
 		"empty key": func(data []byte) {
-			binary.LittleEndian.PutUint32(data[descriptorAt(2)+8:], 0)
+			binary.LittleEndian.PutUint32(data[leafDescriptorAt(2)+8:], 0)
 		},
 		"flags": func(data []byte) {
-			binary.LittleEndian.PutUint32(data[descriptorAt(2):], 2)
+			binary.LittleEndian.PutUint32(data[leafDescriptorAt(2):], 2)
 		},
 		"last entry end": func(data []byte) {
-			at := descriptorAt(2) + 12
+			at := leafDescriptorAt(2) + 12
 			binary.LittleEndian.PutUint32(data[at:], binary.LittleEndian.Uint32(data[at:])-1)
 		},
 	}
@@ -87,7 +84,7 @@ func TestCursor_NextEntryRejectsInvalidEntries(t *testing.T) {
 				}
 			}
 			data := make([]byte, pageSize)
-			if err := EncodeNodeInto(data, original, pageSize, false); err != nil {
+			if err := testWriteNodeSpan(data, original, pageSize, false); err != nil {
 				t.Fatal(err)
 			}
 			change(data)

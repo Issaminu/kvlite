@@ -29,8 +29,9 @@ func OpenMemory() *DB {
 		memory:  true,
 		options: &options,
 	}
+	db.index.maxUnreadImages = int(maxImageBufferBytes / meta.PageSize())
 	// The index holds every page of a memory database. Transaction 1 creates the empty catalog root.
-	db.index.push(root.PageID(), &pageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: root.PageID(), TxID: 1}, Node: root}})
+	db.index.push(root.PageID(), &pageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: root.PageID(), TxID: 1}, Payload: root.Image()}})
 	db.publishSnapshot(1, meta, newAllocationBitmap(meta.PageSize()))
 	return db
 }

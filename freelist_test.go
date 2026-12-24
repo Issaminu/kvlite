@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"math"
 	"os"
@@ -48,7 +47,7 @@ func (db *DB) validatePageOwnershipWith(readNode func(page.ID) (*btree.MutableNo
 		if err != nil {
 			return err
 		}
-		for _, id := range node.OverflowPages() {
+		for _, id := range overflowPagesForTest(node) {
 			if _, exists := visited[id]; exists {
 				return fmt.Errorf("continuation page %d has more than one owner: %w", id, ErrInvalid)
 			}
@@ -58,7 +57,7 @@ func (db *DB) validatePageOwnershipWith(readNode func(page.ID) (*btree.MutableNo
 			visited[id] = struct{}{}
 		}
 		if !node.IsLeaf() {
-			pending = append(pending, node.Children...)
+			pending = append(pending, childrenForTest(node)...)
 			continue
 		}
 		for index := 0; index < node.EntryCount(); index++ {
@@ -826,7 +825,7 @@ func TestCheckRejectsReachablePageMarkedFree(t *testing.T) {
 		if testBucketRoot(t, bucket).IsLeaf() {
 			return errors.New("test bucket did not split")
 		}
-		childPageID = testBucketRoot(t, bucket).Children[0]
+		childPageID = testBucketRoot(t, bucket).ChildAt(0)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -951,7 +950,7 @@ func TestAllocationReopensAndReusesPageFromSecondSegment(t *testing.T) {
 		}
 	}
 	root := btree.NewLeafNode(meta.Root())
-	if err := btree.WriteNode(io.NewOffsetWriter(file, int64(meta.Root())*pageSize), root, pageSize, true, false); err != nil {
+	if _, err := file.WriteAt(nodeSpanForTest(root, pageSize, false), int64(meta.Root())*pageSize); err != nil {
 		_ = file.Close()
 		t.Fatal(err)
 	}
@@ -1601,7 +1600,7 @@ func TestNativeNodeSpanRepairsNestedRootAndKeepsRollbackPrivate(t *testing.T) {
 		if testBucketRoot(t, child).PageID() == oldHead {
 			return errors.New("nested root pointer was not repaired")
 		}
-		if testBucketRoot(t, child).StoragePageCount() != btree.NodePageCount(testBucketRoot(t, child), tx.meta.PageSize()) {
+		if testBucketRoot(t, child).StoragePageCount() != nodePageCountForTest(testBucketRoot(t, child), tx.meta.PageSize()) {
 			return errors.New("node span count differs")
 		}
 		got, err := child.Get([]byte("key"))
@@ -1676,7 +1675,7 @@ func TestNativeNodeSpanBatchParentsStayPrivate(t *testing.T) {
 	if err := other.Put([]byte("key"), bytes.Repeat([]byte{'b'}, len(value))); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(first.store.dirty[oldHead].final.EntryAt(0).Value(), value) {
+	if !bytes.Equal(first.store.dirty[oldHead].EntryAt(0).Value(), value) {
 		t.Fatal("later failed callback changed an earlier image")
 	}
 	prepared := newCommitTx(db, writeBatchState{meta: first.meta, dirty: first.store.dirty, allocation: first.allocation, tree: first.tree})
@@ -1695,8 +1694,8 @@ func TestNativeNodeSpanBatchParentsStayPrivate(t *testing.T) {
 	if testBucketRoot(t, gotBucket).PageID() == oldHead {
 		t.Fatal("fixture did not relocate the bucket root")
 	}
-	if prepared.store.dirty[testBucketRoot(t, gotBucket).PageID()].original != nil {
-		t.Fatal("relocated node kept a patch base")
+	if head, tail := prepared.store.dirty[testBucketRoot(t, gotBucket).PageID()].UnchangedEntries(); head != 0 || tail != 0 {
+		t.Fatal("relocated node kept unchanged entry hints")
 	}
 	if string(memoryNode(db, oldHead).EntryAt(0).Value()) != "old" {
 		t.Fatal("batch preparation changed committed state")
@@ -1734,7 +1733,7 @@ func TestNativeNodeSpanRepairsUnchangedBranch(t *testing.T) {
 		if branch.IsLeaf() {
 			return errors.New("fixture has no branch")
 		}
-		oldHead = branch.Children[0]
+		oldHead = branch.ChildAt(0)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -1746,7 +1745,7 @@ func TestNativeNodeSpanRepairsUnchangedBranch(t *testing.T) {
 	if err := db.Put([]byte("data"), []byte("000"), value); err != nil {
 		t.Fatal(err)
 	}
-	if branch.Children[0] != oldHead {
+	if branch.ChildAt(0) != oldHead {
 		t.Fatal("repair changed a committed branch")
 	}
 	got, err := db.Get([]byte("data"), []byte("000"))
@@ -1864,10 +1863,10 @@ func TestNativeNodeSpanBatchParentChanges(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if testBucketRoot(t, bucket).IsLeaf() || len(testBucketRoot(t, bucket).Children) != 3 {
+			if testBucketRoot(t, bucket).IsLeaf() || testBucketRoot(t, bucket).ChildCount() != 3 {
 				t.Fatal("fixture needs one branch with three leaf children")
 			}
-			oldHead := testBucketRoot(t, bucket).Children[2]
+			oldHead := testBucketRoot(t, bucket).ChildAt(2)
 			value := bytes.Repeat([]byte{'v'}, pageSize*2)
 			if err := bucket.Put(key(300), value); err != nil {
 				t.Fatal(err)
@@ -1909,7 +1908,7 @@ func TestNativeNodeSpanBatchParentChanges(t *testing.T) {
 			} else if err := other.Put(key(300), updated); err != nil {
 				t.Fatal(err)
 			}
-			if !bytes.Equal(first.store.dirty[oldHead].final.EntryAt(0).Value(), value) {
+			if !bytes.Equal(first.store.dirty[oldHead].EntryAt(0).Value(), value) {
 				t.Fatal("a write after reparenting changed an earlier callback's image")
 			}
 			maps.Copy(first.store.dirty, second.store.dirty)

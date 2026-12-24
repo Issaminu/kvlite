@@ -626,7 +626,7 @@ func TestBucketStatsIncludesContinuationStorage(t *testing.T) {
 					var branchBytes, leafBytes, branchPages, leafPages int
 					var walk func(*btree.MutableNode) error
 					walk = func(node *btree.MutableNode) error {
-						used := len(btree.EncodeWALNode(node))
+						used := node.ImageSize()
 						pages := (used + pageSize - 1) / pageSize
 						if node.IsLeaf() {
 							leafBytes += used
@@ -634,7 +634,7 @@ func TestBucketStatsIncludesContinuationStorage(t *testing.T) {
 						} else {
 							branchBytes += used
 							branchPages += pages
-							for _, id := range node.Children {
+							for _, id := range childrenForTest(node) {
 								child, err := tx.store.decodedNode(id)
 								if err != nil {
 									return err

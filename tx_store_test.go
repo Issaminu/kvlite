@@ -181,22 +181,16 @@ func TestLargeLeafDeleteWALFailure(t *testing.T) {
 }
 
 // testBucketRoot materializes a root only when a test inspects its decoded shape.
-// decodedNode returns the transaction's private node, or a decoded copy of the committed node that owns its bytes.
-// Tests use it to inspect node fields that [btree.Node] does not expose.
+// decodedNode returns the transaction's private node, or a checked copy of the committed node that owns its bytes.
 func (store *txTreeStore) decodedNode(id page.ID) (*btree.MutableNode, error) {
-	if node := store.privateNode(id); node != nil {
+	if node, ok := store.privateNode(id); ok {
 		return node, nil
 	}
 	view, err := store.ReadNode(id)
 	if err != nil {
 		return nil, err
 	}
-	node, err := view.Clone(store.PageSize())
-	if err != nil {
-		return nil, err
-	}
-	node.OwnImageBytes()
-	return node, nil
+	return cloneViewForTest(view, store.PageSize())
 }
 
 func testBucketRoot(t *testing.T, bucket *Bucket) *btree.MutableNode {
@@ -205,7 +199,7 @@ func testBucketRoot(t *testing.T, bucket *Bucket) *btree.MutableNode {
 	if err != nil {
 		t.Fatal(err)
 	}
-	node.OwnImageBytes()
+	node.OwnImage()
 	return node
 }
 
@@ -223,11 +217,11 @@ func testLoadRoot(bucket *Bucket) error {
 }
 func testEditNode(t *testing.T, store *txTreeStore, node *btree.MutableNode) *btree.MutableNode {
 	t.Helper()
-	if store.privateNode(node.PageID()) == nil {
+	if _, ok := store.privateNode(node.PageID()); !ok {
 		if store.baseDirty == nil {
-			store.baseDirty = make(map[page.ID]dirtyNode)
+			store.baseDirty = make(map[page.ID]*btree.MutableNode)
 		}
-		store.baseDirty[node.PageID()] = dirtyNode{original: node, final: node}
+		store.baseDirty[node.PageID()] = node
 	}
 	private, err := store.EditNode(node.PageID())
 	if err != nil {

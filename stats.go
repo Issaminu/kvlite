@@ -195,11 +195,11 @@ func (tx *Tx) collectBucketStats(root page.ID, seen map[page.ID]struct{}) (Bucke
 		}
 		seen[node.PageID()] = struct{}{}
 		stats.Depth = max(stats.Depth, depth)
-		pages := (node.EncodedSize() + pageSize - 1) / pageSize
+		pages := (node.ImageSize() + pageSize - 1) / pageSize
 		if pages == 0 {
 			return fmt.Errorf("statistics page %d size: %w", node.PageID(), page.ErrInvalid)
 		}
-		inuse := node.EncodedSize()
+		inuse := node.ImageSize()
 		if !node.IsLeaf() {
 			stats.BranchPageN++
 			stats.BranchAlloc += pages * pageSize

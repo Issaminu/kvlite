@@ -43,8 +43,13 @@ type DB struct {
 	// walNodes is reusable storage for the WAL records of a commit.
 	walNodes []wal.NodeRecord
 	// spareDirty and spareParents are reusable small maps from finished write transactions.
-	spareDirty   map[page.ID]dirtyNode
+	spareDirty   map[page.ID]*btree.MutableNode
 	spareParents map[page.ID]page.ID
+	// imageBuffers holds page buffers of node images that no reader can read any more.
+	// The first edit of a node in a write copies the node into one of them.
+	imageBuffers [][]byte
+	// splitBuffer is storage of two pages for a leaf between a change and its split (see [btree.Tree.PutEntry]).
+	splitBuffer []byte
 
 	operationMu      sync.RWMutex
 	lifecycleMu      sync.RWMutex
@@ -276,6 +281,7 @@ func open(path string, mode os.FileMode, options *Options, fsys fileio.FS) (*DB,
 			return db.failOpen(err)
 		}
 	}
+	db.index.maxUnreadImages = int(maxImageBufferBytes / meta.PageSize())
 	// A read-only handle keeps recovered WAL pages in the index. Its snapshots read them with the recovered transaction IDs.
 	db.publishSnapshot(db.wal.LastTxID(), meta, allocation)
 	// Check the complete catalog root, so a damaged root fails Open and not a later transaction.
@@ -311,7 +317,7 @@ func (db *DB) initializeNewDatabase(meta *page.Meta) error {
 	allocation := newAllocationBitmap(meta.PageSize())
 	root := btree.NewLeafNode(meta.Root())
 	meta.RefreshChecksum()
-	nodes := []wal.NodeRecord{{Final: root}}
+	nodes := []wal.NodeRecord{{Image: root.Image()}}
 	pages := make([]wal.AllocationRecord, len(allocation.segments))
 	for i := range allocation.segments {
 		pages[i] = wal.AllocationRecord{PageID: allocation.segmentPageID(i), Payload: allocation.encodeSegment(i)}
@@ -524,11 +530,12 @@ func (db *DB) PutBatch(bucketName []byte, entries []KeyValue) error {
 		return db.Put(bucketName, entries[0].Key, entries[0].Value)
 	}
 	return db.Update(func(tx *Tx) error {
+		tx.managed = true
 		bucket, err := tx.Bucket(bucketName)
 		if err != nil {
 			return err
 		}
-		return bucket.putBatch(entries, true)
+		return bucket.PutBatch(entries)
 	})
 }
 
@@ -537,6 +544,7 @@ func (db *DB) PutBatch(bucketName []byte, entries []KeyValue) error {
 // A missing key returns nil. A missing bucket returns [ErrBucketNotFound]. A key that names a nested bucket returns [ErrIncompatibleValue]. An empty bucket name returns [ErrBucketNameRequired]. See [Bucket.Delete] for key errors. A read-only database returns [ErrDatabaseReadOnly].
 func (db *DB) Delete(bucketName, key []byte) error {
 	return db.Update(func(tx *Tx) error {
+		tx.managed = true
 		bucket, err := tx.Bucket(bucketName)
 		if err != nil {
 			return err
@@ -556,6 +564,7 @@ func (db *DB) Delete(bucketName, key []byte) error {
 // Use [Bucket.DeleteBatch] inside a transaction callback.
 func (db *DB) DeleteBatch(bucketName []byte, keys [][]byte) error {
 	return db.Update(func(tx *Tx) error {
+		tx.managed = true
 		bucket, err := tx.Bucket(bucketName)
 		if err != nil {
 			return err
@@ -569,6 +578,7 @@ func (db *DB) DeleteBatch(bucketName []byte, keys [][]byte) error {
 // A missing bucket returns [ErrBucketNotFound]. An empty name returns [ErrBucketNameRequired]. A read-only database returns [ErrDatabaseReadOnly].
 func (db *DB) DeleteBucket(bucketName []byte) error {
 	return db.Update(func(tx *Tx) error {
+		tx.managed = true
 		return tx.DeleteBucket(bucketName)
 	})
 }
@@ -622,9 +632,6 @@ func (db *DB) getCommittedValue(s *snapshot, bucketName, key []byte) ([]byte, er
 	value, err := valueFromEntry(entry, found)
 	if err != nil {
 		return nil, err
-	}
-	if entry.ValueIsOwned() {
-		return value, nil
 	}
 	return slices.Clone(value), nil
 }
@@ -802,15 +809,84 @@ func (db *DB) readValidMainMeta() (selected *page.Meta, walPageSize int64, err e
 	)
 }
 
-// putManaged borrows large input values until the WAL commit.
-// It runs without caller callbacks. A WAL commit copies values that it retains.
+// putManaged runs [DB.Put] in a managed transaction that lends no page bytes to caller code.
 func (tx *Tx) putManaged(bucketName, key, value []byte) error {
+	tx.managed = true
 	bucket, err := tx.Bucket(bucketName)
 	if err != nil {
 		return err
 	}
-	if !tx.db.memory && int64(len(value)) > tx.meta.PageSize() {
-		return bucket.putBucketEntry(btree.NewEntryBorrowingValue(key, value))
-	}
 	return bucket.Put(key, value)
+}
+
+// maxImageBufferBytes bounds the memory of the page buffers that the image pool keeps.
+const maxImageBufferBytes = 4 << 20
+
+// takeImageBuffer returns empty storage of one page for a node image.
+// The caller must hold the exclusive database operation lock.
+func (db *DB) takeImageBuffer() []byte {
+	if len(db.imageBuffers) == 0 {
+		db.drainUnreadImages()
+	}
+	if last := len(db.imageBuffers) - 1; last >= 0 {
+		buffer := db.imageBuffers[last]
+		db.imageBuffers[last] = nil
+		db.imageBuffers = db.imageBuffers[:last]
+		return buffer[:0]
+	}
+	// A new buffer has the pool size, so the pool can keep it later.
+	return make([]byte, 0, int(db.index.newestSnapshot().meta.PageSize()))
+}
+
+// returnImageBuffer gives back the storage of a node image that no reader and no transaction can read.
+// The caller must hold the exclusive database operation lock.
+func (db *DB) returnImageBuffer(buffer []byte) {
+	pageSize := db.index.newestSnapshot().meta.PageSize()
+	if int64(len(db.imageBuffers)+1)*pageSize > maxImageBufferBytes || !isPageBuffer(buffer, pageSize) {
+		return
+	}
+	db.imageBuffers = append(db.imageBuffers, buffer[:0])
+}
+
+// drainUnreadImages moves pooled node images that [index.cleanUp] reclaimed back into [DB.imageBuffers].
+// The caller must hold the exclusive database operation lock.
+func (db *DB) drainUnreadImages() {
+	if !db.index.hasUnreadImages.Load() {
+		return
+	}
+	pageSize := db.index.newestSnapshot().meta.PageSize()
+	db.index.cleanMu.Lock()
+	for _, buffer := range db.index.unreadImages {
+		if int64(len(db.imageBuffers)+1)*pageSize <= maxImageBufferBytes && isPageBuffer(buffer, pageSize) {
+			db.imageBuffers = append(db.imageBuffers, buffer[:0])
+		}
+	}
+	clear(db.index.unreadImages)
+	db.index.unreadImages = db.index.unreadImages[:0]
+	db.index.hasUnreadImages.Store(false)
+	db.index.cleanMu.Unlock()
+}
+
+// takeSplitBuffer returns empty storage of two pages for a leaf between a change and its split.
+// The caller must hold the exclusive database operation lock.
+func (db *DB) takeSplitBuffer() []byte {
+	buffer := db.splitBuffer
+	db.splitBuffer = nil
+	if buffer == nil {
+		buffer = make([]byte, 0, 2*int(db.index.newestSnapshot().meta.PageSize()))
+	}
+	return buffer[:0]
+}
+
+// returnSplitBuffer keeps buffer for the next split when it is storage that takeSplitBuffer returned.
+// The caller must hold the exclusive database operation lock.
+func (db *DB) returnSplitBuffer(buffer []byte) {
+	if int64(cap(buffer)) == 2*db.index.newestSnapshot().meta.PageSize() {
+		db.splitBuffer = buffer[:0]
+	}
+}
+
+// isPageBuffer reports whether storage has the capacity of one page of pageSize bytes, as the buffers of the image pool have.
+func isPageBuffer(storage []byte, pageSize int64) bool {
+	return int64(cap(storage)) == pageSize
 }

@@ -24,8 +24,8 @@ func BenchmarkEncodeTransaction(b *testing.B) {
 				} else if err := node.InsertEntry(btree.NewEntry(0, []byte("key"), make([]byte, size))); err != nil {
 					b.Fatal(err)
 				}
-				node.SetStoragePageCount(btree.NodePageCount(node, pageSize))
-				nodes := []NodeRecord{{Final: node}}
+				node.SetStoragePageCount(nodePageCountForTest(node, pageSize))
+				nodes := []NodeRecord{{Image: node.Image()}}
 				log := &WAL{pageSize: pageSize}
 				b.ReportAllocs()
 				b.SetBytes(int64(size))
@@ -51,7 +51,7 @@ func BenchmarkEncodeTransaction_ManyPages(b *testing.B) {
 		if err := node.InsertEntry(btree.NewEntry(0, []byte("key"), make([]byte, 3900))); err != nil {
 			b.Fatal(err)
 		}
-		nodes[index] = NodeRecord{Final: node}
+		nodes[index] = NodeRecord{Image: node.Image()}
 	}
 	log := &WAL{pageSize: pageSize}
 	b.ReportAllocs()

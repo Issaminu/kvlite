@@ -24,6 +24,8 @@ type Tx struct {
 	closed          bool
 	changes         uint64             // changes counts the changes to private state, so keepFailure can see whether a failed write changed the transaction.
 	failure         error              // failure is the ErrTxFailed error of the first write that failed after it changed the transaction.
+	managed         bool               // managed is true in a write of [DB.Put], [DB.PutBatch], [DB.Delete], [DB.DeleteBatch], or [DB.DeleteBucket], and in the commit. Such a write lends no page bytes to a caller, so it can change its own node images in place.
+	spentImages     [][]byte           // spentImages holds pooled node images that this callback replaced. They go back to the pool when the callback returns.
 	bucket          *Bucket            // most transactions will only interact with a single bucket, we store it here instead of the [Tx.buckets] map attribute
 	firstBucket     Bucket             // firstBucket is the storage of the first top-level handle that the transaction opens, so a transaction that uses one bucket allocates no handle.
 	firstBucketUsed bool               // firstBucketUsed is true after firstBucket holds a handle. A later handle gets its own storage, so a deleted handle never changes.
@@ -46,7 +48,7 @@ func newReadTx(db *DB, s *snapshot) *Tx {
 // The time to clear a map depends on its largest size, so a larger map goes to the garbage collector.
 const maxSpareMapEntries = 8
 
-// maxRetainedWALNodes is the largest WAL record list, about 256 KiB, that a commit leaves for the next commit.
+// maxRetainedWALNodes is the largest WAL record list, about 768 KiB, that a commit leaves for the next commit.
 const maxRetainedWALNodes = 1 << 14
 
 // newWriteTx starts one private write transaction from the committed state or earlier callbacks in the same write batch.
@@ -55,7 +57,7 @@ func newWriteTx(db *DB, state writeBatchState) *Tx {
 	if dirty != nil {
 		db.spareDirty = nil
 	} else {
-		dirty = make(map[page.ID]dirtyNode)
+		dirty = make(map[page.ID]*btree.MutableNode)
 	}
 	tx := &Tx{db: db, meta: state.meta, allocation: state.allocation}
 	tx.store = txTreeStore{tx: tx, committed: db.nodeReader(), baseDirty: state.dirty, dirty: dirty}
@@ -153,10 +155,13 @@ func (db *DB) updateDirect(transaction func(tx *Tx) error) error {
 	db.spareParents = nil
 	defer func() {
 		tx.closed = true
+		tx.releaseSpentImages()
 		tx.keepSpareMaps()
 	}()
 
-	if err := transaction(tx); err != nil {
+	err := transaction(tx)
+	tx.releaseSpentImages()
+	if err != nil {
 		return err
 	}
 	// A callback can ignore a failed write and return nil. The half-changed transaction must not commit.
@@ -184,11 +189,14 @@ func (db *DB) updateDirect(transaction func(tx *Tx) error) error {
 // A true result requests checkpoint maintenance; the caller chooses when to acknowledge success.
 func (tx *Tx) commit() (bool, error) {
 	db := tx.db
+	// The callback returned, so no caller holds bytes of a node, and the repair of moved nodes can change them in place.
+	tx.managed = true
 	if err := tx.prepareCommit(); err != nil {
 		return false, err
 	}
-	for _, change := range tx.store.dirty {
-		change.final.OwnImageBytes()
+	// A large private node can share a committed image or a mapped page, which a later checkpoint or commit can change.
+	for _, node := range tx.store.dirty {
+		node.OwnImage()
 	}
 
 	var retired map[page.ID]struct{}
@@ -198,16 +206,18 @@ func (tx *Tx) commit() (bool, error) {
 
 	var txid wal.TxID
 	var needsCheckpoint bool
+	pageSize := tx.meta.PageSize()
 	if db.memory {
-		// Memory mode (no WAL file): stage dirty nodes directly into the index.
+		// Memory mode (no WAL file): stage dirty node images directly into the index.
 		txid = db.index.newestTxID() + 1
 		db.index.publishRetired(txid, retired)
-		for id, change := range tx.store.dirty {
-			db.index.push(id, &pageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: id, TxID: txid}, Node: change.final}})
+		for id, node := range tx.store.dirty {
+			record := nodeRecord(node, pageSize)
+			db.index.push(id, &pageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: id, TxID: txid}, Payload: record.Image, Pooled: record.Pooled}})
 		}
 	} else {
 		// Step 1 (Disk I/O): write changed pages, allocation records, and metadata to the WAL file.
-		nodes, encodedMeta := makeWALCommitData(db.walNodes, tx.store.dirty, tx.meta, tx.metaDirty)
+		nodes, encodedMeta := makeWALCommitData(db.walNodes, tx.store.dirty, tx.meta, tx.metaDirty, pageSize)
 		// The next commit uses the list storage again, without the nodes of this commit.
 		defer func() {
 			clear(nodes)
@@ -282,30 +292,59 @@ func (tx *Tx) writableMeta() *page.Meta {
 	return tx.meta
 }
 
-// makeWALCommitData returns one original and final node pair for each changed data page, in page-ID order.
+// makeWALCommitData returns one node record for each changed data page, in page-ID order.
 // Repeated node changes produce one node record.
 // The order does not depend on map order, so the same changes always write the same WAL bytes.
 // When metadata changed, encodedMeta contains its new image. Otherwise, encodedMeta is nil.
 // nodes is reused storage for the result.
-func makeWALCommitData(nodes []wal.NodeRecord, dirty map[page.ID]dirtyNode, meta *page.Meta, metaDirty bool) ([]wal.NodeRecord, []byte) {
+func makeWALCommitData(nodes []wal.NodeRecord, dirty map[page.ID]*btree.MutableNode, meta *page.Meta, metaDirty bool, pageSize int64) ([]wal.NodeRecord, []byte) {
 	if len(dirty) == 0 && !metaDirty {
 		return nil, nil
 	}
 
 	var encodedMeta []byte
 	nodes = slices.Grow(nodes[:0], len(dirty))
-	for _, dirtyNode := range dirty {
-		nodes = append(nodes, wal.NodeRecord{Original: dirtyNode.original, Final: dirtyNode.final})
+	for _, node := range dirty {
+		nodes = append(nodes, nodeRecord(node, pageSize))
 	}
-	slices.SortFunc(nodes, func(left, right wal.NodeRecord) int {
-		return cmp.Compare(left.Final.PageID(), right.Final.PageID())
-	})
+	if len(nodes) > 1 {
+		slices.SortFunc(nodes, func(left, right wal.NodeRecord) int {
+			return cmp.Compare(left.PageID(), right.PageID())
+		})
+	}
 	if metaDirty {
 		meta.AdvanceGeneration()
 		meta.RefreshChecksum()
 		encodedMeta = page.EncodeMeta(meta)
 	}
 	return nodes, encodedMeta
+}
+
+// keepSpentImage keeps image, which the callback replaced, for the pool.
+// The pool takes only page buffers, and at most maxImageBufferBytes of them.
+// A caller that still holds bytes of an old image keeps that image alive.
+func (tx *Tx) keepSpentImage(image []byte) {
+	if isPageBuffer(image, tx.meta.PageSize()) && int64(len(tx.spentImages)+1)*tx.meta.PageSize() <= maxImageBufferBytes {
+		tx.spentImages = append(tx.spentImages, image)
+	}
+}
+
+// releaseSpentImages gives the node images that the callback replaced back to the pool.
+// The callback returned, so no caller holds their bytes.
+func (tx *Tx) releaseSpentImages() {
+	for _, image := range tx.spentImages {
+		tx.db.returnImageBuffer(image)
+	}
+	tx.spentImages = nil
+}
+
+// nodeRecord returns the WAL record of the image of node, a private node that owns its image.
+// An image in a page buffer goes back to the pool after no reader can read its committed version.
+// Any private image with the capacity of one page can go to the pool.
+func nodeRecord(node *btree.MutableNode, pageSize int64) wal.NodeRecord {
+	image := node.Image()
+	head, tail := node.UnchangedEntries()
+	return wal.NodeRecord{Image: image, UnchangedHead: head, UnchangedTail: tail, Pooled: isPageBuffer(image, pageSize)}
 }
 
 // View runs fn in one read-only transaction. Every read in fn sees the same committed database state: the newest state when View starts. Writes through the Tx or its buckets return [ErrTxNotWritable].

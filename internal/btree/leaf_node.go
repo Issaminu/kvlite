@@ -1,10 +1,6 @@
 package btree
 
 import (
-	"bytes"
-	"slices"
-	"sort"
-
 	"github.com/Issaminu/kvlite/internal/page"
 )
 
@@ -13,141 +9,62 @@ const BucketLeafFlag uint32 = 0x01
 
 // NewLeafNode creates an empty private leaf at head page pgid.
 func NewLeafNode(pgid page.ID) *MutableNode {
-	return &MutableNode{
-		header:   newNodeHeader(NodeTypeLeaf, pgid),
-		Children: []page.ID{},
-		entries:  []Entry{},
-	}
+	return &MutableNode{image: newLeafImage(pgid)}
 }
 
-// Find the index of the key in it's leaf node.
-// Returns (index, isFound, err)
+// newLeafNodeIn creates an empty private leaf at head page id, with its image in buffer when buffer can hold a header.
+func newLeafNodeIn(buffer []byte, id page.ID) *MutableNode {
+	return &MutableNode{image: newLeafImageIn(buffer, id)}
+}
+
+// findKeyIndex returns the index of key in leaf n, and true when the leaf holds key.
+// For a missing key, the index is the place where key would go.
 func (n *MutableNode) findKeyIndex(key []byte) (int, bool, error) {
-	if !n.IsLeaf() {
-		return -1, false, ErrNotLeafNode
-	}
-	index := sort.Search(len(n.entries), func(index int) bool {
-		return bytes.Compare(n.entries[index].key, key) >= 0
-	})
-	found := index < len(n.entries) && bytes.Equal(n.entries[index].key, key)
-	return index, found, nil
+	index, _, found, err := n.ReadOnly().lookupLeaf(key)
+	return index, found, err
 }
 
-// FindEntryRef looks a key up in this leaf without copying its key or value.
-// The returned entry refers to storage owned by the node.
-func (n *MutableNode) FindEntryRef(key []byte) (entry Entry, found bool, err error) {
-	if !n.IsLeaf() {
-		err = ErrNotLeafNode
-		return
-	}
-	entry, found, _, err = LookupNode(n, key)
-	return
-}
-
-func cloneValue(value []byte) []byte {
-	value = slices.Clone(value)
-	if value == nil {
-		return []byte{}
-	}
-	return value
-}
-
+// leafInsert is a put into a leaf after the search: entry goes to index, and found is true when it replaces the entry there.
 type leafInsert struct {
 	entry Entry
 	index int
 	found bool
 }
 
-// prepareInsert checks a leaf insertion without changing the leaf.
-func (n *MutableNode) prepareInsert(entry Entry) (leafInsert, error) {
-	if !n.IsLeaf() {
-		return leafInsert{}, ErrNotLeafNode
-	}
-
-	idx, found, err := n.findKeyIndex(entry.key)
-	if err != nil {
-		return leafInsert{}, err
-	}
-	if found {
-		existingIsBucket := n.entries[idx].flags&BucketLeafFlag != 0
-		newIsBucket := entry.flags&BucketLeafFlag != 0
-		if existingIsBucket != newIsBucket {
-			return leafInsert{}, ErrIncompatibleValue
-		}
-	}
-	return leafInsert{entry: entry, index: idx, found: found}, nil
-}
-
-// applyInsert changes a leaf after prepareInsert has accepted the operation.
+// applyInsert changes a leaf after the caller has checked the operation.
+// A replacement keeps the key and changes the flags and the value.
 func (n *MutableNode) applyInsert(prepared leafInsert) {
-	// Keep a known size exact so a batch does not rescan the leaf after each put.
-	// A replacement keeps its key and descriptor; only its value length changes.
-	if n.encodedSize != 0 {
-		if prepared.found {
-			n.encodedSize += len(prepared.entry.value) - len(n.entries[prepared.index].value)
-		} else {
-			n.encodedSize += prepared.entry.EncodedSize(true)
-		}
-	}
-	n.header.Checksum = 0
 	if prepared.found {
-		n.entries[prepared.index].flags = prepared.entry.flags
-		n.entries[prepared.index].borrowValue = prepared.entry.borrowValue
-		n.entries[prepared.index].borrowedImage = false
-		if prepared.entry.borrowValue {
-			n.entries[prepared.index].value = prepared.entry.value
-		} else {
-			n.entries[prepared.index].value = cloneValue(prepared.entry.value)
-		}
+		n.setEntry(prepared.index, prepared.entry.flags, prepared.entry.value)
 		return
 	}
-
-	entry := Entry{
-		flags:       prepared.entry.flags,
-		borrowValue: prepared.entry.borrowValue,
-		key:         slices.Clone(prepared.entry.key),
-		value:       prepared.entry.value,
-	}
-	if !entry.borrowValue {
-		entry.value = cloneValue(entry.value)
-	}
-
-	n.entries = append(n.entries, Entry{})
-	copy(n.entries[prepared.index+1:], n.entries[prepared.index:])
-	n.entries[prepared.index] = entry
+	n.insertEntry(prepared.index, prepared.entry)
 }
 
 func (n *MutableNode) InsertEntry(entry Entry) error {
-	prepared, err := n.prepareInsert(entry)
+	if !n.IsLeaf() {
+		return ErrNotLeafNode
+	}
+	index, found, err := n.findKeyIndex(entry.key)
 	if err != nil {
 		return err
 	}
-	n.applyInsert(prepared)
+	if found && n.EntryAt(index).flags&BucketLeafFlag != entry.flags&BucketLeafFlag {
+		return ErrIncompatibleValue
+	}
+	n.applyInsert(leafInsert{entry: entry, index: index, found: found})
 	return nil
 }
 
 // DeleteLeafEntries removes selected entries from a private leaf in one pass.
-// n must be a leaf owned by the caller. firstIndex and rest must contain
-// distinct, ascending entry indexes. It clears unused entry slots.
+// n must be a leaf owned by the caller. firstIndex and rest must contain distinct, ascending entry indexes.
 func (n *MutableNode) DeleteLeafEntries(firstIndex int, rest []int) {
-	remaining := len(n.entries) - 1 - len(rest)
-	copyLeafEntriesExcept(n.entries[:remaining], n.entries, firstIndex, rest)
-	clear(n.entries[remaining:])
-	n.entries = n.entries[:remaining]
-	n.encodedSize = 0
-	n.header.Checksum = 0
-}
-
-// copyLeafEntriesExcept copies the ranges between removed entries.
-// dst has room for the remaining entries. It can start at entries[0].
-func copyLeafEntriesExcept(dst, entries []Entry, firstIndex int, rest []int) {
-	write := copy(dst, entries[:firstIndex])
-	read := firstIndex + 1
-	for _, index := range rest {
-		write += copy(dst[write:], entries[read:index])
-		read = index + 1
+	if len(rest) == 0 {
+		n.image = deleteLeafEntry(n.edit(firstIndex, firstIndex+1), firstIndex)
+		return
 	}
-	copy(dst[write:], entries[read:])
+	// The kept entries move inside the image, so a shared image is copied first.
+	n.image = deleteLeafEntries(n.editInPlace(firstIndex, rest[len(rest)-1]+1), firstIndex, rest)
 }
 
 // DeleteKey removes the leaf entry that has key. It returns [ErrKeyNotFound] when the leaf has no such entry.
@@ -176,37 +93,6 @@ func (n *MutableNode) InsertOrReplaceLeafEntry(entry Entry) error {
 	return nil
 }
 
-// chooseLeafRedistribution finds where to divide the entries between two leaves.
-// It tries each place between keys. Each result must keep a key and fit in one
-// page. It first prefers the fewest bytes below the target across both pages.
-// It then prefers pages whose sizes are close. It returns -1 if no place works.
-func chooseLeafRedistribution(entries []Entry, pageSize, minimumSize int64) int {
-	if len(entries) < 2 {
-		return -1
-	}
-
-	// Keys and values can have different sizes. prefix[i] counts the bytes
-	// before entry i, so each possible division needs only two counts.
-	prefix := make([]int64, len(entries)+1)
-	for index := range entries {
-		prefix[index+1] = prefix[index] + int64(entries[index].EncodedSize(true))
-	}
-	best := -1
-	bestUnderfull, bestImbalance := int64(^uint64(0)>>1), int64(^uint64(0)>>1)
-	for split := 1; split < len(entries); split++ {
-		leftSize := int64(NodeHeaderSize) + prefix[split]
-		rightSize := int64(NodeHeaderSize) + prefix[len(entries)] - prefix[split]
-		if leftSize > pageSize || rightSize > pageSize {
-			continue
-		}
-		underfull, imbalance := redistributionPenalty(leftSize, rightSize, minimumSize)
-		if underfull < bestUnderfull || underfull == bestUnderfull && imbalance < bestImbalance {
-			best, bestUnderfull, bestImbalance = split, underfull, imbalance
-		}
-	}
-	return best
-}
-
 // leafSeparator returns the shortest prefix of rightMinimum above leftMaximum.
 // Both inputs must be nonempty and leftMaximum must sort before rightMinimum.
 // The result borrows rightMinimum. Leaf keys stay unchanged.
@@ -218,35 +104,38 @@ func leafSeparator(leftMaximum, rightMinimum []byte) []byte {
 	return rightMinimum[:common+1]
 }
 
+// separatorBetween returns the separator of two neighbor leaves: the shortest prefix of the first key of right that sorts after the last key of left.
+// It borrows right.
+func separatorBetween(left, right *MutableNode) []byte {
+	return leafSeparator(left.EntryAt(left.EntryCount()-1).key, right.EntryAt(0).key)
+}
+
 // redistributeLeaves changes the entry lists and the parent separator if both pages fit.
 func redistributeLeaves(parent *MutableNode, separatorIndex int, left, right *MutableNode, pageSize, minimumSize int64) bool {
-	entries := make([]Entry, 0, len(left.entries)+len(right.entries))
-	entries = append(entries, left.entries...)
-	entries = append(entries, right.entries...)
-	split := chooseLeafRedistribution(entries, pageSize, minimumSize)
+	split, _, _ := chooseRedistribution(parent, separatorIndex, left, right, pageSize, minimumSize)
 	if split < 0 {
 		return false
 	}
-	// Both pages share this new array. Keep an append to one page from
-	// changing entries in the other page.
-	left.entries = entries[:split:split]
-	right.entries = entries[split:len(entries):len(entries)]
-	parent.entries[separatorIndex] = Entry{key: slices.Clone(leafSeparator(left.entries[len(left.entries)-1].key, right.entries[0].key))}
-	left.encodedSize, right.encodedSize, parent.encodedSize = 0, 0, 0
-
+	all := left.Clone()
+	all.appendEntries(right, 0, right.EntryCount())
+	left.truncate(0)
+	left.appendEntries(all, 0, split)
+	right.truncate(0)
+	right.appendEntries(all, split, all.EntryCount())
+	parent.setSeparator(separatorIndex, separatorBetween(left, right))
 	return true
 }
 
 // splitLeaf moves entries from index onward into the new right leaf.
 func (n *MutableNode) splitLeaf(right *MutableNode, index int) {
-	n.encodedSize, right.encodedSize = 0, 0
-	right.entries = slices.Clone(n.entries[index:])
-	n.entries = n.entries[:index]
+	right.appendEntries(n, index, n.EntryCount())
+	n.truncate(index)
 }
 
 // visitLeafReferences visits roots of nested buckets stored as leaf values.
 func visitLeafReferences(node *MutableNode, visit func(page.ID) error) error {
-	for _, entry := range node.entries {
+	for index := range node.EntryCount() {
+		entry := node.EntryAt(index)
 		if entry.flags&BucketLeafFlag == 0 {
 			continue
 		}

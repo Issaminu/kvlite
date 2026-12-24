@@ -36,6 +36,7 @@ type snapshot struct {
 // The caller must hold the exclusive database operation lock, or own a handle that Open or OpenMemory did not return yet.
 func (db *DB) publishSnapshot(txid wal.TxID, meta *page.Meta, allocation *allocationBitmap) {
 	db.index.publishSnapshot(&snapshot{db: db, txid: txid, meta: meta, allocation: allocation})
+	db.drainUnreadImages()
 	// The read operations that could hold a replaced mapping can have ended, so try to unmap it.
 	db.unmapReplacedMappings()
 }
@@ -79,7 +80,7 @@ func (reader memoryNodeReader) ReadNode(id page.ID) (btree.Node, error) {
 	if version == nil {
 		return btree.Node{}, fmt.Errorf("read memory page %d: %w", id, page.ErrInvalid)
 	}
-	return version.Page.Node.ReadOnly(), nil
+	return btree.ImageNode(version.Page.Payload), nil
 }
 
 // fileNodeReader reads a page from the newest index version that the snapshot can see, or else from the main file.

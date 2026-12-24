@@ -829,9 +829,9 @@ func TestRecoverySkipsOldPatchesAfterFreeOrFullNode(t *testing.T) {
 
 	rootID := db.committedMeta().Root()
 	root := btree.NewLeafNode(rootID)
-	fullRoot := btree.EncodeWALNode(root)
+	fullRoot := copyImageForTest(root)
 	records := []wal.WALRecord{
-		{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: rootID + 1, TxID: 1}, Payload: btree.EncodeWALNode(btree.NewLeafNode(rootID + 1))},
+		{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: rootID + 1, TxID: 1}, Payload: copyImageForTest(btree.NewLeafNode(rootID + 1))},
 		{Header: wal.RecordHeader{Type: wal.RecordTypeBytePatch, PageID: rootID + 1, TxID: 1}, Payload: []byte{0xff}},
 		{Header: wal.RecordHeader{Type: wal.RecordTypeEntryPatch, PageID: rootID + 1, TxID: 1}, Payload: []byte{0xff}},
 		{Header: wal.RecordHeader{Type: wal.RecordTypeBytePatch, PageID: rootID, TxID: 1}, Payload: []byte{0xff}},
@@ -1294,7 +1294,7 @@ func TestLoadCommittedIntoIndex_RejectsInvalidLeafDescriptor(t *testing.T) {
 	if err := node.InsertEntry(btree.NewEntry(0, []byte("key"), []byte("value"))); err != nil {
 		t.Fatal(err)
 	}
-	image := btree.EncodeWALNode(node)
+	image := copyImageForTest(node)
 	const firstLeafEntryOffsetField = btree.NodeHeaderSize + 1
 	binary.LittleEndian.PutUint64(image[firstLeafEntryOffsetField:firstLeafEntryOffsetField+8], ^uint64(0))
 	const txID wal.TxID = 1

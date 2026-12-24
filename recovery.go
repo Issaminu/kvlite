@@ -296,7 +296,7 @@ func visibleWALNodeSpans(records []wal.WALRecord, meta *page.Meta, allocation *a
 				continue
 			}
 			if allocation != nil {
-				count, _ := btree.EncodedNodePageCount(record.Payload, record.Header.PageID, meta.PageSize())
+				count, _ := btree.NodeSpan(record.Payload, record.Header.PageID, meta.PageSize())
 				last := record.Header.PageID + page.ID(count) - 1
 				if last > meta.LastPage() {
 					return nil, page.ErrInvalid
@@ -342,39 +342,37 @@ func materializeWALPage(records []wal.WALRecord, chain []int, pageSize int64) (w
 	} else if _, err := wal.ValidateNodeImage(image, pageID, pageSize); err != nil {
 		return wal.WALRecord{}, err
 	}
-	// After an entry patch, node holds the latest state instead of image. So a series of entry patches decodes the page once.
-	var node *btree.MutableNode
+	// An entry patch needs a checked image.
+	// The base and the result of an entry patch are checked, and a byte patch can make any bytes.
+	checked := true
 	for _, index := range chain[first+1:] {
 		record := records[index]
 		switch record.Header.Type {
 		case wal.RecordTypeBytePatch:
-			if node != nil {
-				image, node = btree.EncodeWALNode(node), nil
-			}
 			var err error
 			if image, err = wal.ApplyBytePatch(image, record.Payload, imageLimit); err != nil {
 				return wal.WALRecord{}, fmt.Errorf("apply WAL byte patch for page %d: %w", pageID, err)
 			}
+			checked = false
 		case wal.RecordTypeEntryPatch:
 			if base.Header.Type != wal.RecordTypeNode {
 				return wal.WALRecord{}, fmt.Errorf("WAL entry patch for allocation page %d: %w", pageID, page.ErrInvalid)
 			}
-			if node == nil {
-				var err error
-				if node, err = btree.DecodeWALNode(image, pageID, pageSize, nil); err != nil {
+			if !checked {
+				if _, err := wal.ValidateNodeImage(image, pageID, pageSize); err != nil {
 					return wal.WALRecord{}, fmt.Errorf("read base of WAL entry patch for page %d: %w", pageID, err)
 				}
+				checked = true
 			}
-			if err := wal.ApplyEntryPatch(node, record.Payload); err != nil {
+			changed, err := wal.ApplyEntryPatch(image, record.Payload)
+			if err != nil {
 				return wal.WALRecord{}, fmt.Errorf("apply WAL entry patch for page %d: %w", pageID, err)
 			}
-			if int64(btree.WALNodeEncodedSize(node)) > imageLimit || btree.NodePageCount(node, pageSize) != node.StoragePageCount() {
+			if int64(len(changed)) > imageLimit || btree.SpanPages(int64(len(changed)), pageSize) != btree.SpanPages(int64(len(image)), pageSize) {
 				return wal.WALRecord{}, fmt.Errorf("WAL entry patch changes the span of node %d: %w", pageID, page.ErrInvalid)
 			}
+			image = changed
 		}
-	}
-	if node != nil {
-		image = btree.EncodeWALNode(node)
 	}
 	if base.Header.Type == wal.RecordTypeNode {
 		if _, err := wal.ValidateNodeImage(image, pageID, pageSize); err != nil {

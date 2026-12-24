@@ -112,16 +112,21 @@ func TestContinuedMainFileReads(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					node, err := btree.DecodeNode(bytes.Clone(data), id, db.committedMeta().PageSize(), nil, db.committedMeta().DataPageChecksums())
+					node, err := copyNodeForTest(bytes.Clone(data), id, db.committedMeta().PageSize(), db.committedMeta().DataPageChecksums())
 					if err != nil {
 						t.Fatal(err)
 					}
 					if id != db.committedMeta().Root() && node.IsLeaf() {
 						for index := 0; index < node.EntryCount(); index++ {
-							node.EntryAt(index).Value()[0] ^= 1
+							entry := node.EntryAt(index)
+							value := bytes.Clone(entry.Value())
+							value[0] ^= 1
+							if err := node.InsertOrReplaceLeafEntry(btree.NewEntry(entry.Flags(), entry.Key(), value)); err != nil {
+								t.Fatal(err)
+							}
 						}
 					}
-					db.index.push(id, &pageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: id}, Payload: btree.EncodeWALNode(node)}})
+					db.index.push(id, &pageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: id}, Payload: copyImageForTest(node)}})
 				}
 				for _, entry := range entries {
 					entry.Value()[0] ^= 1
@@ -282,45 +287,28 @@ func writeContinuedReadDatabase(t *testing.T, checksums bool) (string, []byte, [
 	nextID := meta.Root()
 	for _, node := range []*btree.MutableNode{catalog, branch, left, right} {
 		node.SetPageID(nextID)
-		nextID += page.ID(btree.NodePageCount(node, pageSize))
+		nextID += page.ID(nodePageCountForTest(node, pageSize))
 	}
 	pagesPerFrame := page.ID((pageSize - allocationHeaderSize) * 8)
 	right.SetPageID((right.PageID()/pagesPerFrame+1)*pagesPerFrame - 1)
-	branch.Children = []page.ID{left.PageID(), right.PageID()}
+	branch.SetChild(0, left.PageID())
+	branch.SetChild(1, right.PageID())
 	if err := catalog.InsertOrReplaceLeafEntry(btree.NewEntry(btree.BucketLeafFlag, bucketName, page.EncodeID(branch.PageID()))); err != nil {
 		t.Fatal(err)
 	}
 	var damagedPageID page.ID
 	for _, node := range []*btree.MutableNode{catalog, branch, left, right} {
-		ids := make([]page.ID, btree.NodePageCount(node, pageSize))
-		ids[0] = node.PageID()
-		for index := 1; index < len(ids); index++ {
-			ids[index] = node.PageID() + page.ID(index)
-		}
-		node.SetStoragePageCount(len(ids))
-		var encoded [][]byte
-		var err error
-		if checksums {
-			encoded, err = btree.EncodeNodePages(node, pageSize, ids)
-		} else {
-			encoded, err = btree.EncodeWALNodePages(node, pageSize, ids)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		for index, id := range ids {
-			data := encoded[index]
-			if len(data) < int(pageSize) {
-				padded := make([]byte, pageSize)
-				copy(padded, data)
-				data = padded
-			}
-			write(id, data)
+		count := nodePageCountForTest(node, pageSize)
+		node.SetStoragePageCount(count)
+		span := nodeSpanForTest(node, pageSize, checksums)
+		for index := range count {
+			id := node.PageID() + page.ID(index)
+			write(id, span[int64(index)*pageSize:int64(index+1)*pageSize])
 			allocation.markAllocated(id)
 			meta.SetLastPage(max(meta.LastPage(), id))
 		}
 		if node == right {
-			damagedPageID = ids[len(ids)-1]
+			damagedPageID = node.PageID() + page.ID(count-1)
 		}
 	}
 	allocationData := make([]byte, int64(len(allocation.segments))*pageSize)
@@ -342,22 +330,21 @@ func TestMakeWALCommitData_DoesNotCalculateDatabasePageChecksum(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	nodes, encodedMeta := makeWALCommitData(nil, map[page.ID]dirtyNode{node.PageID(): {final: node}}, meta, false)
+	nodes, encodedMeta := makeWALCommitData(nil, map[page.ID]*btree.MutableNode{node.PageID(): node}, meta, false, meta.PageSize())
 	if len(nodes) != 1 || encodedMeta != nil {
 		t.Fatalf("WAL inputs: got %d node records and %d metadata bytes, want 1 and 0", len(nodes), len(encodedMeta))
 	}
-	if nodes[0].Original != nil || nodes[0].Final != node {
-		t.Fatal("node record did not keep the final node for direct encoding")
+	if !bytes.Equal(nodes[0].Image, node.Image()) {
+		t.Fatal("node record did not keep the node image")
 	}
-	payload := btree.EncodeWALNode(nodes[0].Final)
-	if got := binary.LittleEndian.Uint32(payload[14:18]); got != 0 {
+	if got := binary.LittleEndian.Uint32(nodes[0].Image[14:18]); got != 0 {
 		t.Fatalf("WAL node page checksum: got %x, want zero", got)
 	}
 }
 
 func TestMakeWALCommitData_EncodesChangedMetadata(t *testing.T) {
 	meta := page.NewMeta(4096)
-	nodes, encodedMeta := makeWALCommitData(nil, nil, meta, true)
+	nodes, encodedMeta := makeWALCommitData(nil, nil, meta, true, meta.PageSize())
 	if len(nodes) != 0 || len(encodedMeta) == 0 {
 		t.Fatalf("WAL inputs: got %d node records and %d metadata bytes, want 0 and encoded metadata", len(nodes), len(encodedMeta))
 	}
@@ -390,8 +377,8 @@ func TestWriteTx_PreservesOriginalNodeAcrossWriteBatchCallbacks(t *testing.T) {
 	}
 
 	second := newWriteTx(db, writeBatchState{meta: first.meta, dirty: first.store.dirty, allocation: nil, tree: first.tree})
-	middle = second.store.privateNode(base.PageID())
-	if middle == nil {
+	middle, ok := second.store.privateNode(base.PageID())
+	if !ok {
 		t.Fatal("second callback did not see the node from the first callback")
 	}
 	latest := testEditNode(t, &second.store, middle)
@@ -399,12 +386,12 @@ func TestWriteTx_PreservesOriginalNodeAcrossWriteBatchCallbacks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	nodes, encodedMeta := makeWALCommitData(nil, second.store.dirty, second.meta, second.metaDirty)
+	nodes, encodedMeta := makeWALCommitData(nil, second.store.dirty, second.meta, second.metaDirty, meta.PageSize())
 	if len(nodes) != 1 || encodedMeta != nil {
 		t.Fatalf("WAL inputs: got %d node records and %d metadata bytes, want 1 and 0", len(nodes), len(encodedMeta))
 	}
-	if nodes[0].Original != base || nodes[0].Final != latest {
-		t.Fatal("node record did not preserve the original and final nodes")
+	if !bytes.Equal(nodes[0].Image, latest.Image()) || string(base.EntryAt(0).Value()) != "old" || string(middle.EntryAt(0).Value()) != "mid" {
+		t.Fatal("node record did not preserve earlier callback images")
 	}
 }
 
@@ -564,7 +551,7 @@ func writeEmptyDatabaseWithPageSize(t *testing.T, path string, pageSize int64) {
 		}
 	}
 	root := btree.NewLeafNode(meta.Root())
-	if err := btree.WriteNode(io.NewOffsetWriter(file, int64(root.PageID())*pageSize), root, pageSize, true, false); err != nil {
+	if _, err := file.WriteAt(nodeSpanForTest(root, pageSize, false), int64(root.PageID())*pageSize); err != nil {
 		t.Fatal(err)
 	}
 	if err := file.Sync(); err != nil {
@@ -1208,7 +1195,7 @@ func walkNodes(t *testing.T, db *DB, root *btree.MutableNode, visit func(n *btre
 		if n.IsLeaf() {
 			return
 		}
-		for _, childPgid := range n.Children {
+		for _, childPgid := range childrenForTest(n) {
 			child, err := db.committedNode(childPgid)
 			if err != nil || child == nil {
 				t.Fatalf("walk: could not read child pgid %d (broken split wiring?): %v", childPgid, err)
@@ -1246,8 +1233,8 @@ func TestSplit_RootBecomesBranch(t *testing.T) {
 	if root.IsLeaf() {
 		t.Fatal("root is still a leaf after overflowing a page — it must split into a branch root")
 	}
-	if len(root.Children) < 2 {
-		t.Fatalf("branch root must point at >= 2 children, got %d", len(root.Children))
+	if root.ChildCount() < 2 {
+		t.Fatalf("branch root must point at >= 2 children, got %d", root.ChildCount())
 	}
 	for _, i := range []int{0, n - 1} { // first and last: neither half may be lost
 		k := fmt.Appendf(nil, "key-%05d", i)
@@ -1277,7 +1264,7 @@ func TestSplit_EveryNodeFitsInOnePage(t *testing.T) {
 
 	pageBytes := int(db.committedMeta().PageSize())
 	walkNodes(t, db, mustBucketRoot(t, db, testBucketName), func(nd *btree.MutableNode) {
-		if sz := nd.EncodedSize(); sz > pageBytes {
+		if sz := nd.ImageSize(); sz > pageBytes {
 			t.Fatalf("node serializes to %d bytes > one %d-byte page — split must keep every node <= a page", sz, pageBytes)
 		}
 	})
@@ -1360,7 +1347,7 @@ func TestSplit_Cascades(t *testing.T) {
 	if root.IsLeaf() {
 		t.Fatal("root must be a branch")
 	}
-	child, err := db.committedNode(root.Children[0])
+	child, err := db.committedNode(root.ChildAt(0))
 	if err != nil || child == nil {
 		t.Fatalf("could not read root's first child: %v", err)
 	}
@@ -3707,16 +3694,16 @@ func TestOpen_MetaInitWriteError(t *testing.T) {
 func BenchmarkMakeWALCommitData(b *testing.B) {
 	for _, count := range []int{1, 128, 1024} {
 		b.Run(fmt.Sprintf("nodes=%d", count), func(b *testing.B) {
-			dirty := make(map[page.ID]dirtyNode, count)
+			dirty := make(map[page.ID]*btree.MutableNode, count)
 			for i := range count {
 				node := btree.NewLeafNode(page.ID(i + 3))
-				dirty[node.PageID()] = dirtyNode{original: node, final: node}
+				dirty[node.PageID()] = node
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				nodes, meta := makeWALCommitData(nil, dirty, nil, false)
-				if len(nodes) != count || meta != nil || nodes[0].Final == nil {
+				nodes, meta := makeWALCommitData(nil, dirty, nil, false, 4096)
+				if len(nodes) != count || meta != nil || len(nodes[0].Image) == 0 {
 					b.Fatal("invalid WAL change list")
 				}
 			}
@@ -5609,7 +5596,7 @@ func TestSplit_LargeValuesGetOwnNode(t *testing.T) {
 
 	// Every node must fit one page and hold at least one entry (no empty leaf).
 	walkNodes(t, db, mustBucketRoot(t, db, testBucketName), func(nd *btree.MutableNode) {
-		if sz := nd.EncodedSize(); sz > page {
+		if sz := nd.ImageSize(); sz > page {
 			t.Fatalf("node serializes to %d bytes > one %d-byte page", sz, page)
 		}
 		if nd.EntryCount() == 0 {
@@ -5754,7 +5741,7 @@ func TestSplit_LargeInsertKeepsEveryLeafWithinPage(t *testing.T) {
 	// The big insert must grow the tree, and every resulting node must fit.
 	leaves := 0
 	walkNodes(t, db, mustBucketRoot(t, db, testBucketName), func(nd *btree.MutableNode) {
-		if sz := nd.EncodedSize(); sz > page {
+		if sz := nd.ImageSize(); sz > page {
 			t.Fatalf("node serializes to %d bytes > one %d-byte page", sz, page)
 		}
 		if nd.IsLeaf() {
@@ -5822,7 +5809,7 @@ func TestCreateBucket_ParentRootSplitUpdatesCatalog(t *testing.T) {
 		for i := 0; ; i++ {
 			k := fmt.Appendf(nil, "fill-%06d", i)
 			entrySize := 16 + len(k) + len(fillVal)
-			if testBucketRoot(t, p).EncodedSize()+entrySize > pageSize {
+			if testBucketRoot(t, p).ImageSize()+entrySize > pageSize {
 				break
 			}
 			if err := p.Put(k, fillVal); err != nil {
@@ -8785,14 +8772,14 @@ func TestPut_ContinuedTree(t *testing.T) {
 			}
 			leaves, branches := 0, 0
 			walkNodes(t, db, mustBucketRoot(t, db, testBucketName), func(node *btree.MutableNode) {
-				if len(node.OverflowPages()) == 0 {
+				if len(overflowPagesForTest(node)) == 0 {
 					t.Fatal("large node has no continuation pages")
 				}
 				if node.IsLeaf() {
 					leaves++
 				} else {
 					branches++
-					if len(node.Children) < 2 {
+					if node.ChildCount() < 2 {
 						t.Fatal("branch has fewer than two children")
 					}
 				}
@@ -8858,7 +8845,7 @@ func TestPut_ConsecutivePageOwnership(t *testing.T) {
 				t.Helper()
 				node := mustBucketRoot(t, db, testBucketName)
 				for !node.IsLeaf() {
-					_, _, child, err := btree.LookupNode(node, []byte(key))
+					_, _, child, err := node.ReadOnly().Lookup([]byte(key), false)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -8884,10 +8871,10 @@ func TestPut_ConsecutivePageOwnership(t *testing.T) {
 			head := findLeaf("a").PageID()
 			put("a", large)
 			first := findLeaf("a")
-			if first.PageID() != head || len(first.OverflowPages()) == 0 {
+			if first.PageID() != head || len(overflowPagesForTest(first)) == 0 {
 				t.Fatal("growth changed first page or omitted continuation pages")
 			}
-			old := slices.Clone(first.OverflowPages())
+			old := slices.Clone(overflowPagesForTest(first))
 			if err := db.checkpointWAL(); err != nil {
 				t.Fatal(err)
 			}
@@ -8895,33 +8882,33 @@ func TestPut_ConsecutivePageOwnership(t *testing.T) {
 			reusedBefore, retiredBefore := db.stats.PagesReused, db.stats.PagesRetired
 			replacement := bytes.Repeat([]byte("r"), len(large))
 			put("a", replacement)
-			if !slices.Equal(findLeaf("a").OverflowPages(), old) {
+			if !slices.Equal(overflowPagesForTest(findLeaf("a")), old) {
 				t.Fatal("same-size replacement changed continuation IDs")
 			}
 			if db.committedMeta().LastPage() != last || db.stats.PagesReused != reusedBefore || db.stats.PagesRetired != retiredBefore {
 				t.Fatal("same-size replacement changed allocation state")
 			}
-			if !slices.Equal(first.OverflowPages(), old) {
+			if !slices.Equal(overflowPagesForTest(first), old) {
 				t.Fatal("replacement changed the original node's IDs")
 			}
 			put("b", large)
-			if !slices.Equal(findLeaf("a").OverflowPages(), old) {
+			if !slices.Equal(overflowPagesForTest(findLeaf("a")), old) {
 				t.Fatal("split replaced the left node's continuation IDs")
 			}
 			first = findLeaf("a")
 			if first.PageID() != head {
 				t.Fatal("split changed the left page ID")
 			}
-			old = slices.Clone(first.OverflowPages())
+			old = slices.Clone(overflowPagesForTest(first))
 			put("a", small)
 			first = findLeaf("a")
-			if first.PageID() != head || len(first.OverflowPages()) != 0 {
+			if first.PageID() != head || len(overflowPagesForTest(first)) != 0 {
 				t.Fatal("shrink kept continuation pages or changed first page")
 			}
 			checkReleased(old)
 			second := findLeaf("b")
 			secondHead := second.PageID()
-			secondOld := slices.Clone(second.OverflowPages())
+			secondOld := slices.Clone(overflowPagesForTest(second))
 			// Growth keeps adjacent storage when it is free. Tail pages must remain consecutive.
 			larger := bytes.Repeat([]byte("w"), 6*int(db.committedMeta().PageSize()))
 			put("b", larger)
@@ -8929,7 +8916,7 @@ func TestPut_ConsecutivePageOwnership(t *testing.T) {
 			if second.PageID() != secondHead {
 				t.Fatal("replacement changed first page")
 			}
-			ids := second.OverflowPages()
+			ids := overflowPagesForTest(second)
 			if len(ids) <= len(secondOld) || !slices.Equal(ids[:len(secondOld)], secondOld) {
 				t.Fatal("growth replaced existing continuation IDs")
 			}
@@ -8947,7 +8934,7 @@ func TestPut_ConsecutivePageOwnership(t *testing.T) {
 			}
 			old = slices.Clone(ids)
 			put("b", bytes.Repeat([]byte("s"), 2*int(db.committedMeta().PageSize())))
-			kept := slices.Clone(findLeaf("b").OverflowPages())
+			kept := slices.Clone(overflowPagesForTest(findLeaf("b")))
 			if len(kept) == 0 || len(kept) >= len(old) || !slices.Equal(kept, old[:len(kept)]) {
 				t.Fatal("shrink replaced the kept continuation IDs")
 			}
@@ -9003,7 +8990,7 @@ func TestPut_ContinuedCommitFailure(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ids := slices.Clone(original.OverflowPages())
+		ids := slices.Clone(overflowPagesForTest(original))
 		meta := page.EncodeMeta(db.committedMeta())
 		db.wal.SetSyncFileForTesting(func() error { return errDiscardTx })
 		err = db.Put(testBucketName, []byte("key"), transition.after)
@@ -9015,7 +9002,7 @@ func TestPut_ContinuedCommitFailure(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Equal(ids, current.OverflowPages()) || !bytes.Equal(meta, page.EncodeMeta(db.committedMeta())) {
+		if !slices.Equal(ids, overflowPagesForTest(current)) || !bytes.Equal(meta, page.EncodeMeta(db.committedMeta())) {
 			t.Fatal("failed commit changed page ownership or metadata")
 		}
 		for _, id := range ids {
@@ -9156,8 +9143,8 @@ func TestReadNode_ContinuedWALRecordUsesCommittedNode(t *testing.T) {
 	db.operationMu.Lock()
 	defer db.operationMu.Unlock()
 	record, ok := db.index.patchBase(leafPageID)
-	if !ok || record.Node == nil || record.Payload != nil {
-		t.Fatalf("leaf %d WAL record: found %t, decoded %t; want a committed node", leafPageID, ok, record.Node != nil)
+	if !ok || len(record.Payload) == 0 {
+		t.Fatalf("leaf %d WAL record: found %t, bytes %d; want a committed node image", leafPageID, ok, len(record.Payload))
 	}
 	reader := db.nodeReader()
 	var node btree.Node
@@ -9171,8 +9158,12 @@ func TestReadNode_ContinuedWALRecordUsesCommittedNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if &entry.Value()[0] != &record.Node.EntryAt(0).Value()[0] {
-		t.Fatal("read did not return the committed WAL node")
+	wantEntry, err := btree.ImageNode(record.Payload).Entry(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if &entry.Value()[0] != &wantEntry.Value()[0] {
+		t.Fatal("read did not return the committed WAL node image")
 	}
 	if allocations != 0 {
 		t.Fatalf("allocations for each continued WAL leaf read: got %.0f, want 0", allocations)
@@ -9295,7 +9286,7 @@ func TestDelete_ContinuedTree(t *testing.T) {
 				offset += count
 			}
 			root := mustBucketRoot(t, db, testBucketName)
-			if !root.IsLeaf() || root.EntryCount() != 0 || len(root.OverflowPages()) != 0 {
+			if !root.IsLeaf() || root.EntryCount() != 0 || len(overflowPagesForTest(root)) != 0 {
 				t.Fatal("empty bucket did not become a normal leaf")
 			}
 			if err := db.checkpointWAL(); err != nil {
@@ -9590,7 +9581,7 @@ func TestDeleteBucket_ContinuedReadFailure(t *testing.T) {
 	var tail page.ID
 	walkNodes(t, db, mustBucketRoot(t, db, testBucketName), func(node *btree.MutableNode) {
 		if node.IsLeaf() {
-			ids := node.OverflowPages()
+			ids := overflowPagesForTest(node)
 			tail = ids[len(ids)-1]
 		}
 	})
@@ -9789,23 +9780,23 @@ func TestDeleteLeafEntries_PreservesWriteBatchImages(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	before := btree.EncodeWALNode(base)
+	before := copyImageForTest(base)
 	first := newWriteTx(db, writeBatchState{meta: meta, dirty: nil, allocation: nil})
 	middle := testDeleteEntries(t, &first.store, base, 1, []int{3})
 	if got := testDeleteEntries(t, &first.store, middle, 2, nil); got != middle {
 		t.Fatal("later delete replaced the private node")
 	}
-	retained := btree.EncodeWALNode(middle)
+	retained := copyImageForTest(middle)
 	failed := newWriteTx(db, writeBatchState{meta: meta, dirty: first.store.dirty, allocation: nil, tree: first.tree})
 	testDeleteEntries(t, &failed.store, middle, 0, nil)
-	if !bytes.Equal(btree.EncodeWALNode(middle), retained) || !bytes.Equal(btree.EncodeWALNode(base), before) {
+	if !bytes.Equal(copyImageForTest(middle), retained) || !bytes.Equal(copyImageForTest(base), before) {
 		t.Fatal("later callback changed an earlier node image")
 	}
 	last := newWriteTx(db, writeBatchState{meta: meta, dirty: first.store.dirty, allocation: nil, tree: first.tree})
 	final := testDeleteEntries(t, &last.store, middle, 1, nil)
-	nodes, _ := makeWALCommitData(nil, last.store.dirty, meta, false)
-	if len(nodes) != 1 || nodes[0].Original != base || nodes[0].Final != final || final.EntryCount() != 2 {
-		t.Fatal("delete did not preserve the original and final WAL images")
+	nodes, _ := makeWALCommitData(nil, last.store.dirty, meta, false, meta.PageSize())
+	if len(nodes) != 1 || !bytes.Equal(nodes[0].Image, final.Image()) || final.EntryCount() != 2 {
+		t.Fatal("delete did not preserve the final WAL image")
 	}
 	if string(final.EntryAt(0).Key()) != "a" || string(final.EntryAt(1).Key()) != "f" {
 		t.Fatal("delete kept the wrong callback entries")
@@ -9820,8 +9811,8 @@ func TestRecoveryWholeNodePatchChain(t *testing.T) {
 	if err := base.InsertEntry(btree.NewEntry(0, []byte("key"), value)); err != nil {
 		t.Fatal(err)
 	}
-	base.SetStoragePageCount(btree.NodePageCount(base, pageSize))
-	image := btree.EncodeWALNode(base)
+	base.SetStoragePageCount(nodePageCountForTest(base, pageSize))
+	image := copyImageForTest(base)
 	bytePatch := func(offset int, value byte) []byte {
 		patch := binary.LittleEndian.AppendUint32(nil, uint32(offset))
 		patch = binary.LittleEndian.AppendUint32(patch, 1)
@@ -9850,7 +9841,7 @@ func TestRecoveryWholeNodePatchChain(t *testing.T) {
 		record(wal.RecordTypeNode, 1, image),
 		record(wal.RecordTypeBytePatch, 2, bytePatch(len(image)-1, 'b')),
 		record(wal.RecordTypeEntryPatch, 3, entryPatch([]byte("other"), []byte("new?"))),
-		record(wal.RecordTypeBytePatch, 4, bytePatch(want.EncodedSize()-1, '!')),
+		record(wal.RecordTypeBytePatch, 4, bytePatch(want.ImageSize()-1, '!')),
 	}
 	if err := want.InsertEntry(btree.NewEntry(0, []byte("other"), []byte("new!"))); err != nil {
 		t.Fatal(err)
@@ -9860,10 +9851,10 @@ func TestRecoveryWholeNodePatchChain(t *testing.T) {
 		t.Fatalf("materialized records=%d error=%v", len(materialized), err)
 	}
 	latest := materialized[0]
-	if latest.Header.Type != wal.RecordTypeNode || latest.Header.TxID != 4 || !bytes.Equal(latest.Payload, btree.EncodeWALNode(want)) {
+	if latest.Header.Type != wal.RecordTypeNode || latest.Header.TxID != 4 || !bytes.Equal(latest.Payload, copyImageForTest(want)) {
 		t.Fatal("mixed patches did not reconstruct the final complete node")
 	}
-	if !bytes.Equal(image, btree.EncodeWALNode(base)) {
+	if !bytes.Equal(image, copyImageForTest(base)) {
 		t.Fatal("replay changed its complete WAL base")
 	}
 	file, err := os.CreateTemp(t.TempDir(), "checkpoint")
@@ -9878,8 +9869,8 @@ func TestRecoveryWholeNodePatchChain(t *testing.T) {
 	if _, err := file.ReadAt(span, int64(want.PageID())*pageSize); err != nil {
 		t.Fatal(err)
 	}
-	got, err := btree.DecodeNode(span, want.PageID(), pageSize, nil, true)
-	if err != nil || !bytes.Equal(btree.EncodeWALNode(got), btree.EncodeWALNode(want)) {
+	got, err := copyNodeForTest(span, want.PageID(), pageSize, true)
+	if err != nil || !bytes.Equal(copyImageForTest(got), copyImageForTest(want)) {
 		t.Fatalf("replayed checkpoint image: %v", err)
 	}
 	bad := []wal.WALRecord{records[0], record(wal.RecordTypeEntryPatch, 2, entryPatch([]byte("key"), make([]byte, 5*pageSize)))}
@@ -9906,7 +9897,7 @@ func TestRecoveryWholeNodeSpanReuseAndBounds(t *testing.T) {
 			if err := node.InsertEntry(btree.NewEntry(0, []byte("key"), bytes.Repeat([]byte{'v'}, 3*pageSize))); err != nil {
 				t.Fatal(err)
 			}
-			count := btree.NodePageCount(node, pageSize)
+			count := nodePageCountForTest(node, pageSize)
 			node.SetStoragePageCount(count)
 			for offset := range count {
 				if fault != "free-tail" || offset != count-1 {
@@ -9916,7 +9907,7 @@ func TestRecoveryWholeNodeSpanReuseAndBounds(t *testing.T) {
 			if fault == "past-end" {
 				meta.SetLastPage(head + page.ID(count) - 2)
 			}
-			records := []wal.WALRecord{{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: head, TxID: 2}, Payload: btree.EncodeWALNode(node)}}
+			records := []wal.WALRecord{{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: head, TxID: 2}, Payload: copyImageForTest(node)}}
 			if fault == "stale-head" || fault == "same-transaction-overlap" || fault == "newer-overlap" {
 				old := btree.NewLeafNode(head + 2)
 				txid := wal.TxID(1)
@@ -9926,7 +9917,7 @@ func TestRecoveryWholeNodeSpanReuseAndBounds(t *testing.T) {
 				case "newer-overlap":
 					txid = 3
 				}
-				records = append(records, wal.WALRecord{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: old.PageID(), TxID: txid}, Payload: btree.EncodeWALNode(old)})
+				records = append(records, wal.WALRecord{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: old.PageID(), TxID: txid}, Payload: copyImageForTest(old)})
 			}
 			got, err := materializeWALPages(records, meta, allocation)
 			if fault == "stale-head" {
@@ -10009,7 +10000,7 @@ func TestRecoveryOldHeadReusedInsideRawSpan(t *testing.T) {
 						return err
 					}
 					newHead = testBucketRoot(t, bucket).PageID()
-					spanCount = btree.NodePageCount(testBucketRoot(t, bucket), tx.meta.PageSize())
+					spanCount = nodePageCountForTest(testBucketRoot(t, bucket), tx.meta.PageSize())
 					return nil
 				}); err != nil {
 					t.Fatal(err)
@@ -10425,7 +10416,7 @@ func copyReplacementFixtureWithChecksums(t *testing.T, checksums bool) (string, 
 		if testBucketRoot(t, bucket).IsLeaf() {
 			return errors.New("fixture has no branch")
 		}
-		leafID = testBucketRoot(t, bucket).Children[0]
+		leafID = testBucketRoot(t, bucket).ChildAt(0)
 		return nil
 	})
 	closeErr := db.Close()
@@ -10438,7 +10429,7 @@ func copyReplacementFixtureWithChecksums(t *testing.T, checksums bool) (string, 
 	}
 	walkNodes(t, opened, mustBucketRoot(t, opened, testBucketName), func(node *btree.MutableNode) {
 		if node.IsLeaf() {
-			entry, found, err := node.FindEntryRef([]byte("a"))
+			entry, found, _, err := node.ReadOnly().Lookup([]byte("a"), false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -10471,8 +10462,8 @@ func TestPutContinuedReplacementDoesNotDecodeOldLeaf(t *testing.T) {
 				if err := bucket.Put([]byte("a"), bytes.Repeat([]byte("b"), len(oldValue))); err != nil {
 					return err
 				}
-				if change, ok := tx.store.dirty[leafID]; !ok || change.original != nil || testParent(t, tx, leafID).PageID() != bucket.rootPageID {
-					return errors.New("replacement retained a decoded old value")
+				if _, ok := tx.store.dirty[leafID]; !ok || testParent(t, tx, leafID).PageID() != bucket.rootPageID {
+					return errors.New("replacement did not record dirty leaf and parent")
 				}
 				return rollback
 			})
@@ -10613,12 +10604,11 @@ func TestPutContinuedReplacementRecoversCompleteFirstImage(t *testing.T) {
 		t.Fatal(err)
 	}
 	version := db.index.Lookup(leafID, db.index.newestTxID())
-	if version == nil || version.Page.Node == nil {
+	if version == nil || len(version.Page.Payload) == 0 {
 		t.Fatal("commit did not keep the replacement in the index")
 	}
-	node := version.Page.Node
 	wantPages := 1
-	if node.StoragePageCount() < 2 {
+	if btree.ImageNode(version.Page.Payload).StoragePageCount(db.committedMeta().PageSize()) < 2 {
 		t.Fatal("fixture has no raw tail")
 	}
 	records, err := db.wal.ReadRecords()
@@ -10708,9 +10698,6 @@ func TestNeighborInsertKeepsOldLargeLeaf(t *testing.T) {
 							bucket := mustBucket(t, tx, testBucketName)
 							if err := bucket.Put(key, value); err != nil {
 								return err
-							}
-							if tx.store.dirty[oldID].final != nil {
-								return errors.New("neighbor insert kept a decoded old leaf")
 							}
 							if _, ok := tx.store.dirty[oldID]; ok {
 								return errors.New("neighbor insert changed the old leaf")
@@ -11075,17 +11062,6 @@ func TestNeighborInsertBatchRepairsCurrentParent(t *testing.T) {
 	}
 }
 
-func assertNoBorrowedCommittedNodes(t *testing.T, db *DB) {
-	t.Helper()
-	db.index.forEachChain(func(id page.ID, table *pageTable, slot int) {
-		for version := table.newest[slot].Load(); version != nil; version = version.older.Load() {
-			if node := version.Page.Node; node != nil && node.HasBorrowedValues() {
-				t.Fatalf("committed node %d retained caller bytes", id)
-			}
-		}
-	})
-}
-
 func TestManagedPutReplacesEncodedBucketRoot(t *testing.T) {
 	for _, checksums := range []bool{false, true} {
 		t.Run(fmt.Sprint(checksums), func(t *testing.T) {
@@ -11150,7 +11126,6 @@ func TestManagedPutReplacesEncodedBucketRoot(t *testing.T) {
 			if err := db.Put(testBucketName, []byte("nested"), bytes.Repeat([]byte("n"), smallValueSize)); !errors.Is(err, ErrIncompatibleValue) {
 				t.Fatalf("nested conflict: %v", err)
 			}
-			assertNoBorrowedCommittedNodes(t, db)
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -11246,7 +11221,6 @@ func testManagedPutValueLifetime(t *testing.T, mode Sync) {
 					if err := db.Put(testBucketName, key, value); err != nil {
 						t.Fatal(err)
 					}
-					assertNoBorrowedCommittedNodes(t, db)
 					key[0] ^= 1
 					value[0] ^= 1
 					if err := db.Update(func(tx *Tx) error { return mustBucket(t, tx, testBucketName).Put([]byte("small"), []byte("value")) }); err != nil {
@@ -11272,7 +11246,6 @@ func testManagedPutValueLifetime(t *testing.T, mode Sync) {
 					}); err != nil {
 						t.Fatal(err)
 					}
-					assertNoBorrowedCommittedNodes(t, db)
 				}
 				if err := db.Put(testBucketName, []byte("nested"), bytes.Repeat([]byte("x"), 8192)); !errors.Is(err, ErrIncompatibleValue) {
 					t.Fatalf("bucket replacement: %v", err)
@@ -11354,7 +11327,6 @@ func TestManagedPutKeepsPublicCallbackCopyRules(t *testing.T) {
 	if err != nil || got[0] != 'a' {
 		t.Fatalf("rollback: %v", err)
 	}
-	assertNoBorrowedCommittedNodes(t, db)
 }
 
 // BenchmarkManagedPutGroup measures queued SyncFull writes to shared or separate keys.
@@ -11479,7 +11451,6 @@ func TestManagedPutGroupOwnsFinalValue(t *testing.T) {
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("group retained application bytes: %v", err)
 	}
-	assertNoBorrowedCommittedNodes(t, db)
 }
 
 func TestIdenticalPutKeepsPrivateStateClean(t *testing.T) {
@@ -12071,7 +12042,7 @@ func TestGetBatchGroupsDeepMainTreeWithAndWithoutMapping(t *testing.T) {
 				if testBucketRoot(t, bucket).IsLeaf() {
 					t.Fatal("fixture has no branches")
 				}
-				child, err := db.committedNode(testBucketRoot(t, bucket).Children[0])
+				child, err := db.committedNode(testBucketRoot(t, bucket).ChildAt(0))
 				if err != nil {
 					return err
 				}
@@ -12639,7 +12610,7 @@ func TestSeparatorRecoveryAndMappedReads(t *testing.T) {
 					for i := range node.EntryCount() {
 						boundaries = append(boundaries, slices.Clone(node.EntryAt(i).Key()))
 					}
-					for childIndex, id := range node.Children {
+					for childIndex, id := range childrenForTest(node) {
 						child, err := tx.store.decodedNode(id)
 						if err != nil {
 							return err
@@ -12647,7 +12618,7 @@ func TestSeparatorRecoveryAndMappedReads(t *testing.T) {
 						if childIndex > 0 {
 							first := child
 							for !first.IsLeaf() {
-								first, err = tx.store.decodedNode(first.Children[0])
+								first, err = tx.store.decodedNode(first.ChildAt(0))
 								if err != nil {
 									return err
 								}

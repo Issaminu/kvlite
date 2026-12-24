@@ -56,7 +56,7 @@ func ValidateNodeImage(image []byte, id page.ID, pageSize int64) (int, error) {
 	if err := btree.ValidateWALNode(image, id); err != nil {
 		return 0, err
 	}
-	count, err := btree.EncodedNodePageCount(image, id, pageSize)
+	count, err := btree.NodeSpan(image, id, pageSize)
 	if err != nil {
 		return 0, err
 	}
@@ -76,17 +76,27 @@ type RecordHeader struct {
 	TxID   TxID
 }
 
-// NodeRecord carries one changed data node from a write transaction to [WAL.Commit].
+// NodeRecord carries the private image of one changed data node from a write transaction to [WAL.Commit].
 // Commit writes a complete image for the first change to each page after a checkpoint.
-// Later changes can use a byte patch or an entry patch when it is smaller than the complete final image.
+// Later changes can use a byte patch or an entry patch when it is smaller than the complete image.
 // A multi-page node uses one logical image. Only its head has a WAL record.
 // NodeRecord exists only in memory. The WAL file does not store this structure.
 type NodeRecord struct {
-	// Original is the committed node before the transaction.
-	// It can be nil for a new page or when the caller requires a complete image.
-	Original *btree.MutableNode
-	// Final is the private node image to commit.
-	Final *btree.MutableNode
+	// Image is the compact image to commit.
+	// The committed page version keeps Image.
+	Image []byte
+	// UnchangedHead and UnchangedTail count the first and the last entries of Image that equal those of the committed image of the page.
+	// The counts can overlap.
+	// Zero counts are always valid, and Commit then compares more entries.
+	UnchangedHead, UnchangedTail int
+	// Pooled is true when the storage of Image comes from the image pool of the caller.
+	// The owner then uses the storage again only after no reader can read the committed version.
+	Pooled bool
+}
+
+// PageID returns the head page of the node of record.
+func (record *NodeRecord) PageID() page.ID {
+	return btree.ImageNode(record.Image).PageID()
 }
 
 // AllocationRecord carries one complete allocation segment page to [WAL.Commit].
@@ -119,7 +129,7 @@ func EncodeWALRecord(record *WALRecord, pageSize int64, checksumSeed uint32) ([]
 	return AppendEncodedWALRecord(make([]byte, 0, size), record, checksumSeed), nil
 }
 
-// EncodedWALRecordSize returns the encoded size of record.
+// EncodedWALRecordSize returns the image size of record.
 // It rejects payloads larger than the bounded size for their record type.
 func EncodedWALRecordSize(record *WALRecord, pageSize int64) (int, error) {
 	payloadSize := len(record.Payload)
@@ -141,14 +151,6 @@ func appendEncodedPayloadRecord(data []byte, header RecordHeader, payload []byte
 	data = appendRecordHeader(data, header, len(payload))
 	payloadStart := len(data)
 	data = append(data, payload...)
-	return appendRecordChecksum(data, headerStart, payloadStart, checksumSeed)
-}
-
-func appendEncodedNodeRecord(data []byte, header RecordHeader, node *btree.MutableNode, checksumSeed uint32) []byte {
-	headerStart := len(data)
-	data = appendRecordHeader(data, header, btree.WALNodeEncodedSize(node))
-	payloadStart := len(data)
-	data = btree.AppendEncodedWALNode(data, node)
 	return appendRecordChecksum(data, headerStart, payloadStart, checksumSeed)
 }
 

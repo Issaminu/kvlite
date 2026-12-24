@@ -37,7 +37,7 @@ func newCursorTestTree(t *testing.T, entryCount int) (*testTree, *MutableNode) {
 	t.Helper()
 	store := &memoryTreeStore{pageSize: 128, nextID: 2, nodes: make(map[page.ID]*MutableNode)}
 	tree := newTestTree(store)
-	root := NewLeafNode(1)
+	root := NewLeafNode(1000)
 	store.StageNode(root)
 	for index := range entryCount {
 		key := fmt.Appendf(nil, "key-%03d", index)
@@ -54,7 +54,7 @@ func newCursorTestTree(t *testing.T, entryCount int) (*testTree, *MutableNode) {
 func TestCursor_Empty(t *testing.T) {
 	store := &memoryTreeStore{pageSize: 128, nextID: 2, nodes: make(map[page.ID]*MutableNode)}
 	tree := newTestTree(store)
-	root := NewLeafNode(1)
+	root := NewLeafNode(1000)
 
 	cursor := tree.Cursor(root)
 	if found, err := cursor.First(); err != nil || found {
@@ -68,7 +68,7 @@ func TestCursor_Empty(t *testing.T) {
 func TestCursor_SingleLeaf(t *testing.T) {
 	store := &memoryTreeStore{pageSize: 4096, nextID: 2, nodes: make(map[page.ID]*MutableNode)}
 	tree := newTestTree(store)
-	root := NewLeafNode(1)
+	root := NewLeafNode(1000)
 	for _, key := range []string{"a", "c", "e"} {
 		if err := root.InsertEntry(NewEntry(0, []byte(key), []byte("value-"+key))); err != nil {
 			t.Fatal(err)
@@ -179,13 +179,14 @@ func TestCursorSeekForwardReusesLeafAndRetainsPath(t *testing.T) {
 	cursor := tree.Cursor(root)
 	found, err := cursor.SeekForward([]byte("key-050"))
 	requireCursorEntry(t, cursor, found, err, []byte("key-050"), []byte("value-050"))
-	leaf := cursor.leaf.node
+	leaf := cursor.leaf
 	original := cursor.reader
 	failure := errors.New("unexpected child read")
 	cursor.reader = &cursorErrorStore{readErr: failure}
-	for _, index := range []int{0, len(leaf.entries) - 1, 0} {
-		found, err := cursor.SeekForward(leaf.entries[index].key)
-		requireCursorEntry(t, cursor, found, err, leaf.entries[index].key, leaf.entries[index].value)
+	for _, index := range []int{0, leaf.EntryCount() - 1, 0} {
+		entry := leaf.EntryAt(index)
+		found, err := cursor.SeekForward(entry.key)
+		requireCursorEntry(t, cursor, found, err, entry.key, entry.value)
 	}
 	if _, err := cursor.SeekForward([]byte("zzzz")); !errors.Is(err, failure) {
 		t.Fatalf("cross-leaf seek did not read its path: %v", err)
@@ -270,7 +271,7 @@ func TestCursorRejectsMalformedPackedEntries(t *testing.T) {
 		for _, reverse := range []bool{false, true} {
 			t.Run(fmt.Sprint(change, reverse), func(t *testing.T) {
 				data := make([]byte, 128)
-				if err := EncodeNodeInto(data, leaf, 128, false); err != nil {
+				if err := testWriteNodeSpan(data, leaf, 128, false); err != nil {
 					t.Fatal(err)
 				}
 				first, second := NodeHeaderSize, NodeHeaderSize+leafEntryDescriptorSize
@@ -332,7 +333,7 @@ func TestCursorRejectsMalformedBranchSeparators(t *testing.T) {
 	root := NewRootNode(2, left.PageID(), right.PageID(), []byte("m"))
 	for _, reverse := range []bool{false, true} {
 		data := make([]byte, 128)
-		if err := EncodeNodeInto(data, root, 128, false); err != nil {
+		if err := testWriteNodeSpan(data, root, 128, false); err != nil {
 			t.Fatal(err)
 		}
 		binary.LittleEndian.PutUint32(data[NodeHeaderSize:NodeHeaderSize+4], uint32(len(data)))
@@ -353,7 +354,7 @@ func TestCursorRejectsMalformedBranchSeparators(t *testing.T) {
 	}
 }
 
-func TestCursorEncodedAndMixedViews(t *testing.T) {
+func TestCursorImageAndPrivateViews(t *testing.T) {
 	store := &memoryTreeStore{pageSize: 128, nextID: 3, nodes: make(map[page.ID]*MutableNode)}
 	tree := newTestTree(store)
 	root := NewLeafNode(2)
@@ -376,10 +377,10 @@ func TestCursorEncodedAndMixedViews(t *testing.T) {
 				}
 				var data []byte
 				if mode == "wal" {
-					data = EncodeWALNode(node)
+					data = testCopyImage(node)
 				} else {
-					data = make([]byte, NodePageCount(node, 128)*128)
-					if err := EncodeNodeInto(data, node, 128, mode == "checksums"); err != nil {
+					data = make([]byte, testNodePageCount(node, 128)*128)
+					if err := testWriteNodeSpan(data, node, 128, mode == "checksums"); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -433,10 +434,10 @@ func TestCursorEntryClearsAfterFailedMovement(t *testing.T) {
 			if operation == "next" {
 				found, err = cursor.First()
 				if err == nil && found {
-					found, err = cursor.Seek(cursor.leaf.node.entries[len(cursor.leaf.node.entries)-1].key)
+					found, err = cursor.Seek(cursor.leaf.EntryAt(cursor.leaf.EntryCount() - 1).key)
 				}
 			} else if operation == "prev" && err == nil && found {
-				found, err = cursor.Seek(cursor.leaf.node.entries[0].key)
+				found, err = cursor.Seek(cursor.leaf.EntryAt(0).key)
 			}
 			if err != nil || !found {
 				t.Fatalf("initial position: %t %v", found, err)

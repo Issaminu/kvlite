@@ -118,7 +118,7 @@ func (f *mainFile) readNodePages(s *snapshot, pageID page.ID) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	count, err := btree.EncodedNodePageCount(data, pageID, meta.PageSize())
+	count, err := btree.NodeSpan(data, pageID, meta.PageSize())
 	if err != nil {
 		return nil, fmt.Errorf("read node %d: %w", pageID, err)
 	}
@@ -129,7 +129,13 @@ func (f *mainFile) readNodePages(s *snapshot, pageID page.ID) ([]byte, error) {
 		return nil, fmt.Errorf("node %d has free or reserved storage: %w", pageID, ErrInvalid)
 	}
 	if count > 1 {
-		return f.readPages(mapping, meta.PageSize(), pageID, count)
+		data, err = f.readPages(mapping, meta.PageSize(), pageID, count)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := btree.CheckNodeChecksumMode(data, meta.DataPageChecksums()); err != nil {
+		return nil, fmt.Errorf("read data node %d: %w", pageID, err)
 	}
 	return data, nil
 }

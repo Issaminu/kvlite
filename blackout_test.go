@@ -79,12 +79,12 @@ func writeBlackoutResult(path string, result blackout.Result, steps int) error {
 		data.Report = result.Err.Error()
 		data.Failure, _, _ = strings.Cut(data.Report, "\n")
 	}
-	encoded, err := json.MarshalIndent(data, "", "  ")
+	document, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		return err
 	}
 	temporary := path + ".tmp"
-	if err := os.WriteFile(temporary, encoded, 0o644); err != nil {
+	if err := os.WriteFile(temporary, document, 0o644); err != nil {
 		return err
 	}
 	return os.Rename(temporary, path)

@@ -1,7 +1,6 @@
 package wal
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -40,12 +39,13 @@ const (
 //	[16:20] CRC32C checksum of bytes [0:16]
 //
 // A generation starts when a commit writes at offset zero, after the WAL is created or cleared.
+// A checkpoint truncates the WAL to zero bytes, and the next commit writes a fresh file header with a new salt.
 // Each generation selects a new random salt, and its checksum seed differs from the previous generation.
 // Every record checksum covers that salt.
 // A crash can keep new records but lose the truncate that cleared the WAL.
 // Then the earlier records after them fail their checksums, and recovery stops before them.
 // A power failure can also lose the new header.
-// So a new generation syncs its header before its first record, unless the truncate before it is already synced (see [WAL.SyncTruncate]).
+// So a new generation syncs its header before its first record, unless the truncate or the header before it is already synced (see [WAL.SyncTruncate]).
 
 type WAL struct {
 	path                     string
@@ -85,7 +85,7 @@ type WAL struct {
 // The caller keeps the images in its index and must not change them.
 // The caller must call [WAL.ReleasePages] after each Commit, also after an error, so the list does not keep images that the index later drops.
 //
-// nodes contains original and final data-page images.
+// nodes contains the changed data-page images.
 // Each page's first change after a checkpoint uses a complete image.
 // Later changes can use compact records while that image remains in the WAL.
 // A node uses one complete logical image or one patch, keyed by its head page ID.
@@ -129,13 +129,6 @@ func (wal *WAL) Commit(nodes []NodeRecord, allocationPages []AllocationRecord, e
 	if wal.appendOffset == 0 {
 		// Record checksums depend on the salt, so select it before encoding.
 		wal.startGeneration()
-	}
-	// Copy only borrowed values that remain after batch preparation.
-	// The caller's index keeps these nodes after Commit returns.
-	for _, record := range nodes {
-		if record.Final != nil {
-			record.Final.OwnBorrowedValues()
-		}
 	}
 	txid := wal.nextTxid
 	transaction, err := wal.encodeTransaction(nodes, allocationPages, encodedMeta, txid, base)
@@ -203,18 +196,8 @@ func (wal *WAL) newEncodingBuffer(size int) []byte {
 func (wal *WAL) encodeTransaction(nodes []NodeRecord, allocationPages []AllocationRecord, encodedMeta []byte, txid TxID, base func(page.ID) (CommittedPage, bool)) ([]byte, error) {
 	transactionSize := HeaderSize + ChecksumSize
 	for _, record := range nodes {
-		if record.Final == nil {
-			return nil, ErrNodeRecordMissingFinal
-		}
-		size := btree.WALNodeEncodedSize(record.Final)
-		if int64(size) > MaxNodeImageSize || btree.NodePageCount(record.Final, wal.pageSize) == 0 {
-			return nil, ErrRecordPayloadTooLarge
-		}
-		count := btree.NodePageCount(record.Final, wal.pageSize)
-		if record.Final.StoragePageCount() != count {
-			return nil, btree.ErrInvalid
-		}
-		if transactionSize > int(^uint(0)>>1)-(HeaderSize+size+ChecksumSize) {
+		size := len(record.Image)
+		if int64(size) > MaxNodeImageSize || size < btree.NodeHeaderSize || transactionSize > int(^uint(0)>>1)-(HeaderSize+size+ChecksumSize) {
 			return nil, ErrRecordPayloadTooLarge
 		}
 		transactionSize += HeaderSize + size + ChecksumSize
@@ -239,13 +222,9 @@ func (wal *WAL) encodeTransaction(nodes []NodeRecord, allocationPages []Allocati
 	wal.pending = wal.pending[:0]
 	for index := range nodes {
 		node := &nodes[index]
-		var err error
-		transaction, err = wal.appendNodeRecord(transaction, node, txid, base)
-		if err != nil {
-			return nil, err
-		}
-		header := RecordHeader{Type: RecordTypeNode, PageID: node.Final.PageID(), TxID: txid}
-		wal.pending = append(wal.pending, CommittedPage{Header: header, Node: node.Final})
+		header := RecordHeader{Type: RecordTypeNode, PageID: node.PageID(), TxID: txid}
+		transaction = wal.appendNodeImageRecord(transaction, header, node, base)
+		wal.pending = append(wal.pending, CommittedPage{Header: header, Payload: node.Image, Pooled: node.Pooled})
 	}
 	for _, record := range allocationPages {
 		header := RecordHeader{Type: RecordTypeAllocation, PageID: record.PageID, TxID: txid}
@@ -271,6 +250,57 @@ func (wal *WAL) encodeTransaction(nodes []NodeRecord, allocationPages []Allocati
 	return transaction, nil
 }
 
+// appendNodeImageRecord appends the smallest record that changes the newest committed image of a node into record.Image: a byte patch, an entry patch, or the complete image.
+// It appends nothing when the images are equal.
+// header names the complete image type.
+// A changed span length and the first change after a checkpoint start with a complete image, so replay never needs main-file bytes.
+//
+// The newest committed image is also the patch base of the page (see [WAL.Commit]).
+// A change that keeps the image size can be a byte patch: it carries only the changed bytes, and entry operations carry complete keys and values.
+// Otherwise Commit compares the entries of the two images that record does not count as unchanged.
+// Recovery applies a byte patch to the image that the earlier records give, and that image is equal to the committed image, because both are the canonical image of the node.
+func (wal *WAL) appendNodeImageRecord(transaction []byte, header RecordHeader, record *NodeRecord, base func(page.ID) (CommittedPage, bool)) []byte {
+	committed, hasBase := base(header.PageID)
+	if !hasBase || committed.Header.Type != RecordTypeNode || wal.spanPages(len(committed.Payload)) != wal.spanPages(len(record.Image)) {
+		return appendEncodedPayloadRecord(transaction, header, record.Image, wal.checksumSeed)
+	}
+	payload, kind := record.Image, RecordTypeNode
+	baseNode, node := btree.ImageNode(committed.Payload), btree.ImageNode(record.Image)
+	if len(committed.Payload) == len(record.Image) && baseNode.EntryCount() == node.EntryCount() && baseNode.IsLeaf() == node.IsLeaf() {
+		// Only the bytes of the changed entries can differ, so the comparison skips the rest of the image.
+		patch, smaller := wal.patchBuffer[:0], true
+		ranges, used := btree.ChangedRanges(record.Image, record.UnchangedHead, record.UnchangedTail)
+		for _, span := range ranges[:used] {
+			if patch, smaller = appendLimitedByteRanges(patch, span[0], committed.Payload[span[0]:span[1]], record.Image[span[0]:span[1]], len(payload)); !smaller {
+				break
+			}
+		}
+		if smaller {
+			wal.patchBuffer = patch
+			if len(patch) == 0 {
+				return transaction
+			}
+			payload, kind = patch, RecordTypeBytePatch
+		}
+	}
+	if kind != RecordTypeBytePatch {
+		if patch, smaller := appendEntryPatch(wal.patchBuffer[:0], baseNode, node, record.UnchangedHead, record.UnchangedTail, len(payload)); smaller {
+			wal.patchBuffer = patch
+			if len(patch) == 0 {
+				return transaction
+			}
+			payload, kind = patch, RecordTypeEntryPatch
+		}
+	}
+	header.Type = kind
+	return appendEncodedPayloadRecord(transaction, header, payload, wal.checksumSeed)
+}
+
+// spanPages returns the number of storage pages of a node image of size bytes.
+func (wal *WAL) spanPages(size int) int64 {
+	return btree.SpanPages(int64(size), wal.pageSize)
+}
+
 // appendPageChange appends a record that changes the committed image of one page into image.
 // The record is a byte patch when that is smaller, and otherwise the complete image. header names the complete image type.
 // It appends nothing when image equals committed: the WAL then already holds the latest image of the page.
@@ -285,116 +315,6 @@ func (wal *WAL) appendPageChange(transaction []byte, header RecordHeader, commit
 		return appendEncodedPayloadRecord(transaction, header, wal.patchBuffer, wal.checksumSeed)
 	}
 	return appendEncodedPayloadRecord(transaction, header, image, wal.checksumSeed)
-}
-
-// appendNodeRecord writes one complete logical image or one patch for a node head.
-// A changed span size starts with a complete image. The first change after a
-// checkpoint also starts with a complete image, so replay never needs main-file bytes.
-func (wal *WAL) appendNodeRecord(transaction []byte, record *NodeRecord, txid TxID, base func(page.ID) (CommittedPage, bool)) ([]byte, error) {
-	targetSize := btree.WALNodeEncodedSize(record.Final)
-	header := RecordHeader{Type: RecordTypeNode, PageID: record.Final.PageID(), TxID: txid}
-	if record.Original != nil && record.Original.PageID() != header.PageID {
-		return nil, fmt.Errorf("WAL node page %d, original page %d: %w", header.PageID, record.Original.PageID(), ErrNodePageMismatch)
-	}
-	committed, hasBase := base(header.PageID)
-	if record.Original == nil || !hasBase || committed.Header.Type != RecordTypeNode ||
-		btree.NodePageCount(record.Original, wal.pageSize) != btree.NodePageCount(record.Final, wal.pageSize) {
-		return appendEncodedNodeRecord(transaction, header, record.Final, wal.checksumSeed), nil
-	}
-	var encodedSize int
-	var compatible bool
-	patchLimit := min(targetSize, int(wal.pageSize))
-	wal.patchBuffer = wal.patchBuffer[:0]
-	if record.Final.IsLeaf() {
-		encodedSize, compatible = appendLeafBytePatch(&wal.patchBuffer, record.Original, record.Final, patchLimit)
-	} else {
-		encodedSize, compatible = appendBranchBytePatch(&wal.patchBuffer, record.Original, record.Final)
-	}
-	if compatible && encodedSize == targetSize && len(wal.patchBuffer) < targetSize {
-		if len(wal.patchBuffer) == 0 {
-			return transaction, nil
-		}
-		header.Type = RecordTypeBytePatch
-		return appendEncodedPayloadRecord(transaction, header, wal.patchBuffer, wal.checksumSeed), nil
-	}
-	if patch, smaller := appendEntryPatch(wal.patchBuffer[:0], record.Original, record.Final, patchLimit); smaller {
-		wal.patchBuffer = patch
-		if len(patch) == 0 {
-			return transaction, nil
-		}
-		header.Type = RecordTypeEntryPatch
-		return appendEncodedPayloadRecord(transaction, header, patch, wal.checksumSeed), nil
-	}
-	return appendEncodedNodeRecord(transaction, header, record.Final, wal.checksumSeed), nil
-}
-
-// appendLeafBytePatch scans one leaf once and appends the ranges of changed value bytes to *patch.
-// A patch is possible only when flags, keys, and value lengths keep the same encoded layout.
-// It returns the encoded size of target, and false when the layout changes.
-// patch is a pointer, so the loop does not keep the slice in registers: each bytes.Equal call would then store and load it again for every entry.
-func appendLeafBytePatch(patch *[]byte, base, target *btree.MutableNode, limit int) (int, bool) {
-	if !base.IsLeaf() || base.EntryCount() != target.EntryCount() {
-		return 0, false
-	}
-
-	offset := target.WALBodyOffset()
-	for index := range target.EntryCount() {
-		baseEntry := base.EntryAt(index)
-		targetEntry := target.EntryAt(index)
-		baseKey := baseEntry.Key()
-		targetKey := targetEntry.Key()
-		baseValue := baseEntry.Value()
-		targetValue := targetEntry.Value()
-		if baseEntry.Flags() != targetEntry.Flags() || !bytes.Equal(baseKey, targetKey) || len(baseValue) != len(targetValue) {
-			return 0, false
-		}
-
-		valueOffset := offset + len(targetKey)
-		if !bytes.Equal(baseValue, targetValue) {
-			var fits bool
-			*patch, fits = appendLimitedByteRanges(*patch, valueOffset, baseValue, targetValue, limit)
-			if !fits {
-				return 0, false
-			}
-		}
-		offset = valueOffset + len(targetValue)
-	}
-	return offset, true
-}
-
-// appendBranchBytePatch scans one branch once and appends the ranges of changed child IDs and separator keys to *patch.
-// A patch is possible only when the child count and separator-key lengths keep the same encoded layout.
-// It returns the encoded size of target, and false when the layout changes. patch is a pointer for the reason in appendLeafBytePatch.
-func appendBranchBytePatch(patch *[]byte, base, target *btree.MutableNode) (int, bool) {
-	if base.IsLeaf() || base.EntryCount() != target.EntryCount() {
-		return 0, false
-	}
-	if len(base.Children) != base.EntryCount()+1 || len(target.Children) != target.EntryCount()+1 {
-		return 0, false
-	}
-
-	offset := target.WALBodyOffset()
-	var baseChild, targetChild [page.IDSize]byte
-	for index := range target.Children {
-		if base.Children[index] != target.Children[index] {
-			binary.LittleEndian.PutUint64(baseChild[:], uint64(base.Children[index]))
-			binary.LittleEndian.PutUint64(targetChild[:], uint64(target.Children[index]))
-			*patch = appendChangedBytePatchRanges(*patch, offset, baseChild[:], targetChild[:])
-		}
-		offset += page.IDSize
-	}
-	for index := range target.EntryCount() {
-		baseKey := base.EntryAt(index).Key()
-		targetKey := target.EntryAt(index).Key()
-		if len(baseKey) != len(targetKey) {
-			return 0, false
-		}
-		if !bytes.Equal(baseKey, targetKey) {
-			*patch = appendChangedBytePatchRanges(*patch, offset, baseKey, targetKey)
-		}
-		offset += len(targetKey)
-	}
-	return offset, true
 }
 
 // rollbackAppend removes bytes from a failed commit and restores the counters that describe the retained WAL prefix.
@@ -466,7 +386,10 @@ func (wal *WAL) ReadRecords() ([]WALRecord, error) {
 			}
 			break
 		}
+		// A lost truncate can leave records of an earlier generation after the new ones.
+		// Such a record passes the checksum of the new salt only by chance, and its transaction ID is always smaller, because transaction IDs only grow in one WAL file.
 		if record.Header.Type > RecordTypeEntryPatch || record.Header.TxID == 0 ||
+			(len(records) != 0 && record.Header.TxID < records[len(records)-1].Header.TxID) ||
 			(IsCommitMarker(record) && (record.Header.PageID != 0 || len(record.Payload) != 0)) {
 			break
 		}
@@ -730,9 +653,6 @@ func (wal *WAL) reachedCheckpointThreshold() bool {
 // ReadNode borrows the node stored in a verified committed WAL record.
 // pageSize is the database's physical page size. The record must remain unchanged while the result is in use.
 func (record *CommittedPage) ReadNode(pageSize int64) (btree.Node, error) {
-	if record.Node != nil {
-		return record.Node.ReadOnly(), nil
-	}
 	if record.Payload == nil {
 		return btree.Node{}, ErrRecordPayloadRequired
 	}

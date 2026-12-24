@@ -11,9 +11,9 @@ func TestLeafImageEditKeepsOriginalAndAllocation(t *testing.T) {
 	if err := original.InsertEntry(NewEntry(0, []byte("key"), bytes.Repeat([]byte("v"), 512))); err != nil {
 		t.Fatal(err)
 	}
-	original.SetStoragePageCount(NodePageCount(original, pageSize))
+	original.SetStoragePageCount(testNodePageCount(original, pageSize))
 	data := make([]byte, original.StoragePageCount()*pageSize)
-	if err := EncodeNodeInto(data, original, pageSize, false); err != nil {
+	if err := testWriteNodeSpan(data, original, pageSize, false); err != nil {
 		t.Fatal(err)
 	}
 	before := bytes.Clone(data)
@@ -21,12 +21,11 @@ func TestLeafImageEditKeepsOriginalAndAllocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	private, err := view.Clone(pageSize)
+	private, err := testCloneView(view, pageSize)
 	if err != nil {
 		t.Fatal(err)
 	}
 	private.DeleteLeafEntries(0, nil)
-	private.OwnImageBytes()
 	if private.EntryCount() != 0 || private.StoragePageCount() != original.StoragePageCount() {
 		t.Fatal("delete lost allocation ownership")
 	}

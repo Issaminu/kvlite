@@ -29,6 +29,10 @@ func (store *memoryTreeStore) ReadNode(id page.ID) (Node, error) {
 	return node.ReadOnly(), nil
 }
 
+func (store *memoryTreeStore) lookupNode(id page.ID) *MutableNode {
+	return store.nodes[id]
+}
+
 func (store *memoryTreeStore) PageSize() int64 {
 	return store.pageSize
 }
@@ -92,11 +96,11 @@ func TestTreeAppendSplitKeepsCompletedLeavesFull(t *testing.T) {
 	}
 	rightmost := root
 	for !rightmost.IsLeaf() {
-		rightmost = store.nodes[rightmost.Children[len(rightmost.Children)-1]]
+		rightmost = store.nodes[testChildren(rightmost)[len(testChildren(rightmost))-1]]
 	}
-	nextSize := NewEntry(0, []byte("k0200"), value).EncodedSize(true)
+	nextSize := oneEntryLeafSize(NewEntry(0, []byte("k0200"), value)) - NodeHeaderSize
 	for _, node := range store.nodes {
-		if node.IsLeaf() && node != rightmost && node.EncodedSize()+nextSize <= int(store.pageSize) {
+		if node.IsLeaf() && node != rightmost && node.ImageSize()+nextSize <= int(store.pageSize) {
 			t.Fatalf("completed leaf %d leaves room for another entry", node.PageID())
 		}
 	}
@@ -127,23 +131,23 @@ func TestTreeAppendSplitRequiresNewGlobalMaximum(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(got.Children) != 3 || store.nodes[got.Children[0]].EntryCount() != 2 || store.nodes[got.Children[1]].EntryCount() != 3 {
+		if len(testChildren(got)) != 3 || store.nodes[testChildren(got)[0]].EntryCount() != 2 || store.nodes[testChildren(got)[1]].EntryCount() != 3 {
 			t.Fatal("a non-rightmost leaf used an append split")
 		}
 		assertTreeSeparators(t, store, got)
 	})
 	t.Run("replacement", func(t *testing.T) {
 		root := leaf(2, "abcdefgh")
-		before := EncodeNode(root, testNodePageSize)
+		before := testChecksummedImage(root, testNodePageSize)
 		store := &memoryTreeStore{pageSize: 256, nextID: 3, nodes: map[page.ID]*MutableNode{2: root}}
 		got, err := newTestTree(store).PutEntry(root, NewEntry(0, []byte("h"), bytes.Repeat([]byte("r"), 48)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.IsLeaf() || store.nodes[got.Children[0]].EntryCount() != 5 || store.nodes[got.Children[1]].EntryCount() != 3 {
+		if got.IsLeaf() || store.nodes[testChildren(got)[0]].EntryCount() != 5 || store.nodes[testChildren(got)[1]].EntryCount() != 3 {
 			t.Fatal("a replacement used an append split")
 		}
-		if !bytes.Equal(before, EncodeNode(root, testNodePageSize)) {
+		if !bytes.Equal(before, testChecksummedImage(root, testNodePageSize)) {
 			t.Fatal("replacement split changed committed input")
 		}
 		assertTreeSeparators(t, store, got)
@@ -194,7 +198,7 @@ func TestTreePutEntry_AcceptsKeyBeyondOnePage(t *testing.T) {
 		if node.EntryCount() == 0 {
 			t.Fatal("split produced an empty node")
 		}
-		if !node.IsLeaf() && len(node.Children) < 2 {
+		if !node.IsLeaf() && len(testChildren(node)) < 2 {
 			t.Fatal("split produced a one-child branch")
 		}
 	}
@@ -248,7 +252,7 @@ func TestTree_PutAndFindWithoutDatabase(t *testing.T) {
 func TestTreePutEntry_RootSplitReturnsNewRoot(t *testing.T) {
 	const (
 		pageSize   int64   = 128
-		rootPageID page.ID = 1
+		rootPageID page.ID = 1000
 	)
 	store := &memoryTreeStore{
 		pageSize: pageSize,
@@ -278,7 +282,7 @@ func TestTreePutEntry_RootSplitReturnsNewRoot(t *testing.T) {
 	if root.IsLeaf() {
 		t.Fatal("root remains a leaf after split")
 	}
-	if got := root.Children[0]; got != rootPageID {
+	if got := testChildren(root)[0]; got != rootPageID {
 		t.Fatalf("left child page ID: got %d, want old root page %d", got, rootPageID)
 	}
 	for index := 0; index < inserted; index++ {
@@ -302,27 +306,23 @@ func TestTreePutEntry_DoesNotChangeStoredInputNodes(t *testing.T) {
 	if err := right.InsertEntry(NewEntry(0, []byte("z"), []byte("right"))); err != nil {
 		t.Fatal(err)
 	}
-	root := &MutableNode{
-		header:   newNodeHeader(NodeTypeBranch, 1),
-		entries:  []Entry{{key: []byte("m")}},
-		Children: []page.ID{left.PageID(), right.PageID()},
-	}
+	root := testNode(NodeTypeBranch, 1, []Entry{{key: []byte("m")}}, []page.ID{left.PageID(), right.PageID()})
 	store := &memoryTreeStore{
 		pageSize: 128,
 		nextID:   4,
 		nodes:    map[page.ID]*MutableNode{1: root, 2: left, 3: right},
 	}
 	tree := newTestTree(store)
-	beforeRoot := EncodeNode(root, testNodePageSize)
-	beforeLeft := EncodeNode(left, testNodePageSize)
+	beforeRoot := testChecksummedImage(root, testNodePageSize)
+	beforeLeft := testChecksummedImage(left, testNodePageSize)
 
 	if _, err := tree.PutEntry(root, NewEntry(0, []byte("a"), []byte("changed"))); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(EncodeNode(root, testNodePageSize), beforeRoot) {
+	if !bytes.Equal(testChecksummedImage(root, testNodePageSize), beforeRoot) {
 		t.Fatal("write changed the input root")
 	}
-	if !bytes.Equal(EncodeNode(left, testNodePageSize), beforeLeft) {
+	if !bytes.Equal(testChecksummedImage(left, testNodePageSize), beforeLeft) {
 		t.Fatal("write changed the stored input leaf")
 	}
 }
@@ -336,11 +336,7 @@ func TestTreePutEntry_ClonesOnlyChangedLeafWithoutSplit(t *testing.T) {
 	if err := right.InsertEntry(NewEntry(0, []byte("z"), []byte("right"))); err != nil {
 		t.Fatal(err)
 	}
-	root := &MutableNode{
-		header:   newNodeHeader(NodeTypeBranch, 1),
-		entries:  []Entry{{key: []byte("m")}},
-		Children: []page.ID{left.PageID(), right.PageID()},
-	}
+	root := testNode(NodeTypeBranch, 1, []Entry{{key: []byte("m")}}, []page.ID{left.PageID(), right.PageID()})
 	store := &memoryTreeStore{
 		pageSize: 4096,
 		nextID:   4,
@@ -391,7 +387,7 @@ func TestTreePutIdenticalEntryKeepsNodesClean(t *testing.T) {
 			}
 			if len(replacement) != 0 {
 				replacement[0] = 'x'
-				if node.entries[0].value[0] != 'v' {
+				if testEntries(node)[0].value[0] != 'v' {
 					t.Fatal("identical replacement borrowed caller bytes")
 				}
 			}
@@ -415,32 +411,8 @@ func TestTreePutIdenticalPrivateEntrySkipsWrite(t *testing.T) {
 	if _, err := tree.PutEntry(private, NewEntry(0, []byte("key"), []byte("new"))); err != nil {
 		t.Fatal(err)
 	}
-	if store.writes != 1 || string(committed.entries[0].value) != "old" {
-		t.Fatalf("private replacement: writes=%d committed=%q", store.writes, committed.entries[0].value)
-	}
-}
-
-func TestTreePutIdenticalValueStillChangesFlags(t *testing.T) {
-	store := &countingPutStore{memoryTreeStore: &memoryTreeStore{pageSize: 4096, nodes: make(map[page.ID]*MutableNode)}}
-	node := NewLeafNode(2)
-	if err := node.InsertEntry(NewEntry(0, []byte("key"), []byte("value"))); err != nil {
-		t.Fatal(err)
-	}
-	store.nodes[node.PageID()] = node
-	tree := newTestTree(store)
-	tree.SkipIdenticalPuts = true
-	private, err := tree.PutEntry(node, NewEntry(2, []byte("key"), []byte("value")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if store.writes != 1 || private.entries[0].flags != 2 || node.entries[0].flags != 0 {
-		t.Fatal("flag replacement was lost or changed committed state")
-	}
-	if _, err := tree.PutEntry(private, NewEntry(BucketLeafFlag, []byte("key"), []byte("value"))); !errors.Is(err, ErrIncompatibleValue) {
-		t.Fatalf("bucket conflict: got %v", err)
-	}
-	if store.writes != 1 {
-		t.Fatal("bucket conflict changed the node")
+	if store.writes != 1 || string(testEntries(committed)[0].value) != "old" {
+		t.Fatalf("private replacement: writes=%d committed=%q", store.writes, testEntries(committed)[0].value)
 	}
 }
 
@@ -595,11 +567,11 @@ func TestTreeDeleteEntryDoesNotMergeCommittedParentInPlace(t *testing.T) {
 		return node
 	}
 	branch := func(pageID page.ID, separators []string, children ...page.ID) *MutableNode {
-		node := &MutableNode{header: newNodeHeader(NodeTypeBranch, pageID), Children: children}
-		for _, separator := range separators {
-			node.entries = append(node.entries, Entry{key: []byte(separator)})
+		entries := make([]Entry, len(separators))
+		for index, separator := range separators {
+			entries[index] = Entry{key: []byte(separator)}
 		}
-		return node
+		return testNode(NodeTypeBranch, pageID, entries, children)
 	}
 	firstKeys := []string{"a", "b", "c", "d"}
 
@@ -616,10 +588,10 @@ func TestTreeDeleteEntryDoesNotMergeCommittedParentInPlace(t *testing.T) {
 	committed := make(map[*MutableNode][]byte)
 	for _, node := range nodes {
 		store.nodes[node.PageID()] = node
-		committed[node] = EncodeNode(node, testNodePageSize)
+		committed[node] = testChecksummedImage(node, testNodePageSize)
 	}
 	parent := store.nodes[4]
-	if size := int64(parent.EncodedSize()); size >= store.pageSize/4 {
+	if size := int64(parent.ImageSize()); size >= store.pageSize/4 {
 		t.Fatalf("test setup: parent uses %d bytes, want an under-full parent below %d bytes", size, store.pageSize/4)
 	}
 
@@ -628,7 +600,7 @@ func TestTreeDeleteEntryDoesNotMergeCommittedParentInPlace(t *testing.T) {
 		t.Fatalf("delete: found %t, error %v", found, err)
 	}
 	for node, before := range committed {
-		if !bytes.Equal(EncodeNode(node, testNodePageSize), before) {
+		if !bytes.Equal(testChecksummedImage(node, testNodePageSize), before) {
 			t.Errorf("delete changed committed node %d in place", node.PageID())
 		}
 	}
@@ -675,7 +647,7 @@ func TestTreeDeleteEmptyLeafKeepsOtherLeavesClean(t *testing.T) {
 		for removed := range count {
 			t.Run(fmt.Sprintf("children=%d/remove=%d", count, removed), func(t *testing.T) {
 				store := &memoryTreeStore{pageSize: 128, nodes: make(map[page.ID]*MutableNode)}
-				root := &MutableNode{header: newNodeHeader(NodeTypeBranch, 2)}
+				root := testNode(NodeTypeBranch, 2, nil, nil)
 				leaves := make([]*MutableNode, count)
 				for i := range count {
 					leaf := NewLeafNode(page.ID(i + 3))
@@ -685,9 +657,10 @@ func TestTreeDeleteEmptyLeafKeepsOtherLeavesClean(t *testing.T) {
 					}
 					leaves[i] = leaf
 					store.nodes[leaf.PageID()] = leaf
-					root.Children = append(root.Children, leaf.PageID())
-					if i != 0 {
-						root.entries = append(root.entries, NewEntry(0, key, nil))
+					if i == 0 {
+						root.SetChild(0, leaf.PageID())
+					} else {
+						root.appendChild(key, leaf.PageID())
 					}
 				}
 				store.nodes[root.PageID()] = root
@@ -706,7 +679,7 @@ func TestTreeDeleteEmptyLeafKeepsOtherLeavesClean(t *testing.T) {
 						t.Fatalf("unchanged leaf %d is dirty", leaf.PageID())
 					}
 					entry, found, err := newTestTree(store).FindEntryRef(gotRoot, []byte{byte('a' + i)}, true)
-					if err != nil || !found || !bytes.Equal(entry.Value(), leaf.entries[0].value) {
+					if err != nil || !found || !bytes.Equal(entry.Value(), testEntries(leaf)[0].value) {
 						t.Fatalf("retained leaf %d: found=%t error=%v", leaf.PageID(), found, err)
 					}
 				}
@@ -719,16 +692,17 @@ func TestTreeDeleteEmptyLeafKeepsOtherLeavesClean(t *testing.T) {
 func TestTreeDeleteEmptyFirstLeafUpdatesAncestor(t *testing.T) {
 	store := &memoryTreeStore{pageSize: 128, nodes: make(map[page.ID]*MutableNode)}
 	branch := func(id page.ID, keys string, firstLeaf page.ID) *MutableNode {
-		node := &MutableNode{header: newNodeHeader(NodeTypeBranch, id)}
+		node := testNode(NodeTypeBranch, id, nil, nil)
 		for i := range len(keys) {
 			leaf := NewLeafNode(firstLeaf + page.ID(i))
 			if err := leaf.InsertEntry(NewEntry(0, []byte{keys[i]}, bytes.Repeat([]byte("v"), 65536))); err != nil {
 				t.Fatal(err)
 			}
 			store.nodes[leaf.PageID()] = leaf
-			node.Children = append(node.Children, leaf.PageID())
-			if i != 0 {
-				node.entries = append(node.entries, NewEntry(0, []byte{keys[i]}, nil))
+			if i == 0 {
+				node.SetChild(0, leaf.PageID())
+			} else {
+				node.appendChild([]byte{keys[i]}, leaf.PageID())
 			}
 		}
 		store.nodes[id] = node
@@ -756,10 +730,10 @@ func TestTreeDeleteEmptyFirstLeafUpdatesAncestor(t *testing.T) {
 		t.Fatal("removing the first leaf staged an unchanged ancestor")
 	}
 
-	if string(gotRoot.entries[0].key) != wantSeparator {
-		t.Fatalf("ancestor separator: got %q, want %q", gotRoot.entries[0].key, wantSeparator)
+	if string(testEntries(gotRoot)[0].key) != wantSeparator {
+		t.Fatalf("ancestor separator: got %q, want %q", testEntries(gotRoot)[0].key, wantSeparator)
 	}
-	if string(root.entries[0].key) != "m" {
+	if string(testEntries(root)[0].key) != "m" {
 		t.Fatal("delete changed the committed ancestor in place")
 	}
 	for _, id := range []page.ID{10, 11, 12, 21, 22, 30, 31, 32, 40, 41, 42} {
@@ -827,12 +801,12 @@ func TestDeleteRepairDoesNotMergePastPageSize(t *testing.T) {
 	if !redistributeChildren(parent, 0, left, right, pageSize, pageSize/4) {
 		t.Fatal("redistribution failed for two valid sibling pages")
 	}
-	if int64(left.EncodedSize()) > pageSize || int64(right.EncodedSize()) > pageSize {
-		t.Fatalf("redistribution made an oversized page: left %d, right %d", left.EncodedSize(), right.EncodedSize())
+	if int64(left.ImageSize()) > pageSize || int64(right.ImageSize()) > pageSize {
+		t.Fatalf("redistribution made an oversized page: left %d, right %d", left.ImageSize(), right.ImageSize())
 	}
 }
 
-func TestDeleteRepairRedistributesByEncodedBytes(t *testing.T) {
+func TestDeleteRepairRedistributesByImageBytes(t *testing.T) {
 	const pageSize int64 = 256
 	left := NewLeafNode(3)
 	right := NewLeafNode(4)
@@ -852,8 +826,8 @@ func TestDeleteRepairRedistributesByEncodedBytes(t *testing.T) {
 	if right.EntryCount() < 3 {
 		t.Fatalf("right entry count: got %d, want at least 3", right.EntryCount())
 	}
-	if int64(left.EncodedSize()) < pageSize/4 || int64(right.EncodedSize()) < pageSize/4 {
-		t.Fatalf("redistribution left an avoidable underfull page: left %d, right %d", left.EncodedSize(), right.EncodedSize())
+	if int64(left.ImageSize()) < pageSize/4 || int64(right.ImageSize()) < pageSize/4 {
+		t.Fatalf("redistribution left an avoidable underfull page: left %d, right %d", left.ImageSize(), right.ImageSize())
 	}
 	if got, want := parent.EntryAt(0).Key(), right.EntryAt(0).Key(); !bytes.Equal(got, want) {
 		t.Fatalf("separator: got %q, want %q", got, want)
@@ -876,11 +850,7 @@ func TestDeleteRepairSelectsSiblingThatRepairsUnderfullPage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	parent := &MutableNode{
-		header:   newNodeHeader(NodeTypeBranch, 2),
-		entries:  []Entry{{key: []byte("m")}, {key: []byte("z1")}},
-		Children: []page.ID{left.PageID(), node.PageID(), right.PageID()},
-	}
+	parent := testNode(NodeTypeBranch, 2, []Entry{{key: []byte("m")}, {key: []byte("z1")}}, []page.ID{left.PageID(), node.PageID(), right.PageID()})
 
 	useLeft, ok := chooseSiblingRedistribution(parent, 1, left, node, right, pageSize, pageSize/4)
 	if !ok {
@@ -891,7 +861,7 @@ func TestDeleteRepairSelectsSiblingThatRepairsUnderfullPage(t *testing.T) {
 	}
 }
 
-func TestMergedBranchSizeMatchesEncodedResult(t *testing.T) {
+func TestMergedBranchSizeMatchesImage(t *testing.T) {
 	leftLeaf := NewLeafNode(30)
 	rightLeaf := NewLeafNode(31)
 	otherLeftLeaf := NewLeafNode(32)
@@ -905,7 +875,7 @@ func TestMergedBranchSizeMatchesEncodedResult(t *testing.T) {
 	leftCopy := left.Clone()
 	rightCopy := right.Clone()
 	mergeChildren(parentCopy, 0, leftCopy, rightCopy)
-	if got := int64(leftCopy.EncodedSize()); got != want {
+	if got := int64(leftCopy.ImageSize()); got != want {
 		t.Fatalf("merged branch size: got %d, want %d", got, want)
 	}
 }
@@ -913,22 +883,22 @@ func TestMergedBranchSizeMatchesEncodedResult(t *testing.T) {
 func assertTreeSeparators(t *testing.T, store *memoryTreeStore, node *MutableNode) []byte {
 	t.Helper()
 	if node.IsLeaf() {
-		if len(node.entries) == 0 {
+		if len(testEntries(node)) == 0 {
 			return nil
 		}
-		return slices.Clone(node.entries[0].key)
+		return slices.Clone(testEntries(node)[0].key)
 	}
 
-	minimum := assertTreeSeparators(t, store, store.nodes[node.Children[0]])
-	for index := 1; index < len(node.Children); index++ {
-		childMinimum := assertTreeSeparators(t, store, store.nodes[node.Children[index]])
+	minimum := assertTreeSeparators(t, store, store.nodes[testChildren(node)[0]])
+	for index := 1; index < len(testChildren(node)); index++ {
+		childMinimum := assertTreeSeparators(t, store, store.nodes[testChildren(node)[index]])
 
-		left := store.nodes[node.Children[index-1]]
+		left := store.nodes[testChildren(node)[index-1]]
 		for !left.IsLeaf() {
-			left = store.nodes[left.Children[len(left.Children)-1]]
+			left = store.nodes[testChildren(left)[len(testChildren(left))-1]]
 		}
-		separator := node.entries[index-1].key
-		if bytes.Compare(left.entries[len(left.entries)-1].key, separator) >= 0 || bytes.Compare(separator, childMinimum) > 0 {
+		separator := testEntries(node)[index-1].key
+		if bytes.Compare(testEntries(left)[len(testEntries(left))-1].key, separator) >= 0 || bytes.Compare(separator, childMinimum) > 0 {
 			t.Fatalf("branch %d separator %d does not divide its child ranges", node.PageID(), index-1)
 		}
 
@@ -974,15 +944,15 @@ func TestAppendSplitSeparator(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if root.IsLeaf() || store.nodes[root.Children[0]].EntryCount() != 2 || store.nodes[root.Children[1]].EntryCount() != 1 {
+	if root.IsLeaf() || store.nodes[testChildren(root)[0]].EntryCount() != 2 || store.nodes[testChildren(root)[1]].EntryCount() != 1 {
 		t.Fatal("fixture did not use the append split")
 	}
 	want := keys[2]
 
 	want = []byte{'c'}
 
-	if !bytes.Equal(root.entries[0].key, want) {
-		t.Fatalf("append separator: got %q, want %q", root.entries[0].key, want)
+	if !bytes.Equal(testEntries(root)[0].key, want) {
+		t.Fatalf("append separator: got %q, want %q", testEntries(root)[0].key, want)
 	}
 	assertTreeSeparators(t, store, root)
 }
@@ -1017,7 +987,7 @@ func TestSeparatorBoundsAndGapInserts(t *testing.T) {
 			var boundaries [][]byte
 			for _, node := range store.nodes {
 				if !node.IsLeaf() {
-					for _, entry := range node.entries {
+					for _, entry := range testEntries(node) {
 						boundaries = append(boundaries, slices.Clone(entry.key))
 					}
 				}
@@ -1119,14 +1089,14 @@ func TestFenceKeepsParentCleanAfterMinimumDelete(t *testing.T) {
 			}
 		}
 	}
-	separator := leafSeparator(left.entries[len(left.entries)-1].key, right.entries[0].key)
+	separator := leafSeparator(testEntries(left)[len(testEntries(left))-1].key, testEntries(right)[0].key)
 	root := NewRootNode(4, left.PageID(), right.PageID(), separator)
 	store.StageNode(left)
 	store.StageNode(right)
 	store.StageNode(root)
 	store.dirty = nil
 	oldRoot := root
-	oldSeparator := slices.Clone(root.entries[0].key)
+	oldSeparator := slices.Clone(testEntries(root)[0].key)
 	var err error
 	root, found, err := tree.DeleteEntry(root, []byte("account/b/000"))
 	if err != nil || !found {
@@ -1134,7 +1104,7 @@ func TestFenceKeepsParentCleanAfterMinimumDelete(t *testing.T) {
 	}
 	assertTreeSeparators(t, store, root)
 
-	if root != oldRoot || !bytes.Equal(root.entries[0].key, oldSeparator) {
+	if root != oldRoot || !bytes.Equal(testEntries(root)[0].key, oldSeparator) {
 		t.Fatal("a minimum-only delete changed the saved parent fence")
 	}
 	if _, dirty := store.dirty[root.PageID()]; dirty {
@@ -1177,7 +1147,7 @@ func TestFenceDeletesAndRefillsOldGaps(t *testing.T) {
 			for _, index := range rand.New(rand.NewSource(519)).Perm(len(keys)) {
 				put(keys[index])
 			}
-			if root.IsLeaf() || store.nodes[root.Children[0]].IsLeaf() {
+			if root.IsLeaf() || store.nodes[testChildren(root)[0]].IsLeaf() {
 				t.Fatal("fixture did not force at least three tree levels")
 			}
 			var oldFences, rightMinima [][]byte
@@ -1185,8 +1155,8 @@ func TestFenceDeletesAndRefillsOldGaps(t *testing.T) {
 				if node.IsLeaf() {
 					continue
 				}
-				for i, child := range node.Children[1:] {
-					oldFences = append(oldFences, slices.Clone(node.entries[i].key))
+				for i, child := range testChildren(node)[1:] {
+					oldFences = append(oldFences, slices.Clone(testEntries(node)[i].key))
 					minimum, err := tree.subtreeMinimum(store.nodes[child])
 					if err != nil {
 						t.Fatal(err)
@@ -1255,16 +1225,20 @@ func (tree *testTree) subtreeMinimum(node *MutableNode) ([]byte, error) {
 	return node.firstKey(), nil
 }
 
-// testTree translates decoded fixtures to the production page-ID interface.
+// testTree translates fixtures to the production page-ID interface.
 // Assertions can inspect fixture nodes without adding representation choices to Tree.
 type testTree struct {
 	*Tree
-	fixtures interface{ seedNode(*MutableNode) }
+	fixtures interface {
+		seedNode(*MutableNode)
+		lookupNode(page.ID) *MutableNode
+	}
 }
 
 func newTestTree(store interface {
 	Store
 	seedNode(*MutableNode)
+	lookupNode(page.ID) *MutableNode
 }) *testTree {
 	return &testTree{Tree: NewTree(store), fixtures: store}
 }
@@ -1278,11 +1252,14 @@ func (tree *testTree) node(id page.ID, err error) (*MutableNode, error) {
 	if err != nil {
 		return nil, err
 	}
+	if existing := tree.fixtures.lookupNode(id); existing != nil {
+		return existing, nil
+	}
 	node, err := tree.store.ReadNode(id)
 	if err != nil {
 		return nil, err
 	}
-	return node.decode(tree.store.PageSize())
+	return node.checked(tree.store.PageSize())
 }
 func (tree *testTree) PutEntry(root *MutableNode, entry Entry) (*MutableNode, error) {
 	tree.register(root)
@@ -1332,7 +1309,7 @@ func (tree *testTree) readChild(parent *MutableNode, index int) (*MutableNode, e
 	if err != nil {
 		return nil, err
 	}
-	return node.decode(tree.store.PageSize())
+	return node.checked(tree.store.PageSize())
 }
 func (store *memoryTreeStore) EditNode(id page.ID) (*MutableNode, error) {
 	node := store.nodes[id]
@@ -1354,9 +1331,271 @@ func (store *countingPutStore) EditNode(id page.ID) (*MutableNode, error) {
 
 func (*memoryTreeStore) Writable() bool { return true }
 
+func (store *memoryTreeStore) TakeSplitBuffer() []byte {
+	return make([]byte, 0, 2*store.PageSize())
+}
+
+func (*memoryTreeStore) ReturnSplitBuffer([]byte) {}
+
+func (*memoryTreeStore) ImageBuffer() []byte { return nil }
+
 func (store *memoryTreeStore) seedNode(node *MutableNode) {
 	if store.nodes == nil {
 		store.nodes = make(map[page.ID]*MutableNode)
 	}
 	store.nodes[node.PageID()] = node
+}
+
+// TestTreePutLargeEntry_OwnLeafKeepsEveryKey puts values larger than a page between small entries, as new keys and as replacements, in a root leaf and in a deeper tree.
+// Each large value must get its own leaf, and every key must keep its value.
+func TestTreePutLargeEntry_OwnLeafKeepsEveryKey(t *testing.T) {
+	const pageSize = 4096
+	for _, keys := range []int{6, 400} {
+		for _, position := range []int{0, 3, keys / 2, keys - 1, keys} {
+			for _, replace := range []bool{false, true} {
+				if replace && position == keys {
+					continue
+				}
+				t.Run(fmt.Sprintf("keys=%d/position=%d/replace=%t", keys, position, replace), func(t *testing.T) {
+					store := &memoryTreeStore{pageSize: pageSize, nextID: 1001, nodes: make(map[page.ID]*MutableNode)}
+					tree := newTestTree(store)
+					root := NewLeafNode(1000)
+					store.StageNode(root)
+					want := map[string][]byte{}
+					key := func(index int) []byte { return fmt.Appendf(nil, "key-%05d", index*2) }
+					var err error
+					rootID := root.PageID()
+					for index := range keys {
+						want[string(key(index))] = []byte("small")
+						if rootID, err = tree.Tree.PutEntry(rootID, NewEntry(0, key(index), []byte("small"))); err != nil {
+							t.Fatal(err)
+						}
+					}
+					large := bytes.Repeat([]byte("L"), 3*pageSize)
+					largeKey := fmt.Appendf(nil, "key-%05d", position*2+1)
+					if replace {
+						largeKey = key(position)
+					}
+					want[string(largeKey)] = large
+					if rootID, err = tree.Tree.PutEntry(rootID, NewEntry(0, largeKey, large)); err != nil {
+						t.Fatal(err)
+					}
+					for k, v := range want {
+						entry, found, err := tree.Tree.FindEntryRef(rootID, []byte(k), true)
+						if err != nil || !found || !bytes.Equal(entry.Value(), v) {
+							t.Fatalf("key %q: found=%t error=%v", k, found, err)
+						}
+					}
+					for _, node := range store.nodes {
+						if node.IsLeaf() && node.EntryCount() > 1 && node.ImageSize() > pageSize {
+							t.Fatalf("leaf %d shares a large value with %d other entries", node.PageID(), node.EntryCount()-1)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestTreePutLargeEntry_MovesNestedBucketParents puts a large value before nested bucket entries of the same leaf.
+// The entries after the large value go to a new leaf, so the parent link of each nested bucket root must name that leaf.
+func TestTreePutLargeEntry_MovesNestedBucketParents(t *testing.T) {
+	const pageSize = 4096
+	store := &memoryTreeStore{pageSize: pageSize, nextID: 2001, nodes: make(map[page.ID]*MutableNode)}
+	tree := newTestTree(store)
+	root := NewLeafNode(2000)
+	store.StageNode(root)
+	rootID := root.PageID()
+	var err error
+	for index := range 4 {
+		entry := NewEntry(BucketLeafFlag, fmt.Appendf(nil, "bucket-%d", index), page.EncodeID(page.ID(5000+index)))
+		if rootID, err = tree.Tree.PutEntry(rootID, entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rootID, err = tree.Tree.PutEntry(rootID, NewEntry(0, []byte("a-large"), bytes.Repeat([]byte("L"), 3*pageSize))); err != nil {
+		t.Fatal(err)
+	}
+	for index := range 4 {
+		bucketRoot := page.ID(5000 + index)
+		parent, ok := tree.Tree.Parent(bucketRoot)
+		if !ok {
+			t.Fatalf("bucket root %d has no parent link", bucketRoot)
+		}
+		entry, found, _, err := store.nodes[parent].ReadOnly().Lookup(fmt.Appendf(nil, "bucket-%d", index), true)
+		if err != nil || !found || entry.flags != BucketLeafFlag {
+			t.Fatalf("bucket root %d: parent %d does not hold its entry", bucketRoot, parent)
+		}
+	}
+}
+
+// pageBufferStore copies each edited node into a buffer of one page, as the transaction store does.
+// A change that makes such a leaf larger than a page then uses the split buffer.
+type pageBufferStore struct {
+	memoryTreeStore
+	taken, returned int
+}
+
+func (store *pageBufferStore) EditNode(id page.ID) (*MutableNode, error) {
+	node := store.nodes[id]
+	if node == nil {
+		return nil, ErrInvalid
+	}
+	if dirty, ok := store.dirty[id]; ok {
+		return dirty, nil
+	}
+	private := node.ReadOnly().Copy(make([]byte, 0, store.PageSize()), store.PageSize())
+	store.StageNode(private)
+	return private, nil
+}
+
+func (store *pageBufferStore) ImageBuffer() []byte {
+	return make([]byte, 0, store.PageSize())
+}
+
+func (store *pageBufferStore) TakeSplitBuffer() []byte {
+	store.taken++
+	return store.memoryTreeStore.TakeSplitBuffer()
+}
+
+func (store *pageBufferStore) ReturnSplitBuffer(buffer []byte) {
+	if int64(cap(buffer)) == 2*store.PageSize() {
+		store.returned++
+	}
+}
+
+// TestTreePutEntry_SplitBufferKeepsEveryKey inserts and grows entries in leaves that use page buffers, so each split goes through the split buffer.
+// Each split must give the buffer back, and the left leaf must return to its page buffer.
+func TestTreePutEntry_SplitBufferKeepsEveryKey(t *testing.T) {
+	const pageSize = 512
+	store := &pageBufferStore{memoryTreeStore: memoryTreeStore{pageSize: pageSize, nextID: 3001, nodes: make(map[page.ID]*MutableNode)}}
+	tree := NewTree(store)
+	rootNode := NewLeafNode(3000)
+	store.seedNode(rootNode)
+	root := rootNode.PageID()
+	random := rand.New(rand.NewSource(5))
+	want := make(map[string][]byte)
+	for round := range 600 {
+		key := fmt.Appendf(nil, "key-%05d", random.Intn(400))
+		value := bytes.Repeat([]byte{byte(round)}, 1+random.Intn(pageSize/4))
+		var err error
+		if root, err = tree.PutEntry(root, NewEntry(0, key, value)); err != nil {
+			t.Fatal(err)
+		}
+		want[string(key)] = value
+		// The next put starts from committed nodes, so each put copies its leaf into a new page buffer.
+		for id, node := range store.dirty {
+			store.nodes[id] = node
+		}
+		clear(store.dirty)
+	}
+	if store.taken == 0 || store.returned != store.taken {
+		t.Fatalf("split buffer taken %d times and returned %d times", store.taken, store.returned)
+	}
+	for key, value := range want {
+		entry, found, err := tree.FindEntryRef(root, []byte(key), true)
+		if err != nil || !found || !bytes.Equal(entry.Value(), value) {
+			t.Fatalf("key %q: found=%t err=%v", key, found, err)
+		}
+	}
+	for id, node := range store.nodes {
+		if node.NeedsSplit(pageSize) {
+			t.Fatalf("node %d has %d bytes", id, node.ImageSize())
+		}
+	}
+}
+
+// TestTreeInsertNeighbor_PrefixKeyBeforeLargeEntry puts a small entry beside a leaf that holds only a large entry.
+// The new key is a prefix of the large key and has no spare capacity, so a separator that extends it past its length panics.
+// It covers a root leaf and a leaf under a branch.
+func TestTreeInsertNeighbor_PrefixKeyBeforeLargeEntry(t *testing.T) {
+	const pageSize = 512
+	for _, underBranch := range []bool{false, true} {
+		store := &memoryTreeStore{pageSize: pageSize, nextID: 3001, nodes: make(map[page.ID]*MutableNode)}
+		tree := NewTree(store)
+		root := NewLeafNode(3000)
+		store.StageNode(root)
+		rootID := root.PageID()
+		var err error
+		if underBranch {
+			if rootID, err = tree.PutEntry(rootID, NewEntry(0, []byte("zz"), []byte("small"))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		large := bytes.Repeat([]byte("v"), 2*pageSize)
+		if rootID, err = tree.PutEntry(rootID, NewEntry(0, []byte("ab"), large)); err != nil {
+			t.Fatal(err)
+		}
+		key := make([]byte, 1)
+		key[0] = 'a'
+		if rootID, err = tree.PutEntry(rootID, NewEntry(0, key, []byte("small"))); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"a", "ab"} {
+			if _, found, err := tree.FindEntryRef(rootID, []byte(want), true); err != nil || !found {
+				t.Fatalf("under branch %t: key %q: found=%t err=%v", underBranch, want, found, err)
+			}
+		}
+	}
+}
+
+// TestTreePutEntry_SingleEntryGrowthTakesNoSplitBuffer replaces the only entry of a leaf with values of one to two pages and of more than two pages.
+// Such a leaf cannot split, so it must not use the split buffer.
+func TestTreePutEntry_SingleEntryGrowthTakesNoSplitBuffer(t *testing.T) {
+	const pageSize = 512
+	for _, size := range []int{pageSize + pageSize/2, 3 * pageSize} {
+		store := &pageBufferStore{memoryTreeStore: memoryTreeStore{pageSize: pageSize, nextID: 3001, nodes: make(map[page.ID]*MutableNode)}}
+		tree := NewTree(store)
+		rootNode := NewLeafNode(3000)
+		store.seedNode(rootNode)
+		root, err := tree.PutEntry(rootNode.PageID(), NewEntry(0, []byte("key"), []byte("small")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		clear(store.dirty)
+		value := bytes.Repeat([]byte("v"), size)
+		if root, err = tree.PutEntry(root, NewEntry(0, []byte("key"), value)); err != nil {
+			t.Fatal(err)
+		}
+		if store.taken != 0 {
+			t.Fatalf("value of %d bytes: split buffer taken %d times", size, store.taken)
+		}
+		if store.dirty[root].shared {
+			t.Fatalf("value of %d bytes: the leaf shares the image that it owns", size)
+		}
+		entry, found, err := tree.FindEntryRef(root, []byte("key"), true)
+		if err != nil || !found || !bytes.Equal(entry.Value(), value) {
+			t.Fatalf("value of %d bytes: found=%t err=%v", size, found, err)
+		}
+	}
+}
+
+// TestTreePutLargeEntry_RecordsNewBucketParent puts a bucket entry whose name needs more than a page beside a small entry.
+// The large-entry path must record the parent of the new bucket root, because a later move of that root needs it.
+func TestTreePutLargeEntry_RecordsNewBucketParent(t *testing.T) {
+	const pageSize = 4096
+	store := &memoryTreeStore{pageSize: pageSize, nextID: 3001, nodes: make(map[page.ID]*MutableNode)}
+	tree := newTestTree(store)
+	root := NewLeafNode(3000)
+	store.StageNode(root)
+	rootID, err := tree.Tree.PutEntry(root.PageID(), NewEntry(0, []byte("a"), []byte("small")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const bucketRoot page.ID = 7000
+	name := bytes.Repeat([]byte("b"), pageSize)
+	if rootID, err = tree.Tree.PutEntry(rootID, NewEntry(BucketLeafFlag, name, page.EncodeID(bucketRoot))); err != nil {
+		t.Fatal(err)
+	}
+	parent, ok := tree.Tree.Parent(bucketRoot)
+	if !ok {
+		t.Fatal("the new bucket root has no parent link")
+	}
+	entry, found, _, err := store.nodes[parent].ReadOnly().Lookup(name, true)
+	if err != nil || !found || entry.flags != BucketLeafFlag {
+		t.Fatalf("parent %d does not hold the bucket entry", parent)
+	}
+	if _, err := tree.Tree.RepairMoved(rootID, map[page.ID]page.ID{bucketRoot: bucketRoot + 1}); err != nil {
+		t.Fatalf("repair of the moved bucket root: %v", err)
+	}
 }

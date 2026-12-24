@@ -23,7 +23,8 @@ import (
 // newTestMemoryDB returns a memory database handle with meta whose index holds only root.
 func newTestMemoryDB(meta *page.Meta, root *btree.MutableNode) *DB {
 	db := &DB{memory: true}
-	db.index.push(root.PageID(), &pageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: root.PageID(), TxID: 1}, Node: root}})
+	db.index.maxUnreadImages = int(maxImageBufferBytes / meta.PageSize())
+	db.index.push(root.PageID(), &pageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: root.PageID(), TxID: 1}, Payload: copyImageForTest(root)}})
 	db.publishSnapshot(1, meta, nil)
 	return db
 }
@@ -34,7 +35,9 @@ func memoryNode(db *DB, id page.ID) *btree.MutableNode {
 	if version == nil {
 		return nil
 	}
-	return version.Page.Node
+	node := btree.ImageNode(version.Page.Payload).Copy(nil, db.committedMeta().PageSize())
+	node.OwnImage()
+	return node
 }
 
 // activeSnapshotReaders returns the number of read operations that still pin a snapshot.

@@ -1,18 +1,21 @@
 // Package btree implements B+tree nodes and tree operations through a Store.
 //
-// Node provides read-only search and entry access over encoded or decoded storage.
-// MutableNode holds private editable lists. A transaction supplies permission through Store.EditNode and owns surviving image bytes before persistence.
+// Node provides read-only search and entry access over a node image.
+// MutableNode holds a private node image and changes it in place.
+// A transaction supplies permission through Store.EditNode.
 // Entry keeps each leaf key, value, and kind together.
 //
 // NodeReader has one read operation. Storage resolves committed memory, WAL, and main-file data. The transaction overlays its own and earlier batch edits.
 // Tree owns traversal, parent links, splitting, merging, and reference repair.
-// Cursor keeps only a path and position; nodeEntries owns encoded entry bounds.
+// Cursor keeps only a path and position; nodeEntries owns entry bounds.
 //
-// node.go contains read-facing operations; mutable_node.go contains editable node data and local balance operations. Node encoding stays in node_codec.go, leaf_codec.go, and branch_codec.go. Tree operations live in tree.go.
+// node.go contains read-facing operations; mutable_node.go contains editable node data and local balance operations.
+// The node layout stays in node_layout.go, leaf_layout.go, and branch_layout.go.
+// Tree operations live in tree.go.
 // Searches that keep no state (point, batch, and range reads) live in search.go.
 // Ordered cursor movement lives in cursor.go.
 //
-// The body codecs support both decoded nodes and direct reads from encoded bytes.
+// The layout files hold the byte layout: reads from image bytes, and the edit steps of MutableNode.
 // A node uses one header followed by its body in consecutive pages.
 // Tail pages contain raw bytes without headers or page ID lists.
 // The fixed 22-byte header stores type, first page ID, entry count, checksum, and body length.

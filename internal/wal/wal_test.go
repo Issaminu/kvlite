@@ -72,13 +72,10 @@ func TestWALValidationErrors(t *testing.T) {
 	}
 
 	log := New(Config{PageSize: 64})
-	if _, err := log.encodeTransaction([]NodeRecord{{}}, nil, nil, 1, noPatchBase); !errors.Is(err, ErrNodeRecordMissingFinal) {
-		t.Fatalf("node without final state: got %v, want ErrNodeRecordMissingFinal", err)
+	if _, err := log.encodeTransaction([]NodeRecord{{}}, nil, nil, 1, noPatchBase); !errors.Is(err, ErrRecordPayloadTooLarge) {
+		t.Fatalf("node without image: got %v, want ErrRecordPayloadTooLarge", err)
 	}
-	if _, err := log.appendNodeRecord(nil, &NodeRecord{Original: btree.NewLeafNode(1), Final: btree.NewLeafNode(2)}, 1, noPatchBase); !errors.Is(err, ErrNodePageMismatch) {
-		t.Fatalf("changed node page ID: got %v, want ErrNodePageMismatch", err)
-	}
-	if _, err := decodeCommittedNode(log, &CommittedPage{}); !errors.Is(err, ErrRecordPayloadRequired) {
+	if _, err := readCommittedNode(log, &CommittedPage{}); !errors.Is(err, ErrRecordPayloadRequired) {
 		t.Fatalf("page without payload: got %v, want ErrRecordPayloadRequired", err)
 	}
 }
@@ -531,6 +528,60 @@ func TestWALCommit_SyncsHeaderOnlyAfterAnUnsyncedTruncate(t *testing.T) {
 	expectSyncs("first commit after a synced truncate", 1, commit)
 }
 
+// A WAL longer than twice the checkpoint threshold goes back to zero length, so one large transaction does not keep its disk space.
+func TestWALFinishCheckpoint_TruncatesALongFile(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	log := New(Config{File: file, PageSize: 64, CheckpointThresholdBytes: 16})
+	if _, _, _, err := log.Commit(nil, nil, bytes.Repeat([]byte{1}, 64), noPatchBase, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.FinishCheckpoint(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("file length after the checkpoint of a long WAL: %d, want 0", info.Size())
+	}
+}
+
+// A lost truncate can leave records of an earlier generation after the new ones.
+// The checksum seed of a new salt rejects such a record only with a high probability, but its transaction ID is always smaller.
+// So recovery stops at the first record with a smaller transaction ID than the record before it.
+func TestWALReadRecords_StopsAtAnOlderTransaction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal")
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	log := New(Config{File: file, PageSize: 64, CheckpointThresholdBytes: 1 << 20})
+	for _, value := range []string{"tx-1", "tx-2", "tx-3"} {
+		if _, _, _, err := log.Commit(nil, nil, []byte(value), noPatchBase, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Model an old record that passes the checksum of the current salt.
+	older := appendEncodedPayloadRecord(nil, RecordHeader{Type: RecordTypeMeta, TxID: 2}, []byte("tx-2"), log.checksumSeed)
+	older = appendEncodedPayloadRecord(older, RecordHeader{Type: RecordTypeCommit, TxID: 2}, nil, log.checksumSeed)
+	if _, err := file.WriteAt(older, log.appendOffset); err != nil {
+		t.Fatal(err)
+	}
+	records, err := New(Config{File: file, PageSize: 64}).ReadRecords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last := records[len(records)-1].Header.TxID; last != 3 {
+		t.Fatalf("last recovered transaction %d, want 3", last)
+	}
+}
+
 // Open truncates the WAL of every writable handle.
 // A WAL that was empty at open needs no system call, but a WAL with any bytes, even a torn header, does.
 func TestWALTruncate_SkipsOnlyAFileKnownToBeEmpty(t *testing.T) {
@@ -779,8 +830,8 @@ func TestWALEncodeTransaction_ReusesBytePatchBuffers(t *testing.T) {
 
 	log := New(Config{PageSize: 128})
 	pages := testPages{}
-	pages.load(WALRecord{Header: RecordHeader{Type: RecordTypeNode, PageID: base.PageID()}, Payload: btree.EncodeWALNode(base)})
-	nodes := []NodeRecord{{Original: base, Final: target}}
+	pages.load(WALRecord{Header: RecordHeader{Type: RecordTypeNode, PageID: base.PageID()}, Payload: copyImageForTest(base)})
+	nodes := []NodeRecord{{Image: target.Image()}}
 	if _, err := log.encodeTransaction(nodes, nil, nil, log.nextTxid, pages.base); err != nil {
 		t.Fatal(err)
 	}
@@ -812,12 +863,12 @@ func TestWALCommit_EncodesSmallerBytePatchAndPublishesFinalNode(t *testing.T) {
 	}
 	log := New(Config{File: walFile, PageSize: 128, CheckpointThresholdBytes: 1 << 20})
 	pages := testPages{}
-	if _, _, _, err := pages.commit(log, []NodeRecord{{Final: base}}, nil, nil); err != nil {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Image: base.Image()}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	nodes := []NodeRecord{{
-		Original: base,
-		Final:    target,
+
+		Image: target.Image(),
 	}}
 	if _, _, _, err := pages.commit(log, nodes, nil, nil); err != nil {
 		t.Fatal(err)
@@ -830,16 +881,16 @@ func TestWALCommit_EncodesSmallerBytePatchAndPublishesFinalNode(t *testing.T) {
 	if len(decoded) != 4 || decoded[0].Header.Type != RecordTypeNode || decoded[2].Header.Type != RecordTypeBytePatch {
 		t.Fatalf("decoded WAL records: got %+v, want a complete image followed by a byte patch", decoded)
 	}
-	patched, err := ApplyBytePatch(btree.EncodeWALNode(base), decoded[2].Payload, 128)
+	patched, err := ApplyBytePatch(copyImageForTest(base), decoded[2].Payload, 128)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(patched, btree.EncodeWALNode(target)) {
+	if !bytes.Equal(patched, copyImageForTest(target)) {
 		t.Fatal("byte patch did not rebuild the final node")
 	}
 	published, ok := pages.base(target.PageID())
-	if !ok || published.Node != target || published.Payload != nil {
-		t.Fatal("committed overlay did not keep only the final node")
+	if !ok || !bytes.Equal(published.Payload, target.Image()) {
+		t.Fatal("committed overlay did not keep the final image")
 	}
 }
 
@@ -860,12 +911,12 @@ func TestWALCommit_EncodesEntryPatchWhenEntryCountChanges(t *testing.T) {
 	}
 	log := New(Config{File: walFile, PageSize: 128, CheckpointThresholdBytes: 1 << 20})
 	pages := testPages{}
-	if _, _, _, err := pages.commit(log, []NodeRecord{{Final: base}}, nil, nil); err != nil {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Image: base.Image()}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := pages.commit(log, []NodeRecord{{
-		Original: base,
-		Final:    target,
+
+		Image: target.Image(),
 	}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -880,16 +931,16 @@ func TestWALCommit_EncodesEntryPatchWhenEntryCountChanges(t *testing.T) {
 	if got, want := decoded[2].Payload, appendEntryPatchSet(nil, 0, []byte("next"), []byte("value")); !bytes.Equal(got, want) {
 		t.Fatalf("entry patch: got %v, want %v", got, want)
 	}
-	rebuilt := base.Clone()
-	if err := ApplyEntryPatch(rebuilt, decoded[2].Payload); err != nil {
+	rebuilt, err := ApplyEntryPatch(base.Image(), decoded[2].Payload)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(btree.EncodeWALNode(rebuilt), btree.EncodeWALNode(target)) {
+	if !bytes.Equal(rebuilt, target.Image()) {
 		t.Fatal("entry patch did not rebuild the final node")
 	}
 	published, ok := pages.base(target.PageID())
-	if !ok || published.Node != target {
-		t.Fatalf("committed overlay: got %+v, want the final node", published)
+	if !ok || !bytes.Equal(published.Payload, target.Image()) {
+		t.Fatalf("committed overlay: got %+v, want the final image", published)
 	}
 }
 
@@ -902,13 +953,13 @@ func TestWALCommit_EncodesPatchForBranchNode(t *testing.T) {
 
 	base := btree.NewRootNode(2, btree.NewLeafNode(3).PageID(), btree.NewLeafNode(4).PageID(), []byte("middle"))
 	target := base.Clone()
-	target.Children[1] = 5
+	target.SetChild(1, 5)
 	log := New(Config{File: walFile, PageSize: 128, CheckpointThresholdBytes: 1 << 20})
 	pages := testPages{}
-	if _, _, _, err := pages.commit(log, []NodeRecord{{Final: base}}, nil, nil); err != nil {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Image: base.Image()}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := pages.commit(log, []NodeRecord{{Original: base, Final: target}}, nil, nil); err != nil {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Image: target.Image()}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -919,11 +970,11 @@ func TestWALCommit_EncodesPatchForBranchNode(t *testing.T) {
 	if len(decoded) != 4 || decoded[0].Header.Type != RecordTypeNode || decoded[2].Header.Type != RecordTypeBytePatch {
 		t.Fatalf("decoded WAL records: got %+v, want a complete image followed by a byte patch", decoded)
 	}
-	patched, err := ApplyBytePatch(btree.EncodeWALNode(base), decoded[2].Payload, 128)
+	patched, err := ApplyBytePatch(copyImageForTest(base), decoded[2].Payload, 128)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(patched, btree.EncodeWALNode(target)) {
+	if !bytes.Equal(patched, copyImageForTest(target)) {
 		t.Fatal("byte patch did not rebuild the final branch node")
 	}
 }
@@ -960,7 +1011,7 @@ func TestWALEncodeTransaction_ReusesLargeEncodingBuffer(t *testing.T) {
 		if err := node.InsertEntry(btree.NewEntry(0, []byte("key"), make([]byte, 3900))); err != nil {
 			t.Fatal(err)
 		}
-		nodes[index] = NodeRecord{Final: node}
+		nodes[index] = NodeRecord{Image: node.Image()}
 	}
 	log := &WAL{pageSize: pageSize}
 	first, err := log.encodeTransaction(nodes, nil, nil, 1, noPatchBase)
@@ -1097,7 +1148,7 @@ func TestWALCommit_WritesTreeAllocationAndMetadataTogether(t *testing.T) {
 	pages := testPages{}
 	image := bytes.Repeat([]byte{0x5a}, 64)
 	node := btree.NewLeafNode(3)
-	if _, _, _, err := pages.commit(log, []NodeRecord{{Final: node}}, []AllocationRecord{{PageID: 2, Payload: image}}, []byte("metadata")); err != nil {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Image: node.Image()}}, []AllocationRecord{{PageID: 2, Payload: image}}, []byte("metadata")); err != nil {
 		t.Fatal(err)
 	}
 	records, err := log.ReadRecords()
@@ -1167,7 +1218,7 @@ func TestWALCheckpoint_WritesCommittedPagesToMainFile(t *testing.T) {
 		if err := node.InsertEntry(btree.NewEntry(0, []byte("key"), []byte{byte(pageID)})); err != nil {
 			t.Fatal(err)
 		}
-		nodes = append(nodes, NodeRecord{Final: node})
+		nodes = append(nodes, NodeRecord{Image: node.Image()})
 	}
 	if _, _, _, err := pages.commit(log, nodes, nil, nil); err != nil {
 		t.Fatal(err)
@@ -1189,11 +1240,11 @@ func TestWALCheckpoint_WritesCommittedPagesToMainFile(t *testing.T) {
 		if _, err := mainFile.ReadAt(pageContent, int64(pageID)*64); err != nil {
 			t.Fatal(err)
 		}
-		node, err := btree.DecodeNode(pageContent, pageID, 64, nil, true)
+		node, err := copyNodeForTest(pageContent, pageID, 64, true)
 		if err != nil {
-			t.Fatalf("decode checkpoint page %d: %v", pageID, err)
+			t.Fatalf("copy checkpoint page %d: %v", pageID, err)
 		}
-		entry, found, err := node.FindEntryRef([]byte("key"))
+		entry, found, _, err := node.ReadOnly().Lookup([]byte("key"), true)
 		if err != nil || !found || !bytes.Equal(entry.Value(), []byte{byte(pageID)}) {
 			t.Fatalf("checkpoint page %d entry: found=%t value=%v err=%v", pageID, found, entry.Value(), err)
 		}
@@ -1321,7 +1372,7 @@ func TestWALCommit_MultiPageNodeSyncFailureAndRetry(t *testing.T) {
 	if err := final.InsertEntry(btree.NewEntry(0, []byte("key"), make([]byte, 200))); err != nil {
 		t.Fatal(err)
 	}
-	final.SetStoragePageCount(btree.NodePageCount(final, pageSize))
+	final.SetStoragePageCount(nodePageCountForTest(final, pageSize))
 	file, err := os.CreateTemp(t.TempDir(), "wal")
 	if err != nil {
 		t.Fatal(err)
@@ -1329,7 +1380,7 @@ func TestWALCommit_MultiPageNodeSyncFailureAndRetry(t *testing.T) {
 	defer file.Close()
 	log := New(Config{File: file, PageSize: pageSize, SyncOnCommit: true})
 	pages := testPages{}
-	if _, _, _, err := pages.commit(log, []NodeRecord{{Final: original}}, nil, nil); err != nil {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Image: original.Image()}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	before, err := file.Stat()
@@ -1338,7 +1389,7 @@ func TestWALCommit_MultiPageNodeSyncFailureAndRetry(t *testing.T) {
 	}
 	syncErr := errors.New("injected continuation sync failure")
 	log.SetSyncFileForTesting(func() error { return syncErr })
-	changes := []NodeRecord{{Original: original, Final: final}}
+	changes := []NodeRecord{{Image: final.Image()}}
 	if _, _, _, err := pages.commit(log, changes, nil, nil); !errors.Is(err, syncErr) {
 		t.Fatalf("failed commit: %v", err)
 	}
@@ -1346,7 +1397,7 @@ func TestWALCommit_MultiPageNodeSyncFailureAndRetry(t *testing.T) {
 	if err != nil || after.Size() != before.Size() || log.nextTxid != 2 {
 		t.Fatalf("failed append was not rolled back: %v", err)
 	}
-	if record, ok := pages.base(final.PageID()); !ok || record.Node != original || len(pages) != 1 {
+	if record, ok := pages.base(final.PageID()); !ok || !bytes.Equal(record.Payload, original.Image()) || len(pages) != 1 {
 		t.Fatal("failed commit changed the overlay")
 	}
 	log.SetSyncFileForTesting(nil)
@@ -1383,7 +1434,7 @@ func TestCommittedPageToNodeRejectsInvalidNodeImage(t *testing.T) {
 	for _, fault := range []string{"missing", "short", "extra", "checksum", "page-id", "page-type", "body-length"} {
 		t.Run(fault, func(t *testing.T) {
 			log := New(Config{PageSize: pageSize})
-			image := btree.EncodeWALNode(node)
+			image := copyImageForTest(node)
 			want := btree.ErrInvalid
 			switch fault {
 			case "missing":
@@ -1403,8 +1454,8 @@ func TestCommittedPageToNodeRejectsInvalidNodeImage(t *testing.T) {
 				binary.LittleEndian.PutUint32(image[18:22], 0)
 			}
 			record := CommittedPage{Header: RecordHeader{Type: RecordTypeNode, PageID: node.PageID()}, Payload: image}
-			if _, err := decodeCommittedNode(log, &record); !errors.Is(err, want) {
-				t.Fatalf("decode %s: got %v, want %v", fault, err, want)
+			if _, err := readCommittedNode(log, &record); !errors.Is(err, want) {
+				t.Fatalf("read %s: got %v, want %v", fault, err, want)
 			}
 
 			if _, _, _, err := lookupCommittedNode(log, &record, []byte("key"), true); !errors.Is(err, want) {
@@ -1415,7 +1466,7 @@ func TestCommittedPageToNodeRejectsInvalidNodeImage(t *testing.T) {
 }
 
 func setNativeSpan(node *btree.MutableNode, pageSize int64) {
-	node.SetStoragePageCount(btree.NodePageCount(node, pageSize))
+	node.SetStoragePageCount(nodePageCountForTest(node, pageSize))
 }
 
 func nativeLeaf(t *testing.T, id page.ID, size int, pageSize int64) *btree.MutableNode {
@@ -1438,7 +1489,7 @@ func TestNativeSpanOneRecordAndPatchOwnership(t *testing.T) {
 	log := New(Config{File: file, PageSize: pageSize})
 	pages := testPages{}
 	base := nativeLeaf(t, 20, 65536, pageSize)
-	if _, _, _, err := pages.commit(log, []NodeRecord{{Final: base}}, nil, nil); err != nil {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Image: base.Image()}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	target := base.Clone()
@@ -1447,7 +1498,7 @@ func TestNativeSpanOneRecordAndPatchOwnership(t *testing.T) {
 	if err := target.InsertEntry(btree.NewEntry(0, []byte("key"), value)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := pages.commit(log, []NodeRecord{{Original: base, Final: target}}, nil, nil); err != nil {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Image: target.Image()}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	records, err := log.ReadRecords()
@@ -1457,7 +1508,7 @@ func TestNativeSpanOneRecordAndPatchOwnership(t *testing.T) {
 	if len(records) != 4 || records[0].Header.Type != RecordTypeNode || records[2].Header.Type != RecordTypeBytePatch {
 		t.Fatalf("one full image then one patch: %+v", records)
 	}
-	if len(records[0].Payload) != base.EncodedSize() || len(pages) != 1 {
+	if len(records[0].Payload) != base.ImageSize() || len(pages) != 1 {
 		t.Fatal("node was split into page records")
 	}
 	for id := target.PageID() + 1; id < target.PageID()+page.ID(target.StoragePageCount()); id++ {
@@ -1466,7 +1517,7 @@ func TestNativeSpanOneRecordAndPatchOwnership(t *testing.T) {
 		}
 	}
 	image, err := ApplyBytePatch(records[0].Payload, records[2].Payload, MaxNodeImageSize)
-	if err != nil || !bytes.Equal(image, btree.EncodeWALNode(target)) {
+	if err != nil || !bytes.Equal(image, copyImageForTest(target)) {
 		t.Fatalf("logical patch replay: %v", err)
 	}
 	clear(log.encodingBuffer[:cap(log.encodingBuffer)])
@@ -1493,7 +1544,7 @@ func TestNativeSpanRecordBounds(t *testing.T) {
 		t.Fatalf("missing large payload: %v", err)
 	}
 	node := nativeLeaf(t, 20, 65536, pageSize)
-	image := btree.EncodeWALNode(node)
+	image := copyImageForTest(node)
 	encoded, err := EncodeWALRecord(&WALRecord{Header: RecordHeader{Type: RecordTypeNode, PageID: node.PageID(), TxID: 1}, Payload: image}, pageSize, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -1527,7 +1578,7 @@ func TestNativeSpanEntryPatchAndSyncFailure(t *testing.T) {
 	log := New(Config{File: file, PageSize: pageSize, SyncOnCommit: true, SyncOnCheckpoint: true})
 	pages := testPages{}
 	base := nativeLeaf(t, 20, 65536, pageSize)
-	if _, _, _, err := pages.commit(log, []NodeRecord{{Final: base}}, nil, nil); err != nil {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Image: base.Image()}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	target := base.Clone()
@@ -1535,7 +1586,7 @@ func TestNativeSpanEntryPatchAndSyncFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	setNativeSpan(target, pageSize)
-	if _, _, _, err := pages.commit(log, []NodeRecord{{Original: base, Final: target}}, nil, nil); err != nil {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Image: target.Image()}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	records, err := log.ReadRecords()
@@ -1545,14 +1596,11 @@ func TestNativeSpanEntryPatchAndSyncFailure(t *testing.T) {
 	if len(records) != 4 || records[2].Header.Type != RecordTypeEntryPatch {
 		t.Fatalf("entry insertion did not use a logical patch: %+v", records)
 	}
-	decoded, err := btree.DecodeWALNode(records[0].Payload, 20, pageSize, nil)
+	replayed, err := ApplyEntryPatch(records[0].Payload, records[2].Payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ApplyEntryPatch(decoded, records[2].Payload); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(btree.EncodeWALNode(decoded), btree.EncodeWALNode(target)) {
+	if !bytes.Equal(replayed, target.Image()) {
 		t.Fatal("large entry patch replay differs")
 	}
 	failure := errors.New("sync failed")
@@ -1561,14 +1609,14 @@ func TestNativeSpanEntryPatchAndSyncFailure(t *testing.T) {
 	if err := changed.InsertEntry(btree.NewEntry(0, []byte("other"), []byte("bad"))); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := pages.commit(log, []NodeRecord{{Original: target, Final: changed}}, nil, nil); !errors.Is(err, failure) {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Image: changed.Image()}}, nil, nil); !errors.Is(err, failure) {
 		t.Fatalf("failed native commit: %v", err)
 	}
 	current, _ := pages.base(20)
-	if current.Node != target {
+	if !bytes.Equal(current.Payload, target.Image()) {
 		t.Fatal("failed append published its node")
 	}
-	if _, _, _, err := pages.commit(log, []NodeRecord{{Final: changed}}, nil, nil); !errors.Is(err, ErrWriteFailed) {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Image: changed.Image()}}, nil, nil); !errors.Is(err, ErrWriteFailed) {
 		t.Fatal("failed append did not stop later commits")
 	}
 }
@@ -1647,12 +1695,12 @@ func TestWALForceSyncFlushesCleanStateAndStopsOnFailure(t *testing.T) {
 	}
 }
 
-func decodeCommittedNode(log *WAL, record *CommittedPage) (*btree.MutableNode, error) {
+func readCommittedNode(log *WAL, record *CommittedPage) (*btree.MutableNode, error) {
 	node, err := record.ReadNode(log.pageSize)
 	if err != nil {
 		return nil, err
 	}
-	return node.Clone(log.pageSize)
+	return cloneViewForTest(node, log.pageSize)
 }
 
 func lookupCommittedNode(log *WAL, record *CommittedPage, key []byte, includeKey bool) (btree.Entry, bool, page.ID, error) {
@@ -1683,7 +1731,7 @@ func TestReleasePagesDropsCommittedNodes(t *testing.T) {
 			t.Fatal(err)
 		}
 		pages := testPages{}
-		if _, _, _, err := pages.commit(log, []NodeRecord{{Final: node}}, nil, nil); err != nil {
+		if _, _, _, err := pages.commit(log, []NodeRecord{{Image: node.Image()}}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := pages.checkpoint(log, main, false); err != nil {

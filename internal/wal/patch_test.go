@@ -120,26 +120,24 @@ func branchFromState(id page.ID, state map[string]page.ID) *btree.MutableNode {
 
 func mustEntryPatch(t *testing.T, base, target *btree.MutableNode) []byte {
 	t.Helper()
-	patch, smaller := appendEntryPatch(nil, base, target, 1<<30)
+	patch, smaller := appendEntryPatch(nil, base.ReadOnly(), target.ReadOnly(), 0, 0, 1<<30)
 	if !smaller {
 		t.Fatal("entry patch was not created")
 	}
 	return patch
 }
 
-// replayEntryPatches applies every patch, in order, to a decoded copy of start and returns the compact result.
+// replayEntryPatches applies every patch, in order, to the image of start and returns the result.
 func replayEntryPatches(t *testing.T, start *btree.MutableNode, patches [][]byte) []byte {
 	t.Helper()
-	node, err := btree.DecodeWALNode(btree.EncodeWALNode(start), start.PageID(), 1<<20, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	image := start.Image()
 	for _, patch := range patches {
-		if err := ApplyEntryPatch(node, patch); err != nil {
+		var err error
+		if image, err = ApplyEntryPatch(image, patch); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return btree.EncodeWALNode(node)
+	return image
 }
 
 func TestEntryPatch_LeafSetsAndDeletesByKey(t *testing.T) {
@@ -153,7 +151,7 @@ func TestEntryPatch_LeafSetsAndDeletesByKey(t *testing.T) {
 	if !bytes.Equal(patch, want) {
 		t.Fatalf("leaf entry patch: got %v, want %v", patch, want)
 	}
-	if got := replayEntryPatches(t, base, [][]byte{patch}); !bytes.Equal(got, btree.EncodeWALNode(target)) {
+	if got := replayEntryPatches(t, base, [][]byte{patch}); !bytes.Equal(got, copyImageForTest(target)) {
 		t.Fatal("leaf entry patch did not rebuild the final leaf")
 	}
 }
@@ -162,16 +160,16 @@ func TestEntryPatch_BranchSetsAndDeletesSeparators(t *testing.T) {
 	base := branchFromState(2, map[string]page.ID{"d": 10, "h": 11, "m": 12})
 	target := branchFromState(2, map[string]page.ID{"d": 10, "f": 13, "h": 14})
 	patch := mustEntryPatch(t, base, target)
-	if got := replayEntryPatches(t, base, [][]byte{patch}); !bytes.Equal(got, btree.EncodeWALNode(target)) {
+	if got := replayEntryPatches(t, base, [][]byte{patch}); !bytes.Equal(got, copyImageForTest(target)) {
 		t.Fatal("branch entry patch did not rebuild the final branch")
 	}
 
 	changedFirst := base.Clone()
-	changedFirst.Children[0] = 99
-	if _, smaller := appendEntryPatch(nil, base, changedFirst, 1<<30); smaller {
+	changedFirst.SetChild(0, 99)
+	if _, smaller := appendEntryPatch(nil, base.ReadOnly(), changedFirst.ReadOnly(), 0, 0, 1<<30); smaller {
 		t.Fatal("branch entry patch changed the first child")
 	}
-	if _, smaller := appendEntryPatch(nil, base, leafFromState(t, 2, map[string]string{"d": "1"}), 1<<30); smaller {
+	if _, smaller := appendEntryPatch(nil, base.ReadOnly(), leafFromState(t, 2, map[string]string{"d": "1"}).ReadOnly(), 0, 0, 1<<30); smaller {
 		t.Fatal("entry patch changed a branch into a leaf")
 	}
 }
@@ -212,7 +210,7 @@ func TestEntryPatch_RandomChainsRebuildFinalNode(t *testing.T) {
 			for index := 1; index < len(states); index++ {
 				patches = append(patches, mustEntryPatch(t, states[index-1], states[index]))
 			}
-			if got := replayEntryPatches(t, states[0], patches); !bytes.Equal(got, btree.EncodeWALNode(states[len(states)-1])) {
+			if got := replayEntryPatches(t, states[0], patches); !bytes.Equal(got, copyImageForTest(states[len(states)-1])) {
 				t.Fatalf("trial %d: replay did not give the final node", trial)
 			}
 		}
@@ -243,7 +241,7 @@ func TestApplyEntryPatch_RejectsInvalidOperations(t *testing.T) {
 		"missing separator": {branch, appendEntryPatchDelete(nil, []byte("n"))},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := ApplyEntryPatch(test.node.Clone(), test.patch); !errors.Is(err, page.ErrInvalid) {
+			if _, err := ApplyEntryPatch(test.node.Image(), test.patch); !errors.Is(err, page.ErrInvalid) {
 				t.Fatalf("invalid entry patch: got %v, want ErrInvalid", err)
 			}
 		})
@@ -270,10 +268,10 @@ func TestWALCommit_EncodesLeafDeletesAsEntryPatch(t *testing.T) {
 	}
 	log := New(Config{File: file, PageSize: 256, CheckpointThresholdBytes: 1 << 20})
 	pages := testPages{}
-	if _, _, _, err := pages.commit(log, []NodeRecord{{Final: base}}, nil, nil); err != nil {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Image: base.Image()}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := pages.commit(log, []NodeRecord{{Original: base, Final: target}}, nil, nil); err != nil {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Image: target.Image()}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	records, err := log.ReadRecords()
@@ -286,13 +284,14 @@ func TestWALCommit_EncodesLeafDeletesAsEntryPatch(t *testing.T) {
 	if got := records[2].Payload; !bytes.Equal(got, []byte{entryPatchDelete, 1, 0, 'b', entryPatchDelete, 1, 0, 'd'}) {
 		t.Fatalf("deleted keys: got %v, want b and d", got)
 	}
-	if got := replayEntryPatches(t, base, [][]byte{records[2].Payload}); !bytes.Equal(got, btree.EncodeWALNode(target)) {
+	if got := replayEntryPatches(t, base, [][]byte{records[2].Payload}); !bytes.Equal(got, copyImageForTest(target)) {
 		t.Fatal("entry patch did not rebuild the final leaf")
 	}
 }
 
 // TestWALCommit_LargeNodeToSinglePage covers the full WAL write and read path.
-// The original is a decoded large node. Recovery needs only the final image.
+// The original is a large node.
+// Recovery needs only the final image.
 func TestWALCommit_LargeNodeToSinglePage(t *testing.T) {
 	const pageSize int64 = 128
 	path := t.TempDir() + "/wal"
@@ -317,13 +316,13 @@ func TestWALCommit_LargeNodeToSinglePage(t *testing.T) {
 	if err := target.DeleteKey([]byte("b")); err != nil {
 		t.Fatal(err)
 	}
-	if int64(base.EncodedSize()) <= pageSize || int64(target.EncodedSize()) > pageSize {
+	if int64(base.ImageSize()) <= pageSize || int64(target.ImageSize()) > pageSize {
 		t.Fatal("test must shrink a large node to one page")
 	}
 	config := Config{File: file, PageSize: pageSize, SyncOnCommit: true, SyncOnCheckpoint: true, CheckpointThresholdBytes: 1 << 20}
 	log := New(config)
 	pages := testPages{}
-	if _, _, _, err := pages.commit(log, []NodeRecord{{Original: base, Final: target}}, nil, nil); err != nil {
+	if _, _, _, err := pages.commit(log, []NodeRecord{{Image: target.Image()}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := log.Close(); err != nil {
@@ -343,7 +342,7 @@ func TestWALCommit_LargeNodeToSinglePage(t *testing.T) {
 	if len(records) != 2 || records[0].Header.Type != RecordTypeNode || records[1].Header.Type != RecordTypeCommit || records[0].Header.TxID != records[1].Header.TxID {
 		t.Fatalf("WAL records: got %+v, want a complete node and its commit", records)
 	}
-	if !bytes.Equal(records[0].Payload, btree.EncodeWALNode(target)) {
+	if !bytes.Equal(records[0].Payload, copyImageForTest(target)) {
 		t.Fatal("WAL did not store the complete final node")
 	}
 	pages.load(records[0])
@@ -359,12 +358,16 @@ func TestWALCommit_LargeNodeToSinglePage(t *testing.T) {
 	if _, err := mainFile.ReadAt(data, int64(target.PageID())*pageSize); err != nil {
 		t.Fatal(err)
 	}
-	decoded, err := btree.DecodeNode(data, target.PageID(), pageSize, nil, true)
+	copied, err := copyNodeForTest(data, target.PageID(), pageSize, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(btree.EncodeWALNode(decoded), btree.EncodeWALNode(target)) {
+	if !bytes.Equal(copyImageForTest(copied), copyImageForTest(target)) {
 		t.Fatal("checkpoint did not preserve the final node")
+	}
+	// The checkpoint keeps the file, and the synced header of the next generation makes its records invalid.
+	if err := log.SyncTruncate(); err != nil {
+		t.Fatal(err)
 	}
 	if records, err := log.ReadRecords(); err != nil || len(records) != 0 {
 		t.Fatalf("WAL after checkpoint: got %d records, error %v", len(records), err)
@@ -447,7 +450,7 @@ func BenchmarkAppendEntryPatch(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			var smaller bool
-			if patch, smaller = appendEntryPatch(patch[:0], base, target, 1<<30); !smaller || len(patch) == 0 {
+			if patch, smaller = appendEntryPatch(patch[:0], base.ReadOnly(), target.ReadOnly(), 0, 0, 1<<30); !smaller || len(patch) == 0 {
 				b.Fatal("no entry patch")
 			}
 		}
@@ -478,29 +481,6 @@ func BenchmarkAppendEntryPatch(b *testing.B) {
 		}
 		run(b, base, target)
 	})
-}
-
-// BenchmarkAppendLeafBytePatch measures the scan of a leaf with 100 entries in which one value changed, as in a typical update.
-// Most of its time is the loop over unchanged entries.
-func BenchmarkAppendLeafBytePatch(b *testing.B) {
-	base := btree.NewLeafNode(3)
-	for index := range 100 {
-		if err := base.InsertEntry(btree.NewEntry(0, fmt.Appendf(nil, "key-%011d", index), bytes.Repeat([]byte{byte(index)}, 128))); err != nil {
-			b.Fatal(err)
-		}
-	}
-	target := base.Clone()
-	if err := target.InsertEntry(btree.NewEntry(0, fmt.Appendf(nil, "key-%011d", 50), bytes.Repeat([]byte{0xff}, 128))); err != nil {
-		b.Fatal(err)
-	}
-	patch := make([]byte, 0, 4096)
-	b.ReportAllocs()
-	for b.Loop() {
-		patch = patch[:0]
-		if _, compatible := appendLeafBytePatch(&patch, base, target, 4096); !compatible {
-			b.Fatal("leaf layout changed")
-		}
-	}
 }
 
 func BenchmarkAppendChangedBytePatchRanges(b *testing.B) {

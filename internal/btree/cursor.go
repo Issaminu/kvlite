@@ -127,7 +127,7 @@ func (cursor *Cursor) Next() (found bool, err error) {
 // NextEntry moves to the next key, as Next does, and returns the entry, as Entry does.
 // A nil key shows that the cursor has no current entry.
 // A scan calls it for each entry.
-// A step inside one leaf makes the forward check of position here, so the bounds of the entry are not written to the cursor and read again before the result.
+// A step inside one leaf makes the forward check of checkLeafPosition here, so the bounds of the entry are not written to the cursor and read again before the result.
 func (cursor *Cursor) NextEntry() (flags uint32, key, value []byte, err error) {
 	position := &cursor.entries
 	if !position.valid {
@@ -141,15 +141,9 @@ func (cursor *Cursor) NextEntry() (flags uint32, key, value []byte, err error) {
 		flags, key, value = cursor.Entry()
 		return flags, key, value, nil
 	}
-	if cursor.leaf.node != nil {
-		position.index = index
-		entry := &cursor.leaf.node.entries[index]
-		return entry.flags, entry.key, entry.value, nil
-	}
 	image := cursor.leaf.image
 	flags, start, keyEnd, end := leafSpan(image, index)
-	dataStart := uint64(NodeHeaderSize + count*leafEntryDescriptorSize)
-	if !validLeaf(flags, start, keyEnd, end, dataStart, uint64(len(image))) || index+1 == count && end != uint64(len(image)) || start != uint64(position.valueEnd) || bytes.Compare(image[position.keyStart:position.keyEnd], image[start:keyEnd]) >= 0 {
+	if !validLeaf(flags, start, keyEnd, end, uint64(leafDescriptorAt(count)), uint64(len(image))) || index+1 == count && end != uint64(len(image)) || start != uint64(position.valueEnd) || bytes.Compare(image[position.keyStart:position.keyEnd], image[start:keyEnd]) >= 0 {
 		*position = nodeEntries{}
 		return 0, nil, nil, entryError(index)
 	}
@@ -181,40 +175,11 @@ func (cursor *Cursor) position(index int) (bool, error) {
 	if index < 0 || index >= cursor.leafCount {
 		return cursor.moveLeaf(index < 0)
 	}
-	if cursor.leaf.node != nil {
-		cursor.entries.index, cursor.entries.valid = index, true
-		return true, nil
-	}
 	// Adjacent movement reuses the entry bounds that the previous step already checked.
-	forward := cursor.entries.valid && index == cursor.entries.index+1
-	backward := cursor.entries.valid && index == cursor.entries.index-1
-	cursor.entries.valid = false
-	image := cursor.leaf.image
-	flags, start, keyEnd, end := leafSpan(image, index)
-	dataStart := uint64(NodeHeaderSize + cursor.leafCount*leafEntryDescriptorSize)
-	if !validLeaf(flags, start, keyEnd, end, dataStart, uint64(len(image))) {
-		return false, entryError(index)
+	if err := checkLeafPosition(cursor.leaf.image, cursor.leafCount, index, &cursor.entries); err != nil {
+		cursor.entries = nodeEntries{}
+		return false, err
 	}
-	if index == 0 && start != dataStart || index+1 == cursor.leafCount && end != uint64(len(image)) {
-		return false, entryError(index)
-	}
-	if forward {
-		if start != uint64(cursor.entries.valueEnd) || bytes.Compare(image[cursor.entries.keyStart:cursor.entries.keyEnd], image[start:keyEnd]) >= 0 {
-			return false, entryError(index)
-		}
-	} else if backward {
-		if end != uint64(cursor.entries.keyStart) || bytes.Compare(image[start:keyEnd], image[cursor.entries.keyStart:cursor.entries.keyEnd]) >= 0 {
-			return false, entryError(index)
-		}
-	} else if index > 0 {
-		previousFlags, previousStart, previousKeyEnd, previousEnd := leafSpan(image, index-1)
-		if !validLeaf(previousFlags, previousStart, previousKeyEnd, previousEnd, dataStart, uint64(len(image))) || previousEnd != start || bytes.Compare(image[previousStart:previousKeyEnd], image[start:keyEnd]) >= 0 {
-			return false, entryError(index)
-		}
-	}
-	cursor.entries.keyStart, cursor.entries.keyEnd, cursor.entries.valueEnd = uint32(start), uint32(keyEnd), uint32(end)
-	cursor.entries.index, cursor.entries.valid = index, true
-	cursor.entries.flags = flags
 	return true, nil
 }
 
@@ -294,16 +259,11 @@ func (cursor *Cursor) Entry() (flags uint32, key, value []byte) {
 		return 0, nil, nil
 	}
 	// Return the fields directly, because Next calls Entry for every key of a scan.
-	if cursor.leaf.node != nil {
-		entry := &cursor.leaf.node.entries[cursor.entries.index]
-		return entry.flags, entry.key, entry.value
-	}
-	position, image := &cursor.entries, cursor.leaf.image
-	return position.flags, image[position.keyStart:position.keyEnd:position.keyEnd], image[position.keyEnd:position.valueEnd:position.valueEnd]
+	return positionEntry(cursor.leaf.image, &cursor.entries)
 }
 
 // Find searches for an exact key without changing the cursor's iteration position.
-// includeKey permits encoded results to omit the matched key.
+// includeKey permits a leaf image lookup to omit the matched key.
 func (cursor *Cursor) Find(key []byte, includeKey bool) (Entry, bool, error) {
 	if err := validateLookupKey(key); err != nil {
 		return Entry{}, false, err

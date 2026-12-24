@@ -334,13 +334,7 @@ func (bucket *Bucket) Put(key, value []byte) (err error) {
 // The caller must keep entries and their bytes unchanged until it returns.
 // Key, value, bucket-conflict and transaction errors match [Bucket.Put].
 // An error after changes begin stops the transaction: later operations return [ErrTxFailed], and [DB.Update] discards the changes.
-func (bucket *Bucket) PutBatch(entries []KeyValue) error {
-	return bucket.putBatch(entries, false)
-}
-
-// putBatch shares ordering and insertion between callback-owned and managed batches.
-// Only a managed call can borrow large values because it commits before caller code resumes.
-func (bucket *Bucket) putBatch(entries []KeyValue, managed bool) (err error) {
+func (bucket *Bucket) PutBatch(entries []KeyValue) (err error) {
 	if err := bucket.tx.writableError(); err != nil {
 		return err
 	}
@@ -384,11 +378,7 @@ func (bucket *Bucket) putBatch(entries []KeyValue, managed bool) (err error) {
 		if index+1 < len(entries) && bytes.Equal(pair.Key, at(index+1).Key) {
 			continue
 		}
-		entry := btree.NewEntry(0, pair.Key, pair.Value)
-		if managed && !bucket.tx.db.memory && int64(len(pair.Value)) > bucket.tx.meta.PageSize() {
-			entry = btree.NewEntryBorrowingValue(pair.Key, pair.Value)
-		}
-		if err := bucket.putBucketEntry(entry); err != nil {
+		if err := bucket.putBucketEntry(btree.NewEntry(0, pair.Key, pair.Value)); err != nil {
 			return err
 		}
 	}

@@ -1,7 +1,6 @@
 package kvlite
 
 import (
-	"maps"
 	"runtime"
 	"sync"
 
@@ -48,7 +47,7 @@ type writeResult struct {
 // writeBatchState is the last state produced by successful callbacks in one batch. It stays private until the WAL commit succeeds.
 type writeBatchState struct {
 	meta       *page.Meta
-	dirty      map[page.ID]dirtyNode
+	dirty      map[page.ID]*btree.MutableNode
 	allocation *allocationChanges
 	metaDirty  bool
 	tree       btree.Tree
@@ -173,6 +172,7 @@ func (db *DB) runWriteBatch(requests []*writeRequest, allowYield bool) bool {
 			db.spareParents = nil
 		}
 		result := executeWriteCallback(request.transaction, tx)
+		tx.releaseSpentImages()
 		if result.err != nil || result.panicked || result.goexited {
 			// A failed callback discards its own changes. Its error can still depend on pending changes from earlier callbacks.
 			result.dependsOnCommit = hasPendingWrites
@@ -193,7 +193,7 @@ func (db *DB) runWriteBatch(requests []*writeRequest, allowYield bool) bool {
 					// The first callback that changes state gives its dirty map to the batch, so the batch copies nothing.
 					state.dirty, tx.store.dirty = tx.store.dirty, nil
 				} else {
-					maps.Copy(state.dirty, tx.store.dirty)
+					db.mergeCallbackNodes(state.dirty, tx.store.dirty)
 					tx.keepSpareDirty()
 				}
 				hasPendingWrites = true
@@ -238,6 +238,23 @@ func (db *DB) runWriteBatch(requests []*writeRequest, allowYield bool) bool {
 		request.result <- result
 	}
 	return needsCheckpoint && commitErr == nil
+}
+
+// mergeCallbackNodes moves the changed nodes of a successful callback into the nodes of its batch.
+// A callback copies a node of an earlier callback before it changes the node, so a failed callback changes nothing in the batch.
+// After the merge, only the copy is in the batch, and the callback returned, so no caller holds bytes of the earlier node.
+// The page buffer of the earlier node then goes back to the pool, and the next callback copies its nodes into pooled buffers.
+// Without this, each callback of a batch gets new storage for each node that it changes.
+func (db *DB) mergeCallbackNodes(batch, callback map[page.ID]*btree.MutableNode) {
+	pageSize := db.index.newestSnapshot().meta.PageSize()
+	for id, node := range callback {
+		if earlier, ok := batch[id]; ok {
+			if buffer := earlier.ReplacedPageBuffer(node, pageSize); buffer != nil {
+				db.returnImageBuffer(buffer)
+			}
+		}
+		batch[id] = node
+	}
 }
 
 // executeWriteCallback runs a follower transaction without allowing runtime.Goexit to stop the batch leader.

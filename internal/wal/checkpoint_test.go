@@ -74,7 +74,7 @@ func TestWALCommit_KeepsFullImageUntilCheckpoint(t *testing.T) {
 		if err := target.InsertEntry(btree.NewEntry(0, []byte("key"), []byte(step.value))); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, _, err := pages.commit(log, []NodeRecord{{Original: base, Final: target}}, nil, nil); err != nil {
+		if _, _, _, err := pages.commit(log, []NodeRecord{{Image: target.Image()}}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		records, err := log.ReadRecords()
@@ -112,7 +112,7 @@ func TestWALCheckpoint_ReusesBuffersAfterWriteFailure(t *testing.T) {
 				if err := node.InsertEntry(btree.NewEntry(0, []byte("key"), bytes.Repeat([]byte{0xff}, 4000))); err != nil {
 					t.Fatal(err)
 				}
-				nodes = append(nodes, NodeRecord{Final: node})
+				nodes = append(nodes, NodeRecord{Image: node.Image()})
 			}
 			if _, _, _, err := pages.commit(log, nodes, nil, nil); err != nil {
 				t.Fatal(err)
@@ -125,7 +125,7 @@ func TestWALCheckpoint_ReusesBuffersAfterWriteFailure(t *testing.T) {
 			if err := short.InsertEntry(btree.NewEntry(0, []byte("key"), []byte("x"))); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, _, err := pages.commit(log, []NodeRecord{{Final: short}}, nil, nil); err != nil {
+			if _, _, _, err := pages.commit(log, []NodeRecord{{Image: short.Image()}}, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := main.Close(); err != nil {
@@ -151,11 +151,11 @@ func TestWALCheckpoint_ReusesBuffersAfterWriteFailure(t *testing.T) {
 			if _, err := main.ReadAt(data, 3*pageSize); err != nil {
 				t.Fatal(err)
 			}
-			if !bytes.Equal(data[btree.WALNodeEncodedSize(short):], make([]byte, pageSize-btree.WALNodeEncodedSize(short))) {
+			if !bytes.Equal(data[short.ImageSize():], make([]byte, pageSize-short.ImageSize())) {
 				t.Fatal("reused buffer left old value bytes in page padding")
 			}
-			decoded, err := btree.DecodeNode(data, 3, pageSize, nil, checksums)
-			if err != nil || !bytes.Equal(decoded.EntryAt(0).Value(), []byte("x")) {
+			copied, err := copyNodeForTest(data, 3, pageSize, checksums)
+			if err != nil || !bytes.Equal(copied.EntryAt(0).Value(), []byte("x")) {
 				t.Fatalf("read retried checkpoint: %v", err)
 			}
 			if log.appendOffset != 0 || log.Stats().CheckpointCount != 2 {
@@ -173,7 +173,7 @@ func TestWALCheckpoint_ReusesBuffersAfterWriteFailure(t *testing.T) {
 
 func TestWALCopyPages_BoundsRetainedBuffer(t *testing.T) {
 	log := New(Config{PageSize: 2 * checkpointWriteBatchBytes})
-	pages := []CommittedPage{{Header: RecordHeader{Type: RecordTypeNode, PageID: 3}, Node: btree.NewLeafNode(3)}}
+	pages := []CommittedPage{{Header: RecordHeader{Type: RecordTypeNode, PageID: 3}, Payload: btree.NewLeafNode(3).Image()}}
 	if err := log.CopyPages(&checkpointWriter{}, pages, false); err != nil {
 		t.Fatal(err)
 	}
@@ -189,8 +189,8 @@ func TestWriteCheckpointRecordRuns_SealsDataPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	records := []CommittedPage{{
-		Header: RecordHeader{Type: RecordTypeNode, PageID: node.PageID()},
-		Node:   node,
+		Header:  RecordHeader{Type: RecordTypeNode, PageID: node.PageID()},
+		Payload: node.Image(),
 	}}
 	writer := &checkpointWriter{}
 
@@ -201,12 +201,12 @@ func TestWriteCheckpointRecordRuns_SealsDataPage(t *testing.T) {
 		t.Fatalf("checkpoint writes: got %d, want 1", len(writer.writes))
 	}
 	pageData := writer.writes[0].data
-	if _, err := btree.DecodeNode(pageData, node.PageID(), pageSize, nil, true); err != nil {
-		t.Fatalf("decode checkpoint page: %v", err)
+	if _, err := copyNodeForTest(pageData, node.PageID(), pageSize, true); err != nil {
+		t.Fatalf("copy checkpoint page: %v", err)
 	}
 	pageData[len(pageData)-1] ^= 0xff
-	if _, err := btree.DecodeNode(pageData, node.PageID(), pageSize, nil, true); !errors.Is(err, page.ErrChecksum) {
-		t.Fatalf("decode corrupted checkpoint page: got %v, want ErrChecksum", err)
+	if _, err := copyNodeForTest(pageData, node.PageID(), pageSize, true); !errors.Is(err, page.ErrChecksum) {
+		t.Fatalf("copy corrupted checkpoint page: got %v, want ErrChecksum", err)
 	}
 }
 
@@ -220,7 +220,7 @@ func TestWriteCheckpointRecordRuns_ValidatesAllNodesBeforeWriting(t *testing.T) 
 		}
 		records = append(records, CommittedPage{
 			Header:  RecordHeader{Type: RecordTypeNode, PageID: pageID},
-			Payload: btree.EncodeWALNode(node),
+			Payload: copyImageForTest(node),
 		})
 	}
 	const firstLeafEntryOffsetField = btree.NodeHeaderSize + 4
@@ -245,7 +245,7 @@ func TestWriteCheckpointRecordRuns_CombinesAdjacentPages(t *testing.T) {
 	var records []CommittedPage
 	for _, id := range []page.ID{3, 4, 6, 7} {
 		node := nativeLeaf(t, id, 1, pageSize)
-		records = append(records, CommittedPage{Header: RecordHeader{Type: RecordTypeNode, PageID: id}, Node: node})
+		records = append(records, CommittedPage{Header: RecordHeader{Type: RecordTypeNode, PageID: id}, Payload: node.Image()})
 	}
 	writer := &checkpointWriter{}
 	if err := writeCheckpointRecordRuns(writer, records, pageSize, false, nil); err != nil {
@@ -258,7 +258,7 @@ func TestWriteCheckpointRecordRuns_CombinesAdjacentPages(t *testing.T) {
 		var want []byte
 		for _, record := range records[index*2 : index*2+2] {
 			image := make([]byte, pageSize)
-			copy(image, btree.EncodeWALNode(record.Node))
+			copy(image, record.Payload)
 			want = append(want, image...)
 		}
 		if write.offset != int64(records[index*2].Header.PageID)*pageSize || !bytes.Equal(write.data, want) {
@@ -273,7 +273,7 @@ func TestWriteCheckpointRecordRuns_LimitsContiguousWriteSize(t *testing.T) {
 	for index := range records {
 		records[index].Header.Type = RecordTypeNode
 		records[index].Header.PageID = page.ID(index + 3)
-		records[index].Node = btree.NewLeafNode(records[index].Header.PageID)
+		records[index].Payload = btree.NewLeafNode(records[index].Header.PageID).Image()
 	}
 	writer := &checkpointWriter{}
 
@@ -296,11 +296,10 @@ func TestNativeSpanCheckpointAndBackupImages(t *testing.T) {
 	for _, size := range []int{65536, 3<<20 + 37} {
 		for _, checksums := range []bool{false, true} {
 			node := nativeLeaf(t, 20, size, pageSize)
-			for _, encoded := range []bool{false, true} {
-				record := CommittedPage{Header: RecordHeader{Type: RecordTypeNode, PageID: node.PageID()}, Node: node}
-				if encoded {
-					record.Node = nil
-					record.Payload = btree.EncodeWALNode(node)
+			for _, image := range []bool{false, true} {
+				record := CommittedPage{Header: RecordHeader{Type: RecordTypeNode, PageID: node.PageID()}, Payload: node.Image()}
+				if image {
+					record.Payload = bytes.Clone(node.Image())
 				}
 				before := bytes.Clone(record.Payload)
 				file, err := os.CreateTemp(t.TempDir(), "main")
@@ -310,13 +309,13 @@ func TestNativeSpanCheckpointAndBackupImages(t *testing.T) {
 				if err := WriteCommittedPages(file, map[page.ID]CommittedPage{node.PageID(): record}, pageSize, checksums); err != nil {
 					t.Fatal(err)
 				}
-				span := make([]byte, btree.NodePageCount(node, pageSize)*pageSize)
+				span := make([]byte, nodePageCountForTest(node, pageSize)*pageSize)
 				if _, err := file.ReadAt(span, int64(node.PageID())*pageSize); err != nil {
 					t.Fatal(err)
 				}
-				got, err := btree.DecodeNode(span, node.PageID(), pageSize, nil, checksums)
+				got, err := copyNodeForTest(span, node.PageID(), pageSize, checksums)
 				if err != nil || !bytes.Equal(got.EntryAt(0).Value(), node.EntryAt(0).Value()) {
-					t.Fatalf("whole span decode: size=%d checksums=%t encoded=%t err=%v", size, checksums, encoded, err)
+					t.Fatalf("whole span check: size=%d checksums=%t image=%t err=%v", size, checksums, image, err)
 				}
 				if !bytes.Equal(before, record.Payload) {
 					t.Fatal("checkpoint changed a retained compact image")
@@ -341,8 +340,8 @@ func TestNativeSpanCheckpointRejectsOverlapBeforeWrite(t *testing.T) {
 	second := nativeLeaf(t, 21, 128, pageSize)
 	writer := &checkpointWriter{}
 	err := WriteCommittedPages(writer, map[page.ID]CommittedPage{
-		20: {Header: RecordHeader{Type: RecordTypeNode, PageID: 20}, Node: first},
-		21: {Header: RecordHeader{Type: RecordTypeNode, PageID: 21}, Node: second},
+		20: {Header: RecordHeader{Type: RecordTypeNode, PageID: 20}, Payload: first.Image()},
+		21: {Header: RecordHeader{Type: RecordTypeNode, PageID: 21}, Payload: second.Image()},
 	}, pageSize, false)
 	if !errors.Is(err, page.ErrInvalid) || len(writer.writes) != 0 {
 		t.Fatalf("overlap reached storage: %v, writes=%d", err, len(writer.writes))
@@ -352,16 +351,15 @@ func TestNativeSpanCheckpointRejectsOverlapBeforeWrite(t *testing.T) {
 func TestNativeSpanCheckpointRejectsInvalidHeadBeforeWrite(t *testing.T) {
 	for _, id := range []page.ID{page.Meta0ID, page.Meta1ID, ^page.ID(0)} {
 		node := nativeLeaf(t, id, 1, 4096)
-		for _, encoded := range []bool{false, true} {
-			record := CommittedPage{Header: RecordHeader{Type: RecordTypeNode, PageID: id}, Node: node}
-			if encoded {
-				record.Node = nil
-				record.Payload = btree.EncodeWALNode(node)
+		for _, image := range []bool{false, true} {
+			record := CommittedPage{Header: RecordHeader{Type: RecordTypeNode, PageID: id}, Payload: node.Image()}
+			if image {
+				record.Payload = bytes.Clone(node.Image())
 			}
 			writer := &checkpointWriter{}
 			err := WriteCommittedPages(writer, map[page.ID]CommittedPage{id: record}, 4096, false)
 			if !errors.Is(err, page.ErrInvalid) || len(writer.writes) != 0 {
-				t.Fatalf("invalid head %d encoded=%t reached storage: error=%v writes=%d", id, encoded, err, len(writer.writes))
+				t.Fatalf("invalid head %d image=%t reached storage: error=%v writes=%d", id, image, err, len(writer.writes))
 			}
 		}
 	}
@@ -373,11 +371,11 @@ func TestWriteCheckpointRecordRuns_KeepsOrderAndReusesBuffer(t *testing.T) {
 		{Header: RecordHeader{Type: RecordTypeMeta, PageID: 0}, Payload: []byte("meta zero")},
 		{Header: RecordHeader{Type: RecordTypeMeta, PageID: 1}, Payload: []byte("meta one")},
 		{Header: RecordHeader{Type: RecordTypeAllocation, PageID: 2}, Payload: bytes.Repeat([]byte{2}, int(pageSize))},
-		{Header: RecordHeader{Type: RecordTypeNode, PageID: 3}, Node: btree.NewLeafNode(3)},
+		{Header: RecordHeader{Type: RecordTypeNode, PageID: 3}, Payload: btree.NewLeafNode(3).Image()},
 		{Header: RecordHeader{Type: RecordTypeAllocation, PageID: 4}, Payload: bytes.Repeat([]byte{4}, int(pageSize))},
 		{Header: RecordHeader{Type: RecordTypeAllocation, PageID: 5}, Payload: bytes.Repeat([]byte{5}, int(pageSize))},
-		{Header: RecordHeader{Type: RecordTypeNode, PageID: 6}, Node: btree.NewLeafNode(6)},
-		{Header: RecordHeader{Type: RecordTypeNode, PageID: 7}, Node: btree.NewLeafNode(7)},
+		{Header: RecordHeader{Type: RecordTypeNode, PageID: 6}, Payload: btree.NewLeafNode(6).Image()},
+		{Header: RecordHeader{Type: RecordTypeNode, PageID: 7}, Payload: btree.NewLeafNode(7).Image()},
 		{Header: RecordHeader{Type: RecordTypeAllocation, PageID: 8}, Payload: bytes.Repeat([]byte{8}, int(pageSize))},
 	}
 	plain := &checkpointWriter{}
@@ -403,7 +401,7 @@ func TestWriteCheckpointRecordRuns_KeepsOrderAndReusesBuffer(t *testing.T) {
 			got = append(got, write.data...)
 		}
 		if len(writer.writes) != 1 || len(writer.writes[0].data) != len(records)*int(pageSize) || len(plain.writes) != 1 || !bytes.Equal(got, plain.writes[0].data) {
-			t.Fatal("reused buffer changed encoded bytes, order, or adjacent-page coalescing")
+			t.Fatal("reused buffer changed image bytes, order, or adjacent-page coalescing")
 		}
 	}
 }

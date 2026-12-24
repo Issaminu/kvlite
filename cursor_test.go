@@ -1103,8 +1103,8 @@ func TestCursorEncodedReadsDoNotPopulateNodeCaches(t *testing.T) {
 					}
 					if source == "wal" {
 						record, ok := db.index.patchBase(bucket.rootPageID)
-						if !ok || record.Node != nil || len(record.Payload) == 0 {
-							t.Fatal("fixture did not recover an encoded WAL bucket root")
+						if !ok || len(record.Payload) == 0 {
+							t.Fatal("fixture did not recover a WAL bucket root image")
 						}
 					}
 					cursor, err := bucket.Cursor()
