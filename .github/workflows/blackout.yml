@@ -10,21 +10,23 @@ permissions:
 
 jobs:
   blackout:
-    name: Blackout simulation (${{ matrix.goarch }})
+    name: Blackout simulation (${{ matrix.goarch }}, ${{ matrix.suite }})
     runs-on: ubuntu-24.04
     # Both architectures run the same seeds, so a failure on one architecture only points to code that depends on the word size.
     # The amd64 runner runs 386 programs natively. The race detector does not support 386.
     # Limit parallel subtests on 386 so concurrent large-value seeds stay well inside the 4 GiB 32-bit address space.
+    # The race detector makes the fixed seeds slow, so amd64 runs them in three jobs at the same time.
+    # The "other tests" job skips only the tests that the other two jobs run, so a new test always runs.
     strategy:
       fail-fast: false
       matrix:
         include:
-          - goarch: amd64
-            race: -race
-            parallel: ''
-          - goarch: '386'
-            race: ''
-            parallel: '-parallel=2'
+          - { goarch: amd64, suite: commit seeds }
+          - { goarch: amd64, suite: coverage, flags: "-race -run '^TestBlackoutCoverage$'", packages: . }
+          - { goarch: amd64, suite: fixed seeds, flags: "-race -run '^TestBlackout$'", packages: . }
+          - { goarch: amd64, suite: other tests, flags: "-race -run '^Test(Blackout|SimulatedDisk_)' -skip '^(TestBlackout|TestBlackoutCoverage)$'", packages: . ./internal/engine }
+          - { goarch: '386', suite: commit seeds, parallel: '-parallel=2' }
+          - { goarch: '386', suite: fixed seeds and other tests, parallel: '-parallel=2', flags: "-run '^Test(Blackout|SimulatedDisk_)'", packages: . ./internal/engine }
     # A plain go test runs no Blackout tests. BLACKOUT=1 runs them.
     env:
       BLACKOUT: "1"
@@ -39,11 +41,13 @@ jobs:
       # A failure report prints its seed and a replay command.
       # This step runs without the race detector: a seed runs one goroutine at a time, so -race finds almost nothing and makes the seeds about 9 times slower.
       - name: Run 200 Blackout seeds for this commit
+        if: matrix.suite == 'commit seeds'
         run: |
           start=$((16#${GITHUB_SHA:0:15}))
           echo "Blackout seeds $start to $((start + 199)) of commit $GITHUB_SHA"
           go test ${{ matrix.parallel }} -timeout=20m -run 'TestBlackout$' -blackout.start="$start" -blackout.seeds=200 .
 
       # TestBlackoutStress runs its clients in parallel, so the race detector checks real concurrent work here.
-      - name: Run the fixed Blackout seeds and the other Blackout tests of KVLite
-        run: go test ${{ matrix.race }} ${{ matrix.parallel }} -timeout=20m -run '^Test(Blackout|SimulatedDisk_)' . ./internal/engine
+      - name: Run the ${{ matrix.suite }} of KVLite
+        if: matrix.suite != 'commit seeds'
+        run: go test ${{ matrix.parallel }} -timeout=20m ${{ matrix.flags }} ${{ matrix.packages }}
