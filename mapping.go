@@ -38,6 +38,9 @@ const (
 	// mappedWALGrowthSize limits file-growth calls during a WAL generation.
 	// It covers the default checkpoint threshold on a host with 16 KiB OS pages.
 	mappedWALGrowthSize int64 = 16 << 20
+	// mappedWALPopulateSize is the part of the WAL mapping that one populate call prepares ahead of the append offset.
+	// A copy into a mapped page that the process did not touch yet stops for a page fault, which costs more than the copy of one record.
+	mappedWALPopulateSize int64 = 1 << 20
 )
 
 // mapWALWrites selects mapped byte writes for a writable native file.
@@ -66,6 +69,7 @@ type mappedWALFile struct {
 	backing       []byte
 	fileSize      int64 // Last known file length. A negative value requires a new Stat call.
 	mappingFailed bool  // A failed mapping keeps later writes on ordinary file I/O.
+	populatedEnd  int64 // populatedEnd is the end of the mapped range that a populate call already prepared.
 }
 
 func (file *mappedWALFile) WriteAt(data []byte, offset int64) (int, error) {
@@ -118,6 +122,16 @@ func (file *mappedWALFile) WriteAt(data []byte, offset int64) (int, error) {
 		}
 		file.backing = backing
 	}
+	if end > file.populatedEnd {
+		// Prepare the next part of the mapping in one call, so the next records do not fault page by page.
+		// The range starts at the page of the append offset: the pages before it hold records that are already written.
+		// The advice needs a page-aligned start, and the prepared range can end inside a page when the file length is not page aligned, as after recovery.
+		pageSize := int64(os.Getpagesize())
+		start := max(file.populatedEnd, offset) / pageSize * pageSize
+		limit := min(file.fileSize, (end/mappedWALPopulateSize+1)*mappedWALPopulateSize)
+		systemPopulateWrites(file.backing[start:limit])
+		file.populatedEnd = limit
+	}
 	return copy(file.backing[offset:end], data), nil
 }
 
@@ -132,6 +146,8 @@ func (file *mappedWALFile) writeAt(data []byte, offset int64) (int, error) {
 }
 
 func (file *mappedWALFile) unmap() error {
+	// A new mapping or a truncated file has no prepared pages.
+	file.populatedEnd = 0
 	if len(file.backing) == 0 {
 		return nil
 	}

@@ -664,3 +664,50 @@ func TestMVCC_StaleMappingReadsFileAfterCheckpointWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMappedWALPreparesTheRangeAheadOfAppends(t *testing.T) {
+	if !systemMappingAllowsWrites {
+		t.Skip("writable shared mappings are unavailable")
+	}
+	raw, err := os.Create(filepath.Join(t.TempDir(), "wal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := mapWALWrites(raw).(*mappedWALFile)
+	defer file.Close()
+	record := bytes.Repeat([]byte{7}, 4096)
+	// The test starts after a WAL file header, because a write at offset 0 does not use the mapping.
+	const headerSize = 20
+	offset := int64(headerSize)
+	// Appends cross two populate boundaries; each crossing prepares the next part, and the bytes stay correct.
+	for offset < 2*mappedWALPopulateSize+4096 {
+		if _, err := file.WriteAt(record, offset); err != nil {
+			t.Fatal(err)
+		}
+		end := offset + int64(len(record))
+		if file.populatedEnd < end || file.populatedEnd > end+mappedWALPopulateSize {
+			t.Fatalf("after an append that ends at %d, the prepared range ends at %d", end, file.populatedEnd)
+		}
+		if file.populatedEnd%mappedWALPopulateSize != 0 && file.populatedEnd != file.fileSize {
+			t.Fatalf("prepared range end %d is not aligned", file.populatedEnd)
+		}
+		offset = end
+	}
+	got := make([]byte, len(record))
+	if _, err := file.ReadAt(got, offset-int64(len(record))); err != nil || !bytes.Equal(got, record) {
+		t.Fatalf("last record: %v", err)
+	}
+	// A truncate drops the pages, so the next append prepares the range again.
+	if err := file.Truncate(0); err != nil {
+		t.Fatal(err)
+	}
+	if file.populatedEnd != 0 {
+		t.Fatalf("prepared range end after truncate: %d", file.populatedEnd)
+	}
+	if _, err := file.WriteAt(record, headerSize); err != nil {
+		t.Fatal(err)
+	}
+	if file.populatedEnd != mappedWALPopulateSize {
+		t.Fatalf("prepared range end after the first append of a new generation: %d", file.populatedEnd)
+	}
+}
