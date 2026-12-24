@@ -348,15 +348,29 @@ func (bucket *Bucket) putBatch(entries []KeyValue, managed bool) (err error) {
 			return ErrValueTooLarge
 		}
 	}
-	ordered := entries
-	compare := func(a, b KeyValue) int { return bytes.Compare(a.Key, b.Key) }
-	if !slices.IsSortedFunc(entries, compare) {
-		ordered = slices.Clone(entries)
-		// Stable ordering leaves the last caller-supplied value last for each key.
-		slices.SortStableFunc(ordered, compare)
+	var order []int32
+	if !slices.IsSortedFunc(entries, func(a, b KeyValue) int { return bytes.Compare(a.Key, b.Key) }) {
+		order = make([]int32, len(entries))
+		for index := range order {
+			order[index] = int32(index)
+		}
+		// The input position orders equal keys, so the last caller-supplied value stays last for each key.
+		slices.SortFunc(order, func(a, b int32) int {
+			if c := bytes.Compare(entries[a].Key, entries[b].Key); c != 0 {
+				return c
+			}
+			return int(a - b)
+		})
 	}
-	for index, pair := range ordered {
-		if index+1 < len(ordered) && bytes.Equal(pair.Key, ordered[index+1].Key) {
+	at := func(index int) KeyValue {
+		if order == nil {
+			return entries[index]
+		}
+		return entries[order[index]]
+	}
+	for index := range entries {
+		pair := at(index)
+		if index+1 < len(entries) && bytes.Equal(pair.Key, at(index+1).Key) {
 			continue
 		}
 		entry := btree.NewEntry(0, pair.Key, pair.Value)
