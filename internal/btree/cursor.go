@@ -124,6 +124,39 @@ func (cursor *Cursor) Next() (found bool, err error) {
 	return
 }
 
+// NextEntry moves to the next key, as Next does, and returns the entry, as Entry does.
+// A nil key shows that the cursor has no current entry.
+// A scan calls it for each entry.
+// A step inside one leaf makes the forward check of position here, so the bounds of the entry are not written to the cursor and read again before the result.
+func (cursor *Cursor) NextEntry() (flags uint32, key, value []byte, err error) {
+	position := &cursor.entries
+	if !position.valid {
+		return 0, nil, nil, nil
+	}
+	index, count := position.index+1, cursor.leafCount
+	if index >= count {
+		if found, err := cursor.moveLeaf(false); err != nil || !found {
+			return 0, nil, nil, err
+		}
+		flags, key, value = cursor.Entry()
+		return flags, key, value, nil
+	}
+	if cursor.leaf.node != nil {
+		position.index = index
+		entry := &cursor.leaf.node.entries[index]
+		return entry.flags, entry.key, entry.value, nil
+	}
+	image := cursor.leaf.image
+	flags, start, keyEnd, end := leafSpan(image, index)
+	dataStart := uint64(NodeHeaderSize + count*leafEntryDescriptorSize)
+	if !validLeaf(flags, start, keyEnd, end, dataStart, uint64(len(image))) || index+1 == count && end != uint64(len(image)) || start != uint64(position.valueEnd) || bytes.Compare(image[position.keyStart:position.keyEnd], image[start:keyEnd]) >= 0 {
+		*position = nodeEntries{}
+		return 0, nil, nil, entryError(index)
+	}
+	*position = nodeEntries{index: index, valid: true, flags: flags, keyStart: uint32(start), keyEnd: uint32(keyEnd), valueEnd: uint32(end)}
+	return flags, image[start:keyEnd:keyEnd], image[keyEnd:end:end], nil
+}
+
 // Prev moves to the previous key using the saved branch path at leaf boundaries.
 // It returns found false when unpositioned or exhausted, or an error if a page cannot be read or validated.
 func (cursor *Cursor) Prev() (found bool, err error) {

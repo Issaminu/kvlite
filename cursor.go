@@ -62,7 +62,12 @@ func (cursor *Cursor) Next() ([]byte, []byte, error) {
 	if err := cursor.checkValid(); err != nil {
 		return nil, nil, err
 	}
-	return cursor.result(cursor.treeCursor.Next())
+	flags, key, value, err := cursor.treeCursor.NextEntry()
+	if err != nil || key == nil {
+		return nil, nil, err
+	}
+	key, value = entryResult(flags, key, value)
+	return key, value, nil
 }
 
 // Prev moves to the previous entry in key order. It returns a nil key and value when the cursor has no current entry or is at the start of the bucket.
@@ -93,14 +98,20 @@ func (cursor *Cursor) result(found bool, err error) ([]byte, []byte, error) {
 	if err != nil || !found {
 		return nil, nil, err
 	}
-	flags, key, value := cursor.treeCursor.Entry()
+	key, value := entryResult(cursor.treeCursor.Entry())
+	return key, value, nil
+}
+
+// entryResult returns the key and value of a tree entry as the cursor methods return them.
+// A nested bucket has a nil value, and a stored empty value has a non-nil value.
+func entryResult(flags uint32, key, value []byte) ([]byte, []byte) {
 	if flags&btree.BucketLeafFlag != 0 {
-		return key, nil, nil
+		return key, nil
 	}
 	if value == nil {
 		value = []byte{}
 	}
-	return key, value, nil
+	return key, value
 }
 
 // ScanPrefix reads matching entries without changing the bucket.
