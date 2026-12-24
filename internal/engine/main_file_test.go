@@ -13,6 +13,7 @@ import (
 )
 
 func TestCheckpoint_ReturnsFreeTailPagesToOS(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name string
 		mode Sync
@@ -112,6 +113,7 @@ func TestCheckpoint_ReturnsFreeTailPagesToOS(t *testing.T) {
 }
 
 func TestOpen_MapsTheCompleteMainFile(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
 	if err != nil {
@@ -146,6 +148,7 @@ func TestOpen_MapsTheCompleteMainFile(t *testing.T) {
 }
 
 func TestCheckpoint_ReplacesTheMappingAfterTheMainFileGrows(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{
 		Synchronous:              SyncNone,
@@ -188,6 +191,7 @@ func TestCheckpoint_ReplacesTheMappingAfterTheMainFileGrows(t *testing.T) {
 }
 
 func TestClose_UnmapsTheMainFile(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{
 		Synchronous:              SyncNone,
@@ -209,6 +213,7 @@ func TestClose_UnmapsTheMainFile(t *testing.T) {
 }
 
 func TestCheckpoint_PreservesChangedAndUnchangedMappedEntries(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{
 		Synchronous:              SyncNone,
@@ -259,6 +264,7 @@ func TestCheckpoint_PreservesChangedAndUnchangedMappedEntries(t *testing.T) {
 // TestMVCC_FileShrinkWaitsForOlderMapping keeps a reader on a mapping that covers free tail pages.
 // The checkpoint must not truncate the main file under that mapping. The truncate runs after the reader ends.
 func TestMVCC_FileShrinkWaitsForOlderMapping(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "database")
 	db, err := Open(path, 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 30})
 	if err != nil {
@@ -333,6 +339,7 @@ func TestMVCC_FileShrinkWaitsForOlderMapping(t *testing.T) {
 // A checkpoint then copies the newest value into the main file and removes it from the index.
 // The read transaction must then read the page from the file, not from its old mapping.
 func TestMVCC_StaleMappingReadsFileAfterCheckpointWrite(t *testing.T) {
+	t.Parallel()
 	fsys := newDiskFS(1, disk.Config{StaleMappings: true})
 	db, err := open(simulatedPath, 0600, &Options{Synchronous: SyncNormal, CheckpointThresholdBytes: 1 << 30}, fsys)
 	if err != nil {
