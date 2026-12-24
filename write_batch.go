@@ -157,32 +157,45 @@ func (db *DB) runWriteBatch(requests []*writeRequest, allowYield bool) bool {
 		}
 		return false
 	}
-	state := writeBatchState{
-		meta:  db.index.newestSnapshot().meta,
-		dirty: make(map[page.ID]dirtyNode),
-	}
-	results := make([]writeResult, 0, len(requests))
+	state := writeBatchState{meta: db.index.newestSnapshot().meta}
+	// A single caller makes batches of one request, so the first result needs no heap storage.
+	var firstResult [1]writeResult
+	results := firstResult[:0]
 	hasPendingWrites := false
 
 	for index := 0; index < len(requests); index++ {
 		request := requests[index]
 		// Create the Tx only after earlier requests finish so it starts from their successful state. Keeping it separate also lets a failed callback discard only its own changes.
 		tx := newWriteTx(db, state)
+		if !hasPendingWrites {
+			// No earlier callback changed state, so the batch tree has no parent links yet.
+			tx.tree.UseParentStorage(db.spareParents)
+			db.spareParents = nil
+		}
 		result := executeWriteCallback(request.transaction, tx)
 		if result.err != nil || result.panicked || result.goexited {
 			// A failed callback discards its own changes. Its error can still depend on pending changes from earlier callbacks.
 			result.dependsOnCommit = hasPendingWrites
 			results = append(results, result)
+			tx.keepSpareMaps()
 		} else {
 			transactionChangedState := len(tx.store.dirty) > 0 || tx.metaDirty || (tx.allocationOwned && tx.allocation.changed())
 			result.dependsOnCommit = hasPendingWrites || transactionChangedState
 			results = append(results, result)
-			if transactionChangedState {
+			if !transactionChangedState {
+				tx.keepSpareMaps()
+			} else {
 				state.tree = tx.tree
 				state.meta = tx.meta
 				state.allocation = tx.allocation
 				state.metaDirty = state.metaDirty || tx.metaDirty
-				maps.Copy(state.dirty, tx.store.dirty)
+				if state.dirty == nil {
+					// The first callback that changes state gives its dirty map to the batch, so the batch copies nothing.
+					state.dirty, tx.store.dirty = tx.store.dirty, nil
+				} else {
+					maps.Copy(state.dirty, tx.store.dirty)
+					tx.keepSpareDirty()
+				}
 				hasPendingWrites = true
 			}
 		}
@@ -206,7 +219,14 @@ func (db *DB) runWriteBatch(requests []*writeRequest, allowYield bool) bool {
 	needsCheckpoint := false
 	if hasPendingWrites {
 		// Callbacks have finished, so commit owns preparation and publication of their combined state.
-		needsCheckpoint, commitErr = newCommitTx(db, state).commit()
+		commitTx := newCommitTx(db, state)
+		needsCheckpoint, commitErr = commitTx.commit()
+		// The commit no longer reads the batch maps, so the next write transaction can use them.
+		commitTx.keepSpareDirty()
+		if parents := state.tree.ReleaseParentStorage(); parents != nil && len(parents) <= maxSpareMapEntries {
+			clear(parents)
+			db.spareParents = parents
+		}
 	}
 
 	for index, request := range requests {

@@ -59,6 +59,26 @@ func (tree *Tree) Fork(store Store) Tree {
 	return Tree{store: store, parents: tree.parents, parentsShared: true, SkipIdenticalPuts: tree.SkipIdenticalPuts, readOnly: !store.Writable()}
 }
 
+// UseParentStorage gives a tree without parent links reusable map storage for future links.
+// The caller must not use storage again until [Tree.ReleaseParentStorage] returns it.
+func (tree *Tree) UseParentStorage(storage map[page.ID]page.ID) {
+	if tree.parents == nil && storage != nil {
+		tree.parents = storage
+		tree.parentsShared = false
+	}
+}
+
+// ReleaseParentStorage detaches and returns unshared parent-link storage so the caller can clear and reuse it.
+// It returns nil when the tree has no storage or shares it with another tree.
+func (tree *Tree) ReleaseParentStorage() map[page.ID]page.ID {
+	if tree.parents == nil || tree.parentsShared {
+		return nil
+	}
+	parents := tree.parents
+	tree.parents = nil
+	return parents
+}
+
 func (tree *Tree) setParent(child page.ID, parent page.ID) {
 	if tree.readOnly {
 		return

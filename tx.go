@@ -40,13 +40,45 @@ func newReadTx(db *DB, s *snapshot) *Tx {
 	return tx
 }
 
+// maxSpareMapEntries is the largest map kept for the next write transaction.
+// The time to clear a map depends on its largest size, so a larger map goes to the garbage collector.
+const maxSpareMapEntries = 8
+
+// maxRetainedWALNodes is the largest WAL record list, about 256 KiB, that a commit leaves for the next commit.
+const maxRetainedWALNodes = 1 << 14
+
 // newWriteTx starts one private write transaction from the committed state or earlier callbacks in the same write batch.
 func newWriteTx(db *DB, state writeBatchState) *Tx {
+	dirty := db.spareDirty
+	if dirty != nil {
+		db.spareDirty = nil
+	} else {
+		dirty = make(map[page.ID]dirtyNode)
+	}
 	tx := &Tx{db: db, meta: state.meta, allocation: state.allocation}
-	tx.store = txTreeStore{tx: tx, committed: db.nodeReader(), baseDirty: state.dirty, dirty: make(map[page.ID]dirtyNode)}
+	tx.store = txTreeStore{tx: tx, committed: db.nodeReader(), baseDirty: state.dirty, dirty: dirty}
 	tx.tree = state.tree.Fork(&tx.store)
 	tx.tree.SkipIdenticalPuts = db.memory || (db.options != nil && db.options.Synchronous != SyncFull)
 	return tx
+}
+
+// keepSpareMaps empties the small maps of a finished write and keeps them for the next write transaction, so that it makes no new map.
+func (tx *Tx) keepSpareMaps() {
+	tx.keepSpareDirty()
+	if parents := tx.tree.ReleaseParentStorage(); parents != nil && len(parents) <= maxSpareMapEntries {
+		clear(parents)
+		tx.db.spareParents = parents
+	}
+}
+
+// keepSpareDirty empties the small dirty map of a finished write and keeps it for the next write transaction.
+// A batch callback that changed state uses it when the batch already holds its changes, because the batch tree still uses the parent links of the callback.
+func (tx *Tx) keepSpareDirty() {
+	if dirty := tx.store.dirty; dirty != nil && len(dirty) <= maxSpareMapEntries {
+		clear(dirty)
+		tx.db.spareDirty = dirty
+	}
+	tx.store.dirty = nil
 }
 
 // newCommitTx returns the transaction that commits the combined state of a write batch.
@@ -100,7 +132,12 @@ func (db *DB) updateDirect(transaction func(tx *Tx) error) error {
 		return err
 	}
 	tx := newWriteTx(db, writeBatchState{meta: db.index.newestSnapshot().meta})
-	defer func() { tx.closed = true }()
+	tx.tree.UseParentStorage(db.spareParents)
+	db.spareParents = nil
+	defer func() {
+		tx.closed = true
+		tx.keepSpareMaps()
+	}()
 
 	if err := transaction(tx); err != nil {
 		return err
@@ -153,7 +190,14 @@ func (tx *Tx) commit() (bool, error) {
 		}
 	} else {
 		// Step 1 (Disk I/O): write changed pages, allocation records, and metadata to the WAL file.
-		nodes, encodedMeta := makeWALCommitData(tx.store.dirty, tx.meta, tx.metaDirty)
+		nodes, encodedMeta := makeWALCommitData(db.walNodes, tx.store.dirty, tx.meta, tx.metaDirty)
+		// The next commit uses the list storage again, without the nodes of this commit.
+		defer func() {
+			clear(nodes)
+			if cap(nodes) > 0 && cap(nodes) <= maxRetainedWALNodes {
+				db.walNodes = nodes[:0]
+			}
+		}()
 		var allocationPages []wal.AllocationRecord
 		if tx.allocationOwned {
 			allocationPages = tx.allocation.pageRecords()
@@ -225,12 +269,14 @@ func (tx *Tx) writableMeta() *page.Meta {
 // Repeated node changes produce one node record.
 // The order does not depend on map order, so the same changes always write the same WAL bytes.
 // When metadata changed, encodedMeta contains its new image. Otherwise, encodedMeta is nil.
-func makeWALCommitData(dirty map[page.ID]dirtyNode, meta *page.Meta, metaDirty bool) (nodes []wal.NodeRecord, encodedMeta []byte) {
+// nodes is reused storage for the result.
+func makeWALCommitData(nodes []wal.NodeRecord, dirty map[page.ID]dirtyNode, meta *page.Meta, metaDirty bool) ([]wal.NodeRecord, []byte) {
 	if len(dirty) == 0 && !metaDirty {
 		return nil, nil
 	}
 
-	nodes = make([]wal.NodeRecord, 0, len(dirty))
+	var encodedMeta []byte
+	nodes = slices.Grow(nodes[:0], len(dirty))
 	for _, dirtyNode := range dirty {
 		nodes = append(nodes, wal.NodeRecord{Original: dirtyNode.original, Final: dirtyNode.final})
 	}

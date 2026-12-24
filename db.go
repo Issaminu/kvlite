@@ -40,6 +40,11 @@ type DB struct {
 	mainFileSynced bool
 	// directorySynced is true after a sync of the database directory, until a new file name, such as a new WAL.
 	directorySynced bool
+	// walNodes is reusable storage for the WAL records of a commit.
+	walNodes []wal.NodeRecord
+	// spareDirty and spareParents are reusable small maps from finished write transactions.
+	spareDirty   map[page.ID]dirtyNode
+	spareParents map[page.ID]page.ID
 
 	operationMu      sync.RWMutex
 	lifecycleMu      sync.RWMutex

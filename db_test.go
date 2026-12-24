@@ -342,7 +342,7 @@ func TestMakeWALCommitData_DoesNotCalculateDatabasePageChecksum(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	nodes, encodedMeta := makeWALCommitData(map[page.ID]dirtyNode{node.PageID(): {final: node}}, meta, false)
+	nodes, encodedMeta := makeWALCommitData(nil, map[page.ID]dirtyNode{node.PageID(): {final: node}}, meta, false)
 	if len(nodes) != 1 || encodedMeta != nil {
 		t.Fatalf("WAL inputs: got %d node records and %d metadata bytes, want 1 and 0", len(nodes), len(encodedMeta))
 	}
@@ -357,7 +357,7 @@ func TestMakeWALCommitData_DoesNotCalculateDatabasePageChecksum(t *testing.T) {
 
 func TestMakeWALCommitData_EncodesChangedMetadata(t *testing.T) {
 	meta := page.NewMeta(4096)
-	nodes, encodedMeta := makeWALCommitData(nil, meta, true)
+	nodes, encodedMeta := makeWALCommitData(nil, nil, meta, true)
 	if len(nodes) != 0 || len(encodedMeta) == 0 {
 		t.Fatalf("WAL inputs: got %d node records and %d metadata bytes, want 0 and encoded metadata", len(nodes), len(encodedMeta))
 	}
@@ -399,7 +399,7 @@ func TestWriteTx_PreservesOriginalNodeAcrossWriteBatchCallbacks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	nodes, encodedMeta := makeWALCommitData(second.store.dirty, second.meta, second.metaDirty)
+	nodes, encodedMeta := makeWALCommitData(nil, second.store.dirty, second.meta, second.metaDirty)
 	if len(nodes) != 1 || encodedMeta != nil {
 		t.Fatalf("WAL inputs: got %d node records and %d metadata bytes, want 1 and 0", len(nodes), len(encodedMeta))
 	}
@@ -3715,7 +3715,7 @@ func BenchmarkMakeWALCommitData(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				nodes, meta := makeWALCommitData(dirty, nil, false)
+				nodes, meta := makeWALCommitData(nil, dirty, nil, false)
 				if len(nodes) != count || meta != nil || nodes[0].Final == nil {
 					b.Fatal("invalid WAL change list")
 				}
@@ -9803,7 +9803,7 @@ func TestDeleteLeafEntries_PreservesWriteBatchImages(t *testing.T) {
 	}
 	last := newWriteTx(db, writeBatchState{meta: meta, dirty: first.store.dirty, allocation: nil, tree: first.tree})
 	final := testDeleteEntries(t, &last.store, middle, 1, nil)
-	nodes, _ := makeWALCommitData(last.store.dirty, meta, false)
+	nodes, _ := makeWALCommitData(nil, last.store.dirty, meta, false)
 	if len(nodes) != 1 || nodes[0].Original != base || nodes[0].Final != final || final.EntryCount() != 2 {
 		t.Fatal("delete did not preserve the original and final WAL images")
 	}
