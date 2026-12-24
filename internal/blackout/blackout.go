@@ -17,40 +17,10 @@
 //   - The disk generator plays the storage hardware: it decides what a crash inside a call and a power failure keep.
 //
 // The same seed, code, platform, and settings give the same run.
-// The package uses KVLite's public API and the internals in [Target], which the test binary supplies.
+// The package talks to the engine under test through the interfaces in [Target].
 package blackout
 
-import (
-	"os"
-	"time"
-
-	"github.com/Issaminu/kvlite"
-	"github.com/Issaminu/kvlite/internal/blackout/disk"
-)
-
-// Target gives the engine the KVLite internals that the public API does not expose.
-// The root package's test binary fills it from export_test.go, so KVLite's API stays unchanged.
-type Target struct {
-	// Open opens the database at path through fsys. A new file uses mode and pageSize.
-	Open func(path string, mode os.FileMode, options *kvlite.Options, fsys *disk.FS, pageSize int) (*kvlite.DB, error)
-	// Checkpoint copies the committed WAL pages into the main file now.
-	Checkpoint func(db *kvlite.DB) error
-	// CheckPages walks every tree page and requires that each reachable page is allocated once and that each allocated page is reachable.
-	// It reads without the node cache, so it does not change what later operations read.
-	CheckPages func(db *kvlite.DB) error
-	// BucketNames returns the names of all top-level buckets in key order, read without the node cache.
-	BucketNames func(db *kvlite.DB) ([]string, error)
-	// CheckpointCount returns the number of checkpoints that this handle completed.
-	CheckpointCount func(db *kvlite.DB) uint64
-	// Abandon drops a handle without Close, as a crashed process does, and stops its write worker.
-	Abandon func(db *kvlite.DB)
-	// Quiesce waits until the write worker finishes its current batch, including the checkpoint after it.
-	Quiesce func(db *kvlite.DB)
-	// Batch runs the callbacks as one SyncFull WAL commit through the batch executor, in order, and returns one result for each callback.
-	Batch func(db *kvlite.DB, callbacks []func(*kvlite.Tx) error) []BatchResult
-	// DataPageChecksums reports whether db checks data-page checksums now.
-	DataPageChecksums func(db *kvlite.DB) bool
-}
+import "time"
 
 // BatchResult is the result of one callback of [Target.Batch].
 type BatchResult struct {

@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"strings"
-
-	"github.com/Issaminu/kvlite"
 )
 
 // contract is one API promise that the contracts operation checks.
@@ -65,7 +63,7 @@ func (runner *runner) existingBucket() (string, bool) {
 }
 
 // viewCheck runs check in a read transaction and accepts only a nil error or an error that a fault explains.
-func (runner *runner) viewCheck(op string, check func(tx *kvlite.Tx) error) {
+func (runner *runner) viewCheck(op string, check func(tx Tx) error) {
 	err := runner.db.View(check)
 	if err != nil && runner.failure == nil && !runner.explained(err) {
 		runner.fail("%s: unexpected error: %v", op, err)
@@ -73,8 +71,9 @@ func (runner *runner) viewCheck(op string, check func(tx *kvlite.Tx) error) {
 }
 
 func (runner *runner) checkWriteInView() {
-	runner.viewCheck("write in View", func(tx *kvlite.Tx) error {
-		if _, err := tx.CreateBucket([]byte("never")); !errors.Is(err, kvlite.ErrTxNotWritable) {
+	errs := runner.target.Errors
+	runner.viewCheck("write in View", func(tx Tx) error {
+		if _, err := tx.CreateBucket([]byte("never")); !errors.Is(err, errs.TxNotWritable) {
 			runner.fail("CreateBucket in View returned %v, want ErrTxNotWritable", err)
 		}
 		path, ok := runner.existingBucket()
@@ -85,19 +84,19 @@ func (runner *runner) checkWriteInView() {
 		if bucket == nil {
 			return err
 		}
-		if err := bucket.Put([]byte("key"), []byte("value")); !errors.Is(err, kvlite.ErrTxNotWritable) {
+		if err := bucket.Put([]byte("key"), []byte("value")); !errors.Is(err, errs.TxNotWritable) {
 			runner.fail("Put in View returned %v, want ErrTxNotWritable", err)
 		}
-		if err := bucket.Delete([]byte("key")); !errors.Is(err, kvlite.ErrTxNotWritable) {
+		if err := bucket.Delete([]byte("key")); !errors.Is(err, errs.TxNotWritable) {
 			runner.fail("Delete in View returned %v, want ErrTxNotWritable", err)
 		}
-		if err := bucket.DeleteBatch([][]byte{[]byte("key")}); !errors.Is(err, kvlite.ErrTxNotWritable) {
+		if err := bucket.DeleteBatch([][]byte{[]byte("key")}); !errors.Is(err, errs.TxNotWritable) {
 			runner.fail("DeleteBatch in View returned %v, want ErrTxNotWritable", err)
 		}
-		if _, err := bucket.CreateBucket([]byte("never")); !errors.Is(err, kvlite.ErrTxNotWritable) {
+		if _, err := bucket.CreateBucket([]byte("never")); !errors.Is(err, errs.TxNotWritable) {
 			runner.fail("Bucket.CreateBucket in View returned %v, want ErrTxNotWritable", err)
 		}
-		if err := tx.DeleteBucket([]byte(strings.SplitN(path, "/", 2)[0])); !errors.Is(err, kvlite.ErrTxNotWritable) {
+		if err := tx.DeleteBucket([]byte(strings.SplitN(path, "/", 2)[0])); !errors.Is(err, errs.TxNotWritable) {
 			runner.fail("DeleteBucket in View returned %v, want ErrTxNotWritable", err)
 		}
 		return nil
@@ -105,9 +104,10 @@ func (runner *runner) checkWriteInView() {
 }
 
 func (runner *runner) checkClosedTx() {
-	var saved *kvlite.Tx
-	var savedBucket *kvlite.Bucket
-	err := runner.db.Update(func(tx *kvlite.Tx) error {
+	errs := runner.target.Errors
+	var saved Tx
+	var savedBucket Bucket
+	err := runner.db.Update(func(tx Tx) error {
 		saved = tx
 		if path, ok := runner.existingBucket(); ok {
 			bucket, err := runner.openBucketPath(tx, path)
@@ -127,25 +127,26 @@ func (runner *runner) checkClosedTx() {
 	if saved.Writable() {
 		runner.fail("Tx.Writable is true after the callback returned")
 	}
-	if _, err := saved.Bucket([]byte(runner.work.bucketNames[0])); !errors.Is(err, kvlite.ErrTxClosed) {
+	if _, err := saved.Bucket([]byte(runner.work.bucketNames[0])); !errors.Is(err, errs.TxClosed) {
 		runner.fail("Tx.Bucket after the callback returned %v, want ErrTxClosed", err)
 	}
 	if savedBucket != nil {
-		if err := savedBucket.Put([]byte("key"), []byte("value")); !errors.Is(err, kvlite.ErrTxClosed) {
+		if err := savedBucket.Put([]byte("key"), []byte("value")); !errors.Is(err, errs.TxClosed) {
 			runner.fail("Bucket.Put after the callback returned %v, want ErrTxClosed", err)
 		}
-		if _, err := savedBucket.Get([]byte("key")); !errors.Is(err, kvlite.ErrTxClosed) {
+		if _, err := savedBucket.Get([]byte("key")); !errors.Is(err, errs.TxClosed) {
 			runner.fail("Bucket.Get after the callback returned %v, want ErrTxClosed", err)
 		}
 	}
 }
 
 func (runner *runner) checkCursorInvalidated() {
+	errs := runner.target.Errors
 	path, ok := runner.existingBucket()
 	if !ok {
 		return
 	}
-	err := runner.db.Update(func(tx *kvlite.Tx) error {
+	err := runner.db.Update(func(tx Tx) error {
 		bucket, err := runner.openBucketPath(tx, path)
 		if bucket == nil {
 			return err
@@ -160,7 +161,7 @@ func (runner *runner) checkCursorInvalidated() {
 		if err := bucket.Put([]byte("blackout-cursor-key"), []byte("value")); err != nil {
 			return runner.checkCallError("Put", err)
 		}
-		if _, _, err := cursor.Next(); !errors.Is(err, kvlite.ErrCursorInvalidated) && !runner.explained(err) {
+		if _, _, err := cursor.Next(); !errors.Is(err, errs.CursorInvalidated) && !runner.explained(err) {
 			runner.fail("Cursor.Next after a Put returned %v, want ErrCursorInvalidated", err)
 		}
 		// Abort, so the Put changes nothing.
@@ -173,22 +174,23 @@ func (runner *runner) checkCursorInvalidated() {
 }
 
 func (runner *runner) checkNilScanCallback() {
+	errs := runner.target.Errors
 	path, ok := runner.existingBucket()
 	if !ok {
 		return
 	}
-	runner.viewCheck("nil scan callback", func(tx *kvlite.Tx) error {
+	runner.viewCheck("nil scan callback", func(tx Tx) error {
 		bucket, err := runner.openBucketPath(tx, path)
 		if bucket == nil {
 			return err
 		}
-		if err := bucket.ScanRange(nil, nil, nil); !errors.Is(err, kvlite.ErrScanCallbackRequired) {
+		if err := bucket.ScanRange(nil, nil, nil); !errors.Is(err, errs.ScanCallbackRequired) {
 			runner.fail("ScanRange with a nil callback returned %v, want ErrScanCallbackRequired", err)
 		}
-		if err := bucket.ScanPrefix(nil, nil); !errors.Is(err, kvlite.ErrScanCallbackRequired) {
+		if err := bucket.ScanPrefix(nil, nil); !errors.Is(err, errs.ScanCallbackRequired) {
 			runner.fail("ScanPrefix with a nil callback returned %v, want ErrScanCallbackRequired", err)
 		}
-		if err := bucket.ScanReverse(nil); !errors.Is(err, kvlite.ErrScanCallbackRequired) {
+		if err := bucket.ScanReverse(nil); !errors.Is(err, errs.ScanCallbackRequired) {
 			runner.fail("ScanReverse with a nil callback returned %v, want ErrScanCallbackRequired", err)
 		}
 		return nil
@@ -200,7 +202,7 @@ func (runner *runner) checkScanCallbackError() {
 	if !ok {
 		return
 	}
-	runner.viewCheck("scan callback error", func(tx *kvlite.Tx) error {
+	runner.viewCheck("scan callback error", func(tx Tx) error {
 		bucket, err := runner.openBucketPath(tx, path)
 		if bucket == nil {
 			return err
@@ -235,15 +237,16 @@ func (runner *runner) checkScanCallbackError() {
 }
 
 func (runner *runner) checkKeyLimits() {
-	if _, err := runner.db.Get(nil, []byte("key")); !errors.Is(err, kvlite.ErrBucketNameRequired) {
+	errs := runner.target.Errors
+	if _, err := runner.db.Get(nil, []byte("key")); !errors.Is(err, errs.BucketNameRequired) {
 		runner.fail("DB.Get with an empty bucket name returned %v, want ErrBucketNameRequired", err)
 	}
 	path, ok := runner.existingBucket()
-	err := runner.db.Update(func(tx *kvlite.Tx) error {
-		if _, err := tx.CreateBucket(nil); !errors.Is(err, kvlite.ErrBucketNameRequired) {
+	err := runner.db.Update(func(tx Tx) error {
+		if _, err := tx.CreateBucket(nil); !errors.Is(err, errs.BucketNameRequired) {
 			runner.fail("CreateBucket with an empty name returned %v, want ErrBucketNameRequired", err)
 		}
-		if _, err := tx.Bucket(nil); !errors.Is(err, kvlite.ErrBucketNameRequired) {
+		if _, err := tx.Bucket(nil); !errors.Is(err, errs.BucketNameRequired) {
 			runner.fail("Tx.Bucket with an empty name returned %v, want ErrBucketNameRequired", err)
 		}
 		if !ok {
@@ -256,25 +259,25 @@ func (runner *runner) checkKeyLimits() {
 			}
 			return errAbort
 		}
-		tooLarge := bytes.Repeat([]byte{'k'}, kvlite.MaxKeySize+1)
+		tooLarge := bytes.Repeat([]byte{'k'}, runner.target.MaxKeySize+1)
 		for _, test := range []struct {
 			name string
 			err  error
 			want error
 		}{
-			{"Put with an empty key", bucket.Put(nil, []byte("value")), kvlite.ErrKeyRequired},
-			{"Delete with an empty key", bucket.Delete(nil), kvlite.ErrKeyRequired},
-			{"Put with a key over MaxKeySize", bucket.Put(tooLarge, []byte("value")), kvlite.ErrKeyTooLarge},
-			{"Delete with a key over MaxKeySize", bucket.Delete(tooLarge), kvlite.ErrKeyTooLarge},
+			{"Put with an empty key", bucket.Put(nil, []byte("value")), errs.KeyRequired},
+			{"Delete with an empty key", bucket.Delete(nil), errs.KeyRequired},
+			{"Put with a key over MaxKeySize", bucket.Put(tooLarge, []byte("value")), errs.KeyTooLarge},
+			{"Delete with a key over MaxKeySize", bucket.Delete(tooLarge), errs.KeyTooLarge},
 		} {
 			if !errors.Is(test.err, test.want) && !runner.explained(test.err) {
 				runner.fail("%s returned %v, want %v", test.name, test.err, test.want)
 			}
 		}
-		if _, err := bucket.Get(nil); !errors.Is(err, kvlite.ErrKeyRequired) && !runner.explained(err) {
+		if _, err := bucket.Get(nil); !errors.Is(err, errs.KeyRequired) && !runner.explained(err) {
 			runner.fail("Get with an empty key returned %v, want ErrKeyRequired", err)
 		}
-		if _, err := bucket.CreateBucket(nil); !errors.Is(err, kvlite.ErrBucketNameRequired) && !runner.explained(err) {
+		if _, err := bucket.CreateBucket(nil); !errors.Is(err, errs.BucketNameRequired) && !runner.explained(err) {
 			runner.fail("Bucket.CreateBucket with an empty name returned %v, want ErrBucketNameRequired", err)
 		}
 		// A returned error does not change the bucket, but abort anyway, so the check changes nothing.
@@ -299,7 +302,7 @@ func (runner *runner) checkPanicInUpdate() {
 	var err error
 	func() {
 		defer func() { recovered = recover() }()
-		err = runner.db.Update(func(tx *kvlite.Tx) error {
+		err = runner.db.Update(func(tx Tx) error {
 			return runner.runCallback(tx, mutations, false, endPanic, &applied)
 		})
 	}()
@@ -323,7 +326,7 @@ func (runner *runner) checkGoexitInUpdate() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		err = runner.db.Update(func(tx *kvlite.Tx) error {
+		err = runner.db.Update(func(tx Tx) error {
 			return runner.runCallback(tx, mutations, false, endGoexit, &applied)
 		})
 		returned = true

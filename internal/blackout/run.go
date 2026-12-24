@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Issaminu/kvlite"
 	"github.com/Issaminu/kvlite/internal/blackout/disk"
 )
 
@@ -28,7 +27,7 @@ type runner struct {
 	work            *workload
 	crash           *crasher
 	fsys            *disk.FS
-	db              *kvlite.DB
+	db              DB
 	model           *stateModel
 	step            int
 	faults          bool          // injected errors are enabled outside the checks
@@ -49,8 +48,8 @@ type runner struct {
 	crashedBackup   *backupRecord // a backup that a crash stopped; if its file exists, it must be complete
 	readOnlyState   dbState       // the state that a read-only recovery showed, which the writable recovery must match
 	readOnlyDrops   int           // disk.Stats.DroppedCaches at the read-only recovery
-	memory          *kvlite.DB    // the memory database of the differential check
-	lastStats       *kvlite.Stats // the last DB.Stats of the current handle
+	memory          DB       // the memory database of the differential check
+	lastStats       *DBStats // the last DB.Stats of the current handle
 	droppedCaches   int           // disk.Stats.DroppedCaches at the last verified open
 	readCorruptions int           // disk.Stats.ReadCorruptions at the start of the current step or open
 	failure         error
@@ -61,6 +60,7 @@ type runner struct {
 }
 
 func newRunner(target Target, seed uint64, config Config, settings Settings) *runner {
+	target = target.normalized()
 	runner := &runner{
 		target:    target,
 		seed:      seed,
@@ -76,7 +76,7 @@ func newRunner(target Target, seed uint64, config Config, settings Settings) *ru
 			runner.trace = append(runner.trace, "  "+event.String())
 		}
 	}
-	runner.work = newWorkload(seed, &runner.config, runner.config.PageSize)
+	runner.work = newWorkload(seed, &runner.config, runner.config.PageSize, target.MaxKeySize)
 	runner.crash = newCrasher(seed, &runner.config)
 	runner.checkRand = disk.NewRand(streamSeed(seed, streamCheck))
 	runner.optionsRand = disk.NewRand(streamSeed(seed, streamOptions))
@@ -141,7 +141,7 @@ func (runner *runner) report() error {
 }
 
 // openDB opens the database of the run on fsys with the options of the current session.
-func (runner *runner) openDB(fsys *disk.FS, readOnly bool) (*kvlite.DB, error) {
+func (runner *runner) openDB(fsys *disk.FS, readOnly bool) (DB, error) {
 	options := runner.options()
 	if readOnly {
 		options = runner.readOnlyOptions()
@@ -249,8 +249,8 @@ func (runner *runner) checkpointStopped() bool {
 	if runner.db == nil {
 		return false
 	}
-	err := runner.db.View(func(*kvlite.Tx) error { return nil })
-	if !errors.Is(err, kvlite.ErrWALWriteFailed) {
+	err := runner.db.View(func(Tx) error { return nil })
+	if !errors.Is(err, runner.target.Errors.WALWriteFailed) {
 		return false
 	}
 	runner.event("a checkpoint stopped the handle: %v", err)
@@ -261,7 +261,7 @@ func (runner *runner) checkpointStopped() bool {
 // The crash generator can crash the process instead.
 func (runner *runner) recoverStopped() {
 	runner.stopped = false
-	if err := runner.db.View(func(*kvlite.Tx) error { return nil }); !errors.Is(err, kvlite.ErrWALWriteFailed) {
+	if err := runner.db.View(func(Tx) error { return nil }); !errors.Is(err, runner.target.Errors.WALWriteFailed) {
 		runner.fail("View after ErrWALWriteFailed returned %v, want ErrWALWriteFailed", err)
 		return
 	}
@@ -274,7 +274,7 @@ func (runner *runner) recoverStopped() {
 	runner.reopen()
 }
 
-// updateFloor moves the durable floor to the latest state when KVLite promises its durability.
+// updateFloor moves the durable floor to the latest state when the engine promises its durability.
 func (runner *runner) updateFloor() {
 	if runner.db == nil {
 		return
@@ -286,10 +286,10 @@ func (runner *runner) updateFloor() {
 		return
 	}
 	switch runner.session.sync {
-	case kvlite.SyncFull:
+	case SyncFull:
 		// Every acknowledged commit is durable.
 		runner.model.setFloor()
-	case kvlite.SyncNormal:
+	case SyncNormal:
 		// A completed checkpoint syncs the WAL and the main file.
 		if count := runner.target.CheckpointCount(runner.db); count > runner.checkpointCount {
 			runner.checkpointCount = count
@@ -303,7 +303,7 @@ func (runner *runner) updateFloor() {
 // It reports false when a crash interrupted Close.
 func (runner *runner) closeDB() bool {
 	// Close of a stopped handle keeps the WAL without a sync, so it does not make the latest state durable.
-	stopped := errors.Is(runner.db.View(func(*kvlite.Tx) error { return nil }), kvlite.ErrWALWriteFailed)
+	stopped := errors.Is(runner.db.View(func(Tx) error { return nil }), runner.target.Errors.WALWriteFailed)
 	for attempt := 0; ; attempt++ {
 		if attempt == closeTries {
 			runner.fsys.SetFaults(false)
@@ -328,7 +328,7 @@ func (runner *runner) closeDB() bool {
 		if crashed, _ := runner.fsys.Crashed(); crashed {
 			return false
 		}
-		if errors.Is(err, kvlite.ErrWALWriteFailed) {
+		if errors.Is(err, runner.target.Errors.WALWriteFailed) {
 			// A failed WAL sync in the checkpoint of Close stops the handle, and the next Close keeps the WAL.
 			stopped = true
 		}
@@ -342,7 +342,7 @@ func (runner *runner) closeDB() bool {
 
 // recoverCrash drops the crashed handle, restarts the simulated process, and checks the recovered state.
 func (runner *runner) recoverCrash() {
-	if runner.session.sync == kvlite.SyncNone {
+	if runner.session.sync == SyncNone {
 		runner.stats.UnsyncedWALCrashes++
 	}
 	_, event := runner.fsys.Crashed()
@@ -428,7 +428,7 @@ func (runner *runner) openAndVerify(afterCrash bool) {
 	runner.verify(afterCrash)
 	if runner.failure == nil {
 		runner.resetMemory()
-		if runner.session.sync == kvlite.SyncNone {
+		if runner.session.sync == SyncNone {
 			checksumMode := 0
 			if runner.target.DataPageChecksums(runner.db) {
 				checksumMode = 1

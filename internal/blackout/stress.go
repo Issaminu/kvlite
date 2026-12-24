@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Issaminu/kvlite"
 	"github.com/Issaminu/kvlite/internal/blackout/disk"
 )
 
@@ -52,6 +51,7 @@ func Stress(target Target, seed uint64, settings StressSettings) error {
 	if settings.Operations <= 0 {
 		settings.Operations = 300
 	}
+	target = target.normalized()
 	rand := disk.NewRand(streamSeed(seed, streamConfig))
 	run := &stressRun{
 		target:    target,
@@ -60,8 +60,8 @@ func Stress(target Target, seed uint64, settings StressSettings) error {
 		started:   make([]atomic.Int64, settings.Clients),
 		completed: make([]atomic.Int64, settings.Clients),
 	}
-	run.options = &kvlite.Options{
-		Synchronous:              [...]kvlite.Sync{kvlite.SyncFull, kvlite.SyncNormal, kvlite.SyncNone}[rand.Weighted([]uint64{3, 1, 1})],
+	run.options = &Options{
+		Synchronous:              [...]Sync{SyncFull, SyncNormal, SyncNone}[rand.Weighted([]uint64{3, 1, 1})],
 		MaxWriteBatchSize:        [...]int{1, 2, 4, 100}[rand.IntN(4)],
 		CheckpointThresholdBytes: [...]uint64{1, 64 << 10, 0}[rand.IntN(3)],
 		DataPageChecksums:        rand.Bool(),
@@ -92,7 +92,7 @@ func Stress(target Target, seed uint64, settings StressSettings) error {
 	if run.err() == nil {
 		run.verifyFinal("after Close")
 	}
-	if run.err() == nil && run.options.Synchronous != kvlite.SyncNone {
+	if run.err() == nil && run.options.Synchronous != SyncNone {
 		// Close synced every completed commit, so a power failure keeps them all.
 		run.fsys.Restart(true)
 		run.verifyFinal("after a power failure")
@@ -106,10 +106,10 @@ type stressRun struct {
 	seed      uint64
 	name      string
 	clients   int
-	options   *kvlite.Options
+	options   *Options
 	pageSize  int
 	fsys      *disk.FS
-	db        *kvlite.DB
+	db        DB
 	started   []atomic.Int64 // commits that each client started
 	completed []atomic.Int64 // commits that returned success
 	mu        sync.Mutex
@@ -154,7 +154,7 @@ func (run *stressRun) setup() error {
 		return fmt.Errorf("Open: %w", err)
 	}
 	run.db = db
-	return db.Update(func(tx *kvlite.Tx) error {
+	return db.Update(func(tx Tx) error {
 		for client := range run.clients {
 			bucket, err := tx.CreateBucket(stressBucket(client))
 			if err != nil {
@@ -234,7 +234,7 @@ func (run *stressRun) client(client, operations int) {
 // write commits the next commit of client: every key of its bucket.
 func (run *stressRun) write(client int) error {
 	commit := run.started[client].Add(1)
-	err := run.db.Update(func(tx *kvlite.Tx) error {
+	err := run.db.Update(func(tx Tx) error {
 		bucket, err := tx.Bucket(stressBucket(client))
 		if err != nil {
 			return err
@@ -255,7 +255,7 @@ func (run *stressRun) write(client int) error {
 // readOwn reads the bucket of client: the only writer of that bucket must see its last commit.
 func (run *stressRun) readOwn(client int) {
 	want := run.completed[client].Load()
-	err := run.db.View(func(tx *kvlite.Tx) error {
+	err := run.db.View(func(tx Tx) error {
 		bucket, err := tx.Bucket(stressBucket(client))
 		if err != nil {
 			return err
@@ -284,7 +284,7 @@ func (run *stressRun) readOwn(client int) {
 func (run *stressRun) readBucket(client, other int, lastSeen []int64) {
 	low := run.completed[other].Load()
 	seen := int64(-1)
-	err := run.db.View(func(tx *kvlite.Tx) error {
+	err := run.db.View(func(tx Tx) error {
 		bucket, err := tx.Bucket(stressBucket(other))
 		if err != nil {
 			return err
@@ -377,13 +377,13 @@ func (run *stressRun) backup(client, operation int) {
 		return
 	}
 	defer run.fsys.Remove(path)
-	backup, err := run.target.Open(path, 0o600, &kvlite.Options{ReadOnly: true, Synchronous: run.options.Synchronous}, run.fsys, run.pageSize)
+	backup, err := run.target.Open(path, 0o600, &Options{ReadOnly: true, Synchronous: run.options.Synchronous}, run.fsys, run.pageSize)
 	if err != nil {
 		run.fail("open the backup: %v", err)
 		return
 	}
 	defer backup.Close()
-	err = backup.View(func(tx *kvlite.Tx) error {
+	err = backup.View(func(tx Tx) error {
 		for other := range run.clients {
 			bucket, err := tx.Bucket(stressBucket(other))
 			if err != nil {
@@ -429,14 +429,14 @@ func (run *stressRun) closeDuringWork() {
 		started.Done()
 		for range 1000 {
 			err := run.write(client)
-			if errors.Is(err, kvlite.ErrDatabaseNotOpen) {
+			if errors.Is(err, run.target.Errors.DatabaseNotOpen) {
 				return
 			}
 			if err != nil {
 				run.fail("client %d: write during Close: %v", client, err)
 				return
 			}
-			if err := run.db.View(func(*kvlite.Tx) error { return nil }); err != nil && !errors.Is(err, kvlite.ErrDatabaseNotOpen) {
+			if err := run.db.View(func(Tx) error { return nil }); err != nil && !errors.Is(err, run.target.Errors.DatabaseNotOpen) {
 				run.fail("client %d: View during Close: %v", client, err)
 				return
 			}
@@ -447,7 +447,7 @@ func (run *stressRun) closeDuringWork() {
 		run.fail("Close during work: %v", err)
 		return
 	}
-	if _, err := run.db.Get(stressBucket(0), stressKey(0)); !errors.Is(err, kvlite.ErrDatabaseNotOpen) {
+	if _, err := run.db.Get(stressBucket(0), stressKey(0)); !errors.Is(err, run.target.Errors.DatabaseNotOpen) {
 		run.fail("DB.Get after Close returned %v, want ErrDatabaseNotOpen", err)
 	}
 }
@@ -460,7 +460,7 @@ func (run *stressRun) verifyFinal(stage string) {
 		return
 	}
 	defer db.Close()
-	err = db.View(func(tx *kvlite.Tx) error {
+	err = db.View(func(tx Tx) error {
 		for client := range run.clients {
 			bucket, err := tx.Bucket(stressBucket(client))
 			if err != nil {

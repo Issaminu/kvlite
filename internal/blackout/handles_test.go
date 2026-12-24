@@ -5,7 +5,6 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/Issaminu/kvlite"
 	"github.com/Issaminu/kvlite/internal/blackout/disk"
 )
 
@@ -14,13 +13,13 @@ import (
 func TestKeepBackupDiscardsTheBackupThatItDoesNotKeep(t *testing.T) {
 	for _, test := range []struct {
 		name     string
-		sync     kvlite.Sync
+		sync     Sync
 		complete bool
 		kept     string
 	}{
-		{"complete", kvlite.SyncFull, true, "/backup-2"},
-		{"failed", kvlite.SyncFull, false, "/backup-1"},
-		{"SyncNone", kvlite.SyncNone, true, "/backup-1"},
+		{"complete", SyncFull, true, "/backup-2"},
+		{"failed", SyncFull, false, "/backup-1"},
+		{"SyncNone", SyncNone, true, "/backup-1"},
 	} {
 		fsys := disk.New(1, disk.Config{})
 		for _, name := range []string{"/backup-1", "/backup-2"} {

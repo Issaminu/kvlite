@@ -6,8 +6,6 @@ import (
 	"io/fs"
 	"path/filepath"
 	"strings"
-
-	"github.com/Issaminu/kvlite"
 )
 
 // backupRecord is one backup file and the state that it must hold.
@@ -53,7 +51,7 @@ func (runner *runner) backup() {
 // It discards the backup that it does not keep, so the simulated storage stays small.
 func (runner *runner) keepBackup(old, record *backupRecord, complete bool) *backupRecord {
 	kept, dropped := record, old
-	if !complete || runner.session.sync == kvlite.SyncNone {
+	if !complete || runner.session.sync == SyncNone {
 		kept, dropped = old, record
 	}
 	if dropped != nil {
@@ -90,9 +88,11 @@ func (runner *runner) checkBackup(record *backupRecord) {
 // checkBackupAfterCrash checks the last complete backup after a crash: it must still exist and be complete.
 // It also removes the temporary files that a crash inside Backup left.
 func (runner *runner) checkBackupAfterCrash() {
-	for _, name := range runner.fsys.Names() {
-		if strings.HasPrefix(filepath.Base(name), ".kvlite-backup-") {
-			runner.fsys.Discard(name)
+	if runner.target.BackupTempPrefix != "" {
+		for _, name := range runner.fsys.Names() {
+			if strings.HasPrefix(filepath.Base(name), runner.target.BackupTempPrefix) {
+				runner.fsys.Discard(name)
+			}
 		}
 	}
 	if record := runner.crashedBackup; record != nil {
@@ -183,12 +183,12 @@ func (runner *runner) checkReadOnly() {
 		name string
 		err  error
 	}{
-		{"Update", runner.db.Update(func(*kvlite.Tx) error { return nil })},
+		{"Update", runner.db.Update(func(Tx) error { return nil })},
 		{"Put", runner.db.Put(bucket, key, []byte("value"))},
 		{"Delete", runner.db.Delete(bucket, key)},
 		{"DeleteBucket", runner.db.DeleteBucket(bucket)},
 	} {
-		if !errors.Is(write.err, kvlite.ErrDatabaseReadOnly) {
+		if !errors.Is(write.err, runner.target.Errors.DatabaseReadOnly) {
 			runner.fail("%s on a read-only handle returned %v, want ErrDatabaseReadOnly", write.name, write.err)
 		}
 	}

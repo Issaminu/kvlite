@@ -1,10 +1,6 @@
 package blackout
 
-import (
-	"fmt"
-
-	"github.com/Issaminu/kvlite"
-)
+import "fmt"
 
 // MissingCoverage returns each important case that no run of results reached.
 // The cases are every operation, change, scan, and contract, every outcome that the checks handle, every kind of fault, and the important option combinations.
@@ -44,7 +40,7 @@ func MissingCoverage(results []Result) []string {
 			missing = append(missing, name)
 		}
 	}
-	for _, sync := range []kvlite.Sync{kvlite.SyncFull, kvlite.SyncNormal, kvlite.SyncNone} {
+	for _, sync := range []Sync{SyncFull, SyncNormal, SyncNone} {
 		for _, checksums := range []bool{false, true} {
 			name := fmt.Sprintf("sync=%s checksums=%t", syncNames[sync], checksums)
 			require(name, reached[name])
@@ -53,7 +49,7 @@ func MissingCoverage(results []Result) []string {
 	for checksums, count := range total.SyncNoneSessions {
 		require(fmt.Sprintf("SyncNone with checksums=%t", checksums == 1), count > 0)
 	}
-	for _, sync := range []kvlite.Sync{kvlite.SyncFull, kvlite.SyncNormal} {
+	for _, sync := range []Sync{SyncFull, SyncNormal} {
 		name := fmt.Sprintf("sync=%s with power failures", syncNames[sync])
 		require(name, reached[name])
 	}

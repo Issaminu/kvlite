@@ -5,12 +5,21 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"maps"
 	"slices"
 	"strings"
-
-	"github.com/Issaminu/kvlite/internal/checksum"
 )
+
+var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+
+func sumCRC32C(parts ...[]byte) uint32 {
+	var sum uint32
+	for _, part := range parts {
+		sum = crc32.Update(sum, crc32cTable, part)
+	}
+	return sum
+}
 
 // dbState is the reference content of a database.
 // It maps each bucket path to the entries of that bucket.
@@ -158,7 +167,7 @@ func entryHash(path, key string, value []byte, kind byte) uint64 {
 	binary.LittleEndian.PutUint32(lengths[0:4], uint32(len(path)))
 	binary.LittleEndian.PutUint32(lengths[4:8], uint32(len(key)))
 	binary.LittleEndian.PutUint32(lengths[8:12], uint32(len(value)))
-	hash := uint64(checksum.Sum32([]byte{kind}, lengths[:], []byte(path), []byte(key), value))
+	hash := uint64(sumCRC32C([]byte{kind}, lengths[:], []byte(path), []byte(key), value))
 	hash ^= hash >> 30
 	hash *= 0xbf58476d1ce4e5b9
 	hash ^= hash >> 27

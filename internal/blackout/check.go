@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Issaminu/kvlite"
 	"github.com/Issaminu/kvlite/internal/blackout/disk"
 )
 
@@ -21,7 +20,7 @@ func (runner *runner) explained(err error) bool {
 		return true
 	}
 	corrupted := runner.fsys.Stats().ReadCorruptions > runner.readCorruptions
-	return corrupted && (errors.Is(err, kvlite.ErrChecksum) || errors.Is(err, kvlite.ErrInvalid))
+	return corrupted && (errors.Is(err, runner.target.Errors.Checksum) || errors.Is(err, runner.target.Errors.Invalid))
 }
 
 // expectError checks a call that the model expects to fail with want.
@@ -51,7 +50,7 @@ func (runner *runner) checkCallError(op string, err error) error {
 func (runner *runner) checkValue(op, bucket, key string, value []byte, err error) error {
 	want, found := runner.model.state[bucket][key]
 	if err != nil {
-		if !found && errors.Is(err, kvlite.ErrKeyNotFound) {
+		if !found && errors.Is(err, runner.target.Errors.KeyNotFound) {
 			return nil
 		}
 		return runner.checkCallError(op, err)
@@ -69,7 +68,7 @@ func (runner *runner) checkValue(op, bucket, key string, value []byte, err error
 
 // readState reads the whole database: every top-level bucket that the catalog lists, every nested bucket, and the checksum mode.
 // The catalog read finds buckets that the model does not know.
-func (runner *runner) readState(db *kvlite.DB) (dbState, error) {
+func (runner *runner) readState(db DB) (dbState, error) {
 	names, err := runner.target.BucketNames(db)
 	if err != nil {
 		return nil, fmt.Errorf("read the bucket catalog: %w", err)
@@ -83,10 +82,10 @@ func (runner *runner) readState(db *kvlite.DB) (dbState, error) {
 }
 
 // readBuckets reads the named top-level buckets, and every nested bucket below them, in one read transaction.
-// It checks that keys are in strictly increasing order, and that [kvlite.Bucket.Stats] counts what the read found.
-func readBuckets(db *kvlite.DB, names []string) (dbState, error) {
+// It checks that keys are in strictly increasing order, and that [Bucket.Stats] counts what the read found.
+func readBuckets(db DB, names []string) (dbState, error) {
 	state := dbState{}
-	err := db.View(func(tx *kvlite.Tx) error {
+	err := db.View(func(tx Tx) error {
 		for _, name := range names {
 			bucket, err := tx.Bucket([]byte(name))
 			if err != nil {
@@ -105,7 +104,7 @@ func readBuckets(db *kvlite.DB, names []string) (dbState, error) {
 }
 
 // checkBucketStats compares the entry and bucket counts of Bucket.Stats with the read of the same transaction.
-func checkBucketStats(bucket *kvlite.Bucket, path string, state dbState) error {
+func checkBucketStats(bucket Bucket, path string, state dbState) error {
 	stats, err := bucket.Stats()
 	if err != nil {
 		return fmt.Errorf("stats of bucket %q: %w", path, err)
@@ -130,7 +129,7 @@ func checkBucketStats(bucket *kvlite.Bucket, path string, state dbState) error {
 
 // readBucket reads the bucket at path into state, and each nested bucket below it.
 // A nested bucket is an entry with a nil value.
-func readBucket(bucket *kvlite.Bucket, path string, state dbState) error {
+func readBucket(bucket Bucket, path string, state dbState) error {
 	content := map[string][]byte{}
 	state[path] = content
 	cursor, err := bucket.Cursor()

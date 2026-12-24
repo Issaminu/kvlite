@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Issaminu/kvlite"
 	"github.com/Issaminu/kvlite/internal/blackout/disk"
 )
 
@@ -31,16 +30,17 @@ type panicValue struct{ step int }
 // openBucketPath opens the bucket at path, one level at a time, and checks each level against the model.
 // It returns the bucket, or nil when a level fails.
 // For a failure that the model expects, err is nil and the caller skips the change; otherwise err is the error that the callback returns.
-func (runner *runner) openBucketPath(tx *kvlite.Tx, path string) (*kvlite.Bucket, error) {
+func (runner *runner) openBucketPath(tx Tx, path string) (Bucket, error) {
+	errs := runner.target.Errors
 	names := strings.Split(path, "/")
-	var bucket *kvlite.Bucket
+	var bucket Bucket
 	var err error
 	current := ""
 	for depth, name := range names {
 		var want error
 		if depth == 0 {
 			if _, ok := runner.model.state[name]; !ok {
-				want = kvlite.ErrBucketNotFound
+				want = errs.BucketNotFound
 			}
 			bucket, err = tx.Bucket([]byte(name))
 			current = name
@@ -48,9 +48,9 @@ func (runner *runner) openBucketPath(tx *kvlite.Tx, path string) (*kvlite.Bucket
 			value, ok := runner.model.state[current][name]
 			switch {
 			case !ok:
-				want = kvlite.ErrBucketNotFound
+				want = errs.BucketNotFound
 			case value != nil:
-				want = kvlite.ErrIncompatibleValue
+				want = errs.IncompatibleValue
 			}
 			bucket, err = bucket.Bucket([]byte(name))
 			current += "/" + name
@@ -68,14 +68,14 @@ func (runner *runner) openBucketPath(tx *kvlite.Tx, path string) (*kvlite.Bucket
 // keyError returns the error that the model expects for a plain-key call on key in the bucket at path.
 func (runner *runner) keyError(path, key string) error {
 	if value, ok := runner.model.state[path][key]; ok && value == nil {
-		return kvlite.ErrIncompatibleValue
+		return runner.target.Errors.IncompatibleValue
 	}
 	return nil
 }
 
 // runMutation runs one change in a write callback.
-// It applies the change to the model only after KVLite accepts it.
-func (runner *runner) runMutation(tx *kvlite.Tx, mutation txMutation, applied *[]txMutation) error {
+// It applies the change to the model only after the engine accepts it.
+func (runner *runner) runMutation(tx Tx, mutation txMutation, applied *[]txMutation) error {
 	runner.stats.Mutations[mutation.kind]++
 	switch mutation.kind {
 	case mutationCreateBucket, mutationDeleteBucket:
@@ -140,7 +140,8 @@ func (runner *runner) runMutation(tx *kvlite.Tx, mutation txMutation, applied *[
 }
 
 // runBucketChange creates or deletes the bucket at mutation.path.
-func (runner *runner) runBucketChange(tx *kvlite.Tx, mutation txMutation, applied *[]txMutation) error {
+func (runner *runner) runBucketChange(tx Tx, mutation txMutation, applied *[]txMutation) error {
+	errs := runner.target.Errors
 	parent, name := parentPath(mutation.path)
 	var want error
 	var err error
@@ -149,12 +150,12 @@ func (runner *runner) runBucketChange(tx *kvlite.Tx, mutation txMutation, applie
 		_, exists := runner.model.state[name]
 		if mutation.kind == mutationCreateBucket {
 			if exists {
-				want = kvlite.ErrBucketExists
+				want = errs.BucketExists
 			}
 			_, err = tx.CreateBucket([]byte(name))
 		} else {
 			if !exists {
-				want = kvlite.ErrBucketNotFound
+				want = errs.BucketNotFound
 			}
 			err = tx.DeleteBucket([]byte(name))
 		}
@@ -166,11 +167,11 @@ func (runner *runner) runBucketChange(tx *kvlite.Tx, mutation txMutation, applie
 		value, exists := runner.model.state[parent][name]
 		switch {
 		case exists && value != nil:
-			want = kvlite.ErrIncompatibleValue
+			want = errs.IncompatibleValue
 		case exists && mutation.kind == mutationCreateBucket:
-			want = kvlite.ErrBucketExists
+			want = errs.BucketExists
 		case !exists && mutation.kind == mutationDeleteBucket:
-			want = kvlite.ErrBucketNotFound
+			want = errs.BucketNotFound
 		}
 		if mutation.kind == mutationCreateBucket {
 			_, err = bucket.CreateBucket([]byte(name))
@@ -191,8 +192,8 @@ func (runner *runner) runBucketChange(tx *kvlite.Tx, mutation txMutation, applie
 }
 
 // runCallback runs the changes of one write callback and then ends it.
-// A failed, aborted, panicking, or exiting callback reverts its model changes, because KVLite discards its changes too.
-func (runner *runner) runCallback(tx *kvlite.Tx, mutations []txMutation, abort bool, ending callbackEnding, applied *[]txMutation) error {
+// A failed, aborted, panicking, or exiting callback reverts its model changes, because the engine discards its changes too.
+func (runner *runner) runCallback(tx Tx, mutations []txMutation, abort bool, ending callbackEnding, applied *[]txMutation) error {
 	mark := runner.model.mark()
 	var err error
 	for _, mutation := range mutations {
@@ -228,12 +229,12 @@ func (runner *runner) finishCommit(op string, mark int, err error, mutations []t
 			runner.mirrorCommit(mutations)
 		}
 		runner.event("%s committed %d changes: latest=%d", op, len(mutations), runner.model.latest)
-	case errors.Is(err, kvlite.ErrWALWriteFailed):
+	case errors.Is(err, runner.target.Errors.WALWriteFailed):
 		runner.stopped = true
 		runner.uncertainOpen = true
 		runner.model.uncertain(mark, mutations)
 		runner.event("%s: WAL write failed, result unknown: %v", op, err)
-	case errors.Is(err, kvlite.ErrDatabaseWriteFailed):
+	case errors.Is(err, runner.target.Errors.DatabaseWriteFailed):
 		runner.model.rollback(mark)
 		runner.fail("%s: main-file write failed: %v", op, err)
 	case runner.explained(err):
@@ -256,7 +257,7 @@ func (runner *runner) update() {
 	var applied []txMutation
 	called := false
 	var callbackErr error
-	err := runner.db.Update(func(tx *kvlite.Tx) error {
+	err := runner.db.Update(func(tx Tx) error {
 		called = true
 		if !tx.Writable() {
 			runner.fail("Tx.Writable is false inside Update")
@@ -290,7 +291,7 @@ func (runner *runner) shortcut(mutation txMutation) bool {
 	_, exists := runner.model.state[mutation.path]
 	var want error
 	if !exists {
-		want = kvlite.ErrBucketNotFound
+		want = runner.target.Errors.BucketNotFound
 	}
 	var err error
 	var op string
@@ -320,7 +321,7 @@ func (runner *runner) shortcut(mutation txMutation) bool {
 	}
 	mark := runner.model.mark()
 	var applied []txMutation
-	if err == nil || errors.Is(err, kvlite.ErrWALWriteFailed) {
+	if err == nil || errors.Is(err, runner.target.Errors.WALWriteFailed) {
 		if runner.model.apply(mutation) {
 			applied = append(applied, mutation)
 		}
@@ -332,7 +333,7 @@ func (runner *runner) shortcut(mutation txMutation) bool {
 // batch runs several callbacks as one SyncFull WAL commit, like concurrent Update calls that share a commit.
 // It calls the batch executor directly, so the grouping does not depend on goroutine scheduling.
 func (runner *runner) batch() {
-	if runner.session.sync != kvlite.SyncFull {
+	if runner.session.sync != SyncFull {
 		// Group commit exists only in SyncFull.
 		runner.update()
 		return
@@ -346,7 +347,7 @@ func (runner *runner) batch() {
 		applied   []txMutation
 	}
 	callbacks := make([]*callback, runner.work.rand.Range(2, 6))
-	functions := make([]func(*kvlite.Tx) error, len(callbacks))
+	functions := make([]func(Tx) error, len(callbacks))
 	for index := range callbacks {
 		mutations, abort := runner.work.newTransaction(runner.model)
 		item := &callback{mutations: mutations, abort: abort}
@@ -357,7 +358,7 @@ func (runner *runner) batch() {
 			item.ending = endGoexit
 		}
 		callbacks[index] = item
-		functions[index] = func(tx *kvlite.Tx) error {
+		functions[index] = func(tx Tx) error {
 			item.called = true
 			item.err = runner.runCallback(tx, item.mutations, item.abort, item.ending, &item.applied)
 			return item.err
@@ -432,7 +433,7 @@ func (runner *runner) get() {
 	key := runner.work.pickKey()
 	value, err := runner.db.Get([]byte(bucket), []byte(key))
 	if _, exists := runner.model.state[bucket]; !exists {
-		_ = runner.expectError("DB.Get", err, kvlite.ErrBucketNotFound)
+		_ = runner.expectError("DB.Get", err, runner.target.Errors.BucketNotFound)
 		return
 	}
 	if want := runner.keyError(bucket, key); want != nil {
@@ -446,7 +447,7 @@ func (runner *runner) get() {
 
 // view runs point reads and one scan in a read transaction.
 func (runner *runner) view() {
-	err := runner.db.View(func(tx *kvlite.Tx) error {
+	err := runner.db.View(func(tx Tx) error {
 		if tx.Writable() {
 			runner.fail("Tx.Writable is true inside View")
 		}
@@ -490,7 +491,7 @@ func (runner *runner) view() {
 // scan runs one scan and compares its keys and values with the model.
 // A nested bucket appears with a nil value.
 // When held is not nil, scan adds the slices that the scan returned, without a copy, for checkHeld.
-func (runner *runner) scan(bucket *kvlite.Bucket, path string, content map[string][]byte, held *[]heldRead) error {
+func (runner *runner) scan(bucket Bucket, path string, content map[string][]byte, held *[]heldRead) error {
 	keys := slices.Sorted(maps.Keys(content))
 	var got, originals [][2][]byte
 	collect := func(key, value []byte) error {
@@ -507,8 +508,8 @@ func (runner *runner) scan(bucket *kvlite.Bucket, path string, content map[strin
 	want := keys
 	op := scanNames[kind]
 	var err error
-	cursorWalk := func(first func(*kvlite.Cursor) ([]byte, []byte, error), next func(*kvlite.Cursor) ([]byte, []byte, error), limit int) {
-		var cursor *kvlite.Cursor
+	cursorWalk := func(first func(Cursor) ([]byte, []byte, error), next func(Cursor) ([]byte, []byte, error), limit int) {
+		var cursor Cursor
 		if cursor, err = bucket.Cursor(); err != nil {
 			return
 		}
@@ -521,9 +522,9 @@ func (runner *runner) scan(bucket *kvlite.Bucket, path string, content map[strin
 	}
 	switch kind {
 	case scanCursorForward:
-		cursorWalk((*kvlite.Cursor).First, (*kvlite.Cursor).Next, len(keys)+1)
+		cursorWalk(Cursor.First, Cursor.Next, len(keys)+1)
 	case scanCursorBackward:
-		cursorWalk((*kvlite.Cursor).Last, (*kvlite.Cursor).Prev, len(keys)+1)
+		cursorWalk(Cursor.Last, Cursor.Prev, len(keys)+1)
 		want = slices.Clone(keys)
 		slices.Reverse(want)
 	case scanReverse:
@@ -550,7 +551,7 @@ func (runner *runner) scan(bucket *kvlite.Bucket, path string, content map[strin
 		}
 	case scanSeek:
 		op = fmt.Sprintf("Seek(%s) and Next", shortKey(start))
-		cursorWalk(func(cursor *kvlite.Cursor) ([]byte, []byte, error) { return cursor.Seek([]byte(start)) }, (*kvlite.Cursor).Next, 8)
+		cursorWalk(func(cursor Cursor) ([]byte, []byte, error) { return cursor.Seek([]byte(start)) }, Cursor.Next, 8)
 		index, _ := slices.BinarySearch(keys, start)
 		want = keys[index:min(len(keys), index+8)]
 	}
@@ -627,17 +628,18 @@ func (runner *runner) reopen() {
 }
 
 // checkClosed checks the promises of a closed handle.
-func (runner *runner) checkClosed(db *kvlite.DB) {
-	if _, err := db.Get([]byte(runner.work.bucketNames[0]), []byte("key")); !errors.Is(err, kvlite.ErrDatabaseNotOpen) {
+func (runner *runner) checkClosed(db DB) {
+	notOpen := runner.target.Errors.DatabaseNotOpen
+	if _, err := db.Get([]byte(runner.work.bucketNames[0]), []byte("key")); !errors.Is(err, notOpen) {
 		runner.fail("Get after Close returned %v, want ErrDatabaseNotOpen", err)
 	}
-	if err := db.Update(func(*kvlite.Tx) error { return nil }); !errors.Is(err, kvlite.ErrDatabaseNotOpen) {
+	if err := db.Update(func(Tx) error { return nil }); !errors.Is(err, notOpen) {
 		runner.fail("Update after Close returned %v, want ErrDatabaseNotOpen", err)
 	}
-	if err := db.View(func(*kvlite.Tx) error { return nil }); !errors.Is(err, kvlite.ErrDatabaseNotOpen) {
+	if err := db.View(func(Tx) error { return nil }); !errors.Is(err, notOpen) {
 		runner.fail("View after Close returned %v, want ErrDatabaseNotOpen", err)
 	}
-	if err := db.Close(); !errors.Is(err, kvlite.ErrDatabaseNotOpen) {
+	if err := db.Close(); !errors.Is(err, notOpen) {
 		runner.fail("a second Close returned %v, want ErrDatabaseNotOpen", err)
 	}
 	if db.Path() != runner.openPath {

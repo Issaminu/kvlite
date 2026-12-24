@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math/bits"
 
-	"github.com/Issaminu/kvlite"
 	"github.com/Issaminu/kvlite/internal/blackout/disk"
 )
 
@@ -26,7 +25,10 @@ type workload struct {
 	pageSize    int
 }
 
-func newWorkload(seed uint64, config *Config, pageSize int) *workload {
+func newWorkload(seed uint64, config *Config, pageSize, maxKeySize int) *workload {
+	if maxKeySize <= 0 {
+		maxKeySize = DefaultMaxKeySize
+	}
 	work := &workload{rand: disk.NewRand(streamSeed(seed, streamWorkload)), config: config, pageSize: pageSize}
 	for index := range config.BucketCount {
 		work.bucketNames = append(work.bucketNames, fmt.Sprintf("bucket-%d", index))
@@ -46,14 +48,14 @@ func newWorkload(seed uint64, config *Config, pageSize int) *workload {
 			// Long shared prefixes shape branch separators and prefix scans.
 			key = fmt.Appendf(append([]byte(nil), prefix[:work.rand.Range(1, len(prefix))]...), "/%06d", id)
 		default:
-			size := work.rand.Range(100, min(pageSize/2, kvlite.MaxKeySize))
+			size := work.rand.Range(100, min(pageSize/2, maxKeySize))
 			switch {
 			case work.rand.Chance(disk.OneIn(40)):
-				// The largest key that KVLite accepts.
-				size = kvlite.MaxKeySize
-			case pageSize < kvlite.MaxKeySize && work.rand.Chance(disk.OneIn(20)):
+				// The largest key that the engine accepts.
+				size = maxKeySize
+			case pageSize < maxKeySize && work.rand.Chance(disk.OneIn(20)):
 				// A key longer than one page needs continuation pages.
-				size = work.rand.Range(pageSize, min(2*pageSize, kvlite.MaxKeySize))
+				size = work.rand.Range(pageSize, min(2*pageSize, maxKeySize))
 			}
 			key = make([]byte, size)
 			work.rand.Fill(key)

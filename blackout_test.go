@@ -89,23 +89,180 @@ func writeBlackoutResult(path string, result blackout.Result, steps int) error {
 	return os.Rename(temporary, path)
 }
 
-// target connects the Blackout engine to the internals that export_test.go exports.
+type kvliteDB struct{ db *kvlite.DB }
+
+func wrapKvliteDB(db *kvlite.DB) blackout.DB {
+	if db == nil {
+		return nil
+	}
+	return kvliteDB{db: db}
+}
+
+func unwrapKvliteDB(db blackout.DB) *kvlite.DB {
+	return db.(kvliteDB).db
+}
+
+func (w kvliteDB) Path() string                             { return w.db.Path() }
+func (w kvliteDB) Close() error                             { return w.db.Close() }
+func (w kvliteDB) Get(bucket, key []byte) ([]byte, error)   { return w.db.Get(bucket, key) }
+func (w kvliteDB) Put(bucket, key, value []byte) error      { return w.db.Put(bucket, key, value) }
+func (w kvliteDB) Delete(bucket, key []byte) error          { return w.db.Delete(bucket, key) }
+func (w kvliteDB) DeleteBucket(bucket []byte) error         { return w.db.DeleteBucket(bucket) }
+func (w kvliteDB) Backup(path string) error                 { return w.db.Backup(path) }
+func (w kvliteDB) View(fn func(blackout.Tx) error) error    { return w.db.View(func(tx *kvlite.Tx) error { return fn(kvliteTx{tx: tx}) }) }
+func (w kvliteDB) Update(fn func(blackout.Tx) error) error  { return w.db.Update(func(tx *kvlite.Tx) error { return fn(kvliteTx{tx: tx}) }) }
+func (w kvliteDB) Stats() (blackout.DBStats, error) {
+	s, err := w.db.Stats()
+	if err != nil {
+		return blackout.DBStats{}, err
+	}
+	return blackout.DBStats{
+		PageSize:                 s.PageSize,
+		DataSize:                 s.DataSize,
+		FileSize:                 s.FileSize,
+		WALSize:                  s.WALSize,
+		WALPageCount:             s.WALPageCount,
+		CheckpointThresholdBytes: s.CheckpointThresholdBytes,
+		WALBytesWritten:          s.WALBytesWritten,
+		WALCommitCount:           s.WALCommitCount,
+		CheckpointCount:          s.CheckpointCount,
+		CheckpointFailureCount:   s.CheckpointFailureCount,
+		PagesReused:              s.PagesReused,
+		PagesRetired:             s.PagesRetired,
+		TailPagesReclaimed:       s.TailPagesReclaimed,
+	}, nil
+}
+
+type kvliteTx struct{ tx *kvlite.Tx }
+
+func (w kvliteTx) Writable() bool                    { return w.tx.Writable() }
+func (w kvliteTx) DeleteBucket(name []byte) error    { return w.tx.DeleteBucket(name) }
+func (w kvliteTx) Bucket(name []byte) (blackout.Bucket, error) {
+	b, err := w.tx.Bucket(name)
+	if err != nil {
+		return nil, err
+	}
+	return kvliteBucket{bucket: b}, nil
+}
+func (w kvliteTx) CreateBucket(name []byte) (blackout.Bucket, error) {
+	b, err := w.tx.CreateBucket(name)
+	if err != nil {
+		return nil, err
+	}
+	return kvliteBucket{bucket: b}, nil
+}
+
+type kvliteBucket struct{ bucket *kvlite.Bucket }
+
+func (w kvliteBucket) DeleteBucket(name []byte) error     { return w.bucket.DeleteBucket(name) }
+func (w kvliteBucket) Get(key []byte) ([]byte, error)     { return w.bucket.Get(key) }
+func (w kvliteBucket) Put(key, value []byte) error        { return w.bucket.Put(key, value) }
+func (w kvliteBucket) Delete(key []byte) error            { return w.bucket.Delete(key) }
+func (w kvliteBucket) DeleteBatch(keys [][]byte) error    { return w.bucket.DeleteBatch(keys) }
+func (w kvliteBucket) Bucket(name []byte) (blackout.Bucket, error) {
+	b, err := w.bucket.Bucket(name)
+	if err != nil {
+		return nil, err
+	}
+	return kvliteBucket{bucket: b}, nil
+}
+func (w kvliteBucket) CreateBucket(name []byte) (blackout.Bucket, error) {
+	b, err := w.bucket.CreateBucket(name)
+	if err != nil {
+		return nil, err
+	}
+	return kvliteBucket{bucket: b}, nil
+}
+func (w kvliteBucket) Cursor() (blackout.Cursor, error) {
+	c, err := w.bucket.Cursor()
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+func (w kvliteBucket) ScanRange(start, end []byte, fn func(key, value []byte) error) error {
+	return w.bucket.ScanRange(start, end, fn)
+}
+func (w kvliteBucket) ScanPrefix(prefix []byte, fn func(key, value []byte) error) error {
+	return w.bucket.ScanPrefix(prefix, fn)
+}
+func (w kvliteBucket) ScanReverse(fn func(key, value []byte) error) error {
+	return w.bucket.ScanReverse(fn)
+}
+func (w kvliteBucket) Stats() (blackout.BucketStats, error) {
+	s, err := w.bucket.Stats()
+	if err != nil {
+		return blackout.BucketStats{}, err
+	}
+	return blackout.BucketStats{KeyN: s.KeyN, BucketN: s.BucketN}, nil
+}
+
+func toKvliteOptions(options *blackout.Options) *kvlite.Options {
+	if options == nil {
+		return nil
+	}
+	return &kvlite.Options{
+		ReadOnly:                 options.ReadOnly,
+		DataPageChecksums:        options.DataPageChecksums,
+		LockTimeout:              options.LockTimeout,
+		Synchronous:              kvlite.Sync(options.Synchronous),
+		MaxWriteBatchSize:        options.MaxWriteBatchSize,
+		CheckpointThresholdBytes: options.CheckpointThresholdBytes,
+	}
+}
+
+// target connects the Blackout engine to KVLite and the internals that export_test.go exports.
 var target = blackout.Target{
-	Open:            kvlite.BlackoutOpen,
-	Checkpoint:      kvlite.BlackoutCheckpoint,
-	CheckPages:      kvlite.BlackoutCheckPages,
-	BucketNames:     kvlite.BlackoutBucketNames,
-	CheckpointCount: kvlite.BlackoutCheckpointCount,
-	Abandon:         kvlite.BlackoutAbandon,
-	Quiesce:         kvlite.BlackoutQuiesce,
-	Batch: func(db *kvlite.DB, callbacks []func(*kvlite.Tx) error) []blackout.BatchResult {
-		results := make([]blackout.BatchResult, len(callbacks))
-		for index, result := range kvlite.BlackoutBatch(db, callbacks) {
+	Open: func(path string, mode os.FileMode, options *blackout.Options, fsys *disk.FS, pageSize int) (blackout.DB, error) {
+		db, err := kvlite.BlackoutOpen(path, mode, toKvliteOptions(options), fsys, pageSize)
+		if err != nil {
+			return nil, err
+		}
+		return wrapKvliteDB(db), nil
+	},
+	OpenMemory:        func() blackout.DB { return wrapKvliteDB(kvlite.OpenMemory()) },
+	Checkpoint:        func(db blackout.DB) error { return kvlite.BlackoutCheckpoint(unwrapKvliteDB(db)) },
+	CheckPages:        func(db blackout.DB) error { return kvlite.BlackoutCheckPages(unwrapKvliteDB(db)) },
+	BucketNames:       func(db blackout.DB) ([]string, error) { return kvlite.BlackoutBucketNames(unwrapKvliteDB(db)) },
+	CheckpointCount:   func(db blackout.DB) uint64 { return kvlite.BlackoutCheckpointCount(unwrapKvliteDB(db)) },
+	Abandon:           func(db blackout.DB) { kvlite.BlackoutAbandon(unwrapKvliteDB(db)) },
+	Quiesce:           func(db blackout.DB) { kvlite.BlackoutQuiesce(unwrapKvliteDB(db)) },
+	DataPageChecksums: func(db blackout.DB) bool { return kvlite.BlackoutDataPageChecksums(unwrapKvliteDB(db)) },
+	Batch: func(db blackout.DB, callbacks []func(blackout.Tx) error) []blackout.BatchResult {
+		wrapped := make([]func(*kvlite.Tx) error, len(callbacks))
+		for i, cb := range callbacks {
+			callback := cb
+			wrapped[i] = func(tx *kvlite.Tx) error { return callback(kvliteTx{tx: tx}) }
+		}
+		rawResults := kvlite.BlackoutBatch(unwrapKvliteDB(db), wrapped)
+		results := make([]blackout.BatchResult, len(rawResults))
+		for index, result := range rawResults {
 			results[index] = blackout.BatchResult(result)
 		}
 		return results
 	},
-	DataPageChecksums: kvlite.BlackoutDataPageChecksums,
+	MaxKeySize:       kvlite.MaxKeySize,
+	BackupTempPrefix: ".kvlite-backup-",
+	Errors: blackout.Errors{
+		BucketExists:         kvlite.ErrBucketExists,
+		BucketNameRequired:   kvlite.ErrBucketNameRequired,
+		BucketNotFound:       kvlite.ErrBucketNotFound,
+		Checksum:             kvlite.ErrChecksum,
+		CursorInvalidated:    kvlite.ErrCursorInvalidated,
+		DatabaseNotOpen:      kvlite.ErrDatabaseNotOpen,
+		DatabaseReadOnly:     kvlite.ErrDatabaseReadOnly,
+		DatabaseWriteFailed:  kvlite.ErrDatabaseWriteFailed,
+		IncompatibleValue:    kvlite.ErrIncompatibleValue,
+		Invalid:              kvlite.ErrInvalid,
+		KeyNotFound:          kvlite.ErrKeyNotFound,
+		KeyRequired:          kvlite.ErrKeyRequired,
+		KeyTooLarge:          kvlite.ErrKeyTooLarge,
+		PathRequired:         kvlite.ErrPathRequired,
+		ScanCallbackRequired: kvlite.ErrScanCallbackRequired,
+		TxClosed:             kvlite.ErrTxClosed,
+		TxNotWritable:        kvlite.ErrTxNotWritable,
+		WALWriteFailed:       kvlite.ErrWALWriteFailed,
+	},
 }
 
 // skipUnlessBlackout skips a Blackout test unless BLACKOUT=1 or a nonzero -blackout.seed asks for Blackout.
@@ -165,7 +322,7 @@ func TestBlackoutSyncNoneChecksumModes(t *testing.T) {
 	for _, checksums := range []bool{false, true} {
 		t.Run(fmt.Sprintf("checksums=%t", checksums), func(t *testing.T) {
 			result := blackout.Run(target, 1, blackout.Settings{Steps: 150, DeepCheck: true, Change: func(config *blackout.Config) {
-				config.Sync = kvlite.SyncNone
+				config.Sync = blackout.SyncNone
 				config.Checksums = checksums
 				config.OptionChanges = false
 				config.PowerFailures = true // SyncNone must suppress these despite the requested policy.
@@ -248,7 +405,7 @@ func TestBlackoutCoverage(t *testing.T) {
 func TestBlackoutWatchdogStopsAHang(t *testing.T) {
 	if os.Getenv("BLACKOUT_WATCHDOG_CHILD") == "1" {
 		hang := target
-		hang.Open = func(string, os.FileMode, *kvlite.Options, *disk.FS, int) (*kvlite.DB, error) { select {} }
+		hang.Open = func(string, os.FileMode, *blackout.Options, *disk.FS, int) (blackout.DB, error) { select {} }
 		blackout.Run(hang, 1, blackout.Settings{StepTimeout: 100 * time.Millisecond})
 		return
 	}
@@ -300,7 +457,7 @@ func TestBlackoutDetectsDurabilityDefects(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			settings := func(lie disk.SyncLie) blackout.Settings {
 				return blackout.Settings{Steps: 150, Change: func(config *blackout.Config) {
-					config.Sync = kvlite.SyncFull
+					config.Sync = blackout.SyncFull
 					config.PowerFailures = true
 					config.CheckpointBytes = 1
 					config.CrashNow = disk.OneIn(8)

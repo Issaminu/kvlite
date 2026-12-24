@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Issaminu/kvlite"
 	"github.com/Issaminu/kvlite/internal/blackout/disk"
 )
 
@@ -151,15 +150,18 @@ func (runner *runner) checkImage() {
 
 // resetMemory replaces the memory database with a new one that holds the latest state.
 func (runner *runner) resetMemory() {
+	if runner.target.OpenMemory == nil {
+		return
+	}
 	if runner.memory != nil {
 		if err := runner.memory.Close(); err != nil {
 			runner.fail("close the memory database: %v", err)
 			return
 		}
 	}
-	runner.memory = kvlite.OpenMemory()
+	runner.memory = runner.target.OpenMemory()
 	paths := runner.model.bucketPaths()
-	err := runner.memory.Update(func(tx *kvlite.Tx) error {
+	err := runner.memory.Update(func(tx Tx) error {
 		// A parent path sorts before its nested paths.
 		for _, path := range paths {
 			if err := applyMutation(tx, txMutation{kind: mutationCreateBucket, path: path}); err != nil {
@@ -193,7 +195,7 @@ func (runner *runner) mirrorCommit(mutations []txMutation) {
 	if runner.memory == nil || len(mutations) == 0 {
 		return
 	}
-	err := runner.memory.Update(func(tx *kvlite.Tx) error {
+	err := runner.memory.Update(func(tx Tx) error {
 		for _, mutation := range mutations {
 			if err := applyMutation(tx, mutation); err != nil {
 				return fmt.Errorf("%s: %w", mutation, err)
@@ -225,7 +227,7 @@ func (runner *runner) checkMemory() {
 }
 
 // applyMutation runs one model change in tx, without checks.
-func applyMutation(tx *kvlite.Tx, mutation txMutation) error {
+func applyMutation(tx Tx, mutation txMutation) error {
 	switch mutation.kind {
 	case mutationGet, mutationScan:
 		return nil
@@ -268,7 +270,7 @@ func applyMutation(tx *kvlite.Tx, mutation txMutation) error {
 }
 
 // openBucket opens the bucket at path.
-func openBucket(tx *kvlite.Tx, path string) (*kvlite.Bucket, error) {
+func openBucket(tx Tx, path string) (Bucket, error) {
 	names := strings.Split(path, "/")
 	bucket, err := tx.Bucket([]byte(names[0]))
 	for _, name := range names[1:] {

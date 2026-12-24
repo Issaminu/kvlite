@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-
-	"github.com/Issaminu/kvlite"
 )
 
 // readers runs several read transactions at once, each one in its own goroutine.
@@ -59,9 +57,9 @@ func (runner *runner) runReader(id int, turn <-chan struct{}, done chan<- bool) 
 	}
 	steps := runner.work.rand.Range(1, 8)
 	op := fmt.Sprintf("reader %d", id)
-	err := runner.db.View(func(tx *kvlite.Tx) error {
+	err := runner.db.View(func(tx Tx) error {
 		var held []heldRead
-		var cursor *kvlite.Cursor
+		var cursor Cursor
 		var cursorPath string
 		var cursorKeys []string
 		position := 0

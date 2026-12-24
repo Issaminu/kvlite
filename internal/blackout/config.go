@@ -5,7 +5,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/Issaminu/kvlite"
 	"github.com/Issaminu/kvlite/internal/blackout/disk"
 )
 
@@ -57,7 +56,7 @@ const (
 // Each seed selects different weights and settings, so some runs grow the tree, some delete, and some crash often (swarm testing).
 type Config struct {
 	// Database options.
-	Sync            kvlite.Sync // the sync mode of the first open
+	Sync            Sync // the sync mode of the first open
 	Checksums       bool
 	OptionChanges   bool // each open picks new options (see sessions.go); without it, every open uses the options above
 	CheckpointBytes uint64
@@ -106,7 +105,7 @@ func (config Config) fixedChecksums() bool {
 }
 
 // syncNames are the short names of the sync modes in reports.
-var syncNames = map[kvlite.Sync]string{kvlite.SyncFull: "full", kvlite.SyncNormal: "normal", kvlite.SyncNone: "none"}
+var syncNames = map[Sync]string{SyncFull: "full", SyncNormal: "normal", SyncNone: "none"}
 
 func (config Config) String() string {
 	syncName := syncNames[config.Sync]
@@ -172,7 +171,7 @@ func sometimes(rand *disk.Rand, low, high int) disk.Ratio {
 func newConfig(seed uint64) Config {
 	rand := disk.NewRand(streamSeed(seed, streamConfig))
 	var config Config
-	config.Sync = [...]kvlite.Sync{kvlite.SyncFull, kvlite.SyncNormal, kvlite.SyncNone}[rand.Weighted([]uint64{6, 3, 1})]
+	config.Sync = [...]Sync{SyncFull, SyncNormal, SyncNone}[rand.Weighted([]uint64{6, 3, 1})]
 	config.OptionChanges = rand.Bool()
 	config.Checksums = rand.Bool()
 	// One byte checkpoints after every commit. Zero selects the default threshold.
@@ -193,7 +192,7 @@ func newConfig(seed uint64) Config {
 	config.OperationWeights[opUpdate] = max(config.OperationWeights[opUpdate], 50)
 	config.OperationWeights[opContracts] = min(config.OperationWeights[opContracts], 10)
 	config.OperationWeights[opBackup] = min(config.OperationWeights[opBackup], 10)
-	if config.Sync != kvlite.SyncFull && !config.OptionChanges {
+	if config.Sync != SyncFull && !config.OptionChanges {
 		// Group commit exists only in SyncFull.
 		config.OperationWeights[opBatch] = 0
 	}
@@ -216,7 +215,7 @@ func newConfig(seed uint64) Config {
 	config.CrashNow = sometimes(rand, 4, 60)
 	config.ScheduleCrash = sometimes(rand, 4, 60)
 	// SyncNone promises nothing after a power failure. A SyncNone session taints the storage, so no power failure happens until a syncing session makes it durable.
-	config.PowerFailures = (config.Sync != kvlite.SyncNone || config.OptionChanges) && !rand.Chance(disk.OneIn(5))
+	config.PowerFailures = (config.Sync != SyncNone || config.OptionChanges) && !rand.Chance(disk.OneIn(5))
 
 	config.Disk = disk.Config{
 		SectorSize: [...]int{512, 4096}[rand.IntN(2)],

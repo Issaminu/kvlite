@@ -6,7 +6,6 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/Issaminu/kvlite"
 	"github.com/Issaminu/kvlite/internal/blackout/disk"
 )
 
@@ -31,8 +30,8 @@ func TestStressGeneratesSyncNone(t *testing.T) {
 	stop := errors.New("stop after observing options")
 	seen := false
 	for seed := uint64(1); seed <= 32; seed++ {
-		target := Target{Open: func(_ string, _ os.FileMode, options *kvlite.Options, _ *disk.FS, _ int) (*kvlite.DB, error) {
-			seen = seen || options.Synchronous == kvlite.SyncNone
+		target := Target{Open: func(_ string, _ os.FileMode, options *Options, _ *disk.FS, _ int) (DB, error) {
+			seen = seen || options.Synchronous == SyncNone
 			return nil, stop
 		}}
 		if err := Stress(target, seed, StressSettings{}); !errors.Is(err, stop) {

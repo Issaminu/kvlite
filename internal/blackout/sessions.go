@@ -6,7 +6,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/Issaminu/kvlite"
 	"github.com/Issaminu/kvlite/internal/blackout/disk"
 )
 
@@ -35,7 +34,7 @@ var formNames = [formCount]string{"explicit", "nil", "zero"}
 // session holds the options of one open.
 type session struct {
 	form            optionsForm
-	sync            kvlite.Sync // the sync mode that Open resolves
+	sync            Sync // the sync mode that Open resolves
 	checksums       bool        // the checksum option; Open uses it only for a new file
 	checkpointBytes uint64      // zero means the default threshold
 	maxBatch        int         // zero means the default
@@ -74,12 +73,12 @@ func (runner *runner) nextSession() session {
 		next.form = formExplicit
 	}
 	if next.form != formExplicit {
-		next.sync = kvlite.SyncFull
+		next.sync = SyncFull
 		return next
 	}
-	next.sync = [...]kvlite.Sync{kvlite.SyncFull, kvlite.SyncNormal, kvlite.SyncNone}[rand.Weighted([]uint64{3, 2, 1})]
-	if !runner.crash.enabled && next.sync == kvlite.SyncNone {
-		next.sync = kvlite.SyncNormal
+	next.sync = [...]Sync{SyncFull, SyncNormal, SyncNone}[rand.Weighted([]uint64{3, 2, 1})]
+	if !runner.crash.enabled && next.sync == SyncNone {
+		next.sync = SyncNormal
 	}
 	next.checksums = config.Checksums
 	if runner.model.floor > 0 {
@@ -109,7 +108,7 @@ func (runner *runner) startSession() {
 	if runner.session.form == formExplicit && runner.session.maxBatch == 1 {
 		runner.stats.BatchSizeOneSessions++
 	}
-	if runner.session.sync == kvlite.SyncNone {
+	if runner.session.sync == SyncNone {
 		runner.tainted = true
 		runner.fsys.SetSyncFaults(false)
 	}
@@ -127,14 +126,14 @@ func (runner *runner) configureSessionFaults() {
 }
 
 // options returns the Options of the current session.
-func (runner *runner) options() *kvlite.Options {
+func (runner *runner) options() *Options {
 	switch runner.session.form {
 	case formNil:
 		return nil
 	case formZero:
-		return &kvlite.Options{}
+		return &Options{}
 	}
-	return &kvlite.Options{
+	return &Options{
 		Synchronous:              runner.session.sync,
 		DataPageChecksums:        runner.session.checksums,
 		CheckpointThresholdBytes: runner.session.checkpointBytes,
@@ -143,10 +142,10 @@ func (runner *runner) options() *kvlite.Options {
 }
 
 // readOnlyOptions returns the Options of the current session for a read-only handle.
-func (runner *runner) readOnlyOptions() *kvlite.Options {
+func (runner *runner) readOnlyOptions() *Options {
 	options := runner.options()
 	if options == nil {
-		options = &kvlite.Options{}
+		options = &Options{}
 	}
 	options.ReadOnly = true
 	return options
@@ -163,13 +162,13 @@ func (runner *runner) checkpointThreshold() uint64 {
 
 // syncing reports whether the acknowledged state of the session can become durable: the session syncs, and no earlier SyncNone session tainted the storage.
 func (runner *runner) syncing() bool {
-	return runner.session.sync != kvlite.SyncNone && !runner.tainted
+	return runner.session.sync != SyncNone && !runner.tainted
 }
 
 // clearTaint ends the taint of a SyncNone session once a syncing session has made the storage durable.
 // The latest state is then on storage, so the floor moves to it.
 func (runner *runner) clearTaint() {
-	if !runner.tainted || runner.session.sync == kvlite.SyncNone || !runner.fsys.Durable() {
+	if !runner.tainted || runner.session.sync == SyncNone || !runner.fsys.Durable() {
 		return
 	}
 	runner.tainted = false
@@ -182,11 +181,11 @@ func (runner *runner) clearTaint() {
 // openInvalid checks that Open refuses invalid options and an empty path, and changes no file.
 func (runner *runner) openInvalid() {
 	rand := runner.optionsRand
-	options := &kvlite.Options{}
+	options := &Options{}
 	var name string
 	switch rand.IntN(3) {
 	case 0:
-		options.Synchronous = kvlite.Sync(rand.Range(4, 255))
+		options.Synchronous = Sync(rand.Range(4, 255))
 		name = "sync mode"
 	case 1:
 		options.MaxWriteBatchSize = -rand.Range(1, 1000)
@@ -199,12 +198,12 @@ func (runner *runner) openInvalid() {
 	names, mutations := runner.fsys.Names(), runner.fsys.Mutations()
 	for _, test := range []struct {
 		path    string
-		options *kvlite.Options
+		options *Options
 		want    error
 		what    string
 	}{
-		{runner.openPath, options, kvlite.ErrInvalid, "an invalid " + name},
-		{"", runner.options(), kvlite.ErrPathRequired, "an empty path"},
+		{runner.openPath, options, runner.target.Errors.Invalid, "an invalid " + name},
+		{"", runner.options(), runner.target.Errors.PathRequired, "an empty path"},
 	} {
 		db, err := runner.target.Open(test.path, runner.config.FileMode, test.options, runner.fsys, runner.config.PageSize)
 		if err == nil {
