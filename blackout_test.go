@@ -1,6 +1,6 @@
 package kvlite_test
 
-// This file runs Blackout, KVLite's deterministic simulation test (package internal/blackout).
+// This file runs Blackout, KVLite's deterministic simulation test (github.com/Issaminu/blackout).
 // A plain go test runs no Blackout tests. Set BLACKOUT=1 to run them:
 //
 //	BLACKOUT=1 go test -run '^TestBlackout' .
@@ -21,9 +21,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Issaminu/blackout"
+	"github.com/Issaminu/blackout/disk"
 	"github.com/Issaminu/kvlite"
-	"github.com/Issaminu/kvlite/internal/blackout"
-	"github.com/Issaminu/kvlite/internal/blackout/disk"
 )
 
 var (
@@ -40,7 +40,7 @@ var (
 	blackoutStressCount = flag.Int("blackout.stress-clients", 0, "goroutines of each stress run (zero means the default)")
 )
 
-// blackoutResult is the JSON that -blackout.json writes. The autonomous runner (internal/blackout/supervisor) reads it.
+// blackoutResult is the JSON that -blackout.json writes. The autonomous runner (github.com/Issaminu/blackout/supervisor) reads it.
 type blackoutResult struct {
 	Seed          uint64 `json:"seed"`
 	Steps         int    `json:"steps"`

@@ -371,7 +371,7 @@ One 64-bit seed selects the database options, the workload, the time of each cra
 
 #### Continuous, non-stop chaos simulations
 
-The Blackout [supervisor](internal/blackout/supervisor/doc.go) runs random seeds without end on a small server with 2 ARM CPUs. It tests each new commit of `main`. It makes a failing seed shorter, and it opens a GitHub issue with the seed, the report, and the replay command. These issues have the label [`blackout`](https://github.com/Issaminu/kvlite/issues?q=label%3Ablackout).
+The [Blackout](https://github.com/Issaminu/blackout) [supervisor](https://github.com/Issaminu/blackout/blob/main/supervisor/doc.go) runs random seeds without end on a small server with 2 ARM CPUs. It tests each new commit of `main`. It makes a failing seed shorter, and it opens a GitHub issue with the seed, the report, and the replay command. These issues have the label [`blackout`](https://github.com/Issaminu/kvlite/issues?q=label%3Ablackout).
 
 #### Run Blackout
 
@@ -386,7 +386,7 @@ BLACKOUT=1 go test -run 'TestBlackout$' -blackout.start=1000 -blackout.seeds=200
 go test -run 'TestBlackout$' -blackout.seed=SEED -blackout.steps=STEPS -blackout.trace=200 -v .
 
 # Run Blackout supervisor with random seeds without end with 2 workers.
-go run ./internal/blackout/supervisor -workers 2 -out /tmp/blackout
+go run github.com/Issaminu/blackout/supervisor -repo . -workers 2 -out /tmp/blackout
 ```
 
 #### Limits
@@ -540,7 +540,7 @@ go test -race ./... -count=1
 go vet ./...
 ```
 
-These commands skip the Blackout tests: the simulation in `blackout_test.go`, the simulated-disk tests, and the `internal/blackout` packages. Set `BLACKOUT=1` to run them too:
+These commands skip the Blackout tests: the simulation in `blackout_test.go` and the simulated-disk tests. Set `BLACKOUT=1` to run them too:
 
 ```sh
 BLACKOUT=1 go test ./... -count=1

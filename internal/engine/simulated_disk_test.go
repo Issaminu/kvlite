@@ -7,12 +7,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Issaminu/kvlite/internal/blackout/disk"
+	"github.com/Issaminu/blackout/disk"
 	"github.com/Issaminu/kvlite/internal/fileio"
 	"github.com/Issaminu/kvlite/internal/freelist"
 )
 
-// These tests run KVLite on the simulated disk of package internal/blackout/disk.
+// These tests run KVLite on the simulated disk of package github.com/Issaminu/blackout/disk.
 // KVLite reaches every file through fileio.FS, so the disk can crash the process and cut the power under it.
 // They are Blackout tests, so a plain go test skips them. Set BLACKOUT=1 to run them.
 

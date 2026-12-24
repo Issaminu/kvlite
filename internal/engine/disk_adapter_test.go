@@ -3,7 +3,7 @@ package engine
 import (
 	"os"
 
-	"github.com/Issaminu/kvlite/internal/blackout/disk"
+	"github.com/Issaminu/blackout/disk"
 	"github.com/Issaminu/kvlite/internal/fileio"
 )
 
