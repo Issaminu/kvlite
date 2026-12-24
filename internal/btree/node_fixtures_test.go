@@ -53,7 +53,7 @@ func testLookupNode(data []byte, id page.ID, key []byte, pageSize int64, readPag
 		return false, 0, err
 	}
 	if plainNodeHeader(data, id, pageSize, forWAL, checksums) {
-		size := nodeImageSize(data)
+		size := int(nodeImageSize(data))
 		image := data[:size:size]
 		count := uint32(nodeEntryCount(image))
 		if nodeType(image) == NodeTypeBranch {

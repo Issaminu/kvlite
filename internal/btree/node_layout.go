@@ -127,8 +127,8 @@ func nodeChecksum(data []byte) uint32 {
 }
 
 // nodeImageSize returns the size of the image that the header of data describes: the header and the body length.
-func nodeImageSize(data []byte) int {
-	return NodeHeaderSize + int(binary.LittleEndian.Uint32(data[nodeBodyLengthOffset:nodeBodyLengthOffset+uint32Size]))
+func nodeImageSize(data []byte) uint64 {
+	return NodeHeaderSize + uint64(binary.LittleEndian.Uint32(data[nodeBodyLengthOffset:nodeBodyLengthOffset+uint32Size]))
 }
 
 // joinedImageSize returns the size of the image that joins the images left and right, with separator between them for branches.
@@ -202,7 +202,7 @@ func NodeSpan(data []byte, id page.ID, pageSize int64) (int, error) {
 	if nodePageID(data) != id {
 		return 0, ErrInvalid
 	}
-	size := uint64(nodeImageSize(data))
+	size := nodeImageSize(data)
 	if size > MaxNodeImageSize {
 		return 0, ErrInvalid
 	}
@@ -258,7 +258,7 @@ func plainNodeHeader(data []byte, id page.ID, pageSize int64, forWAL, checksums 
 	if kind != NodeTypeLeaf && kind != NodeTypeBranch || nodePageID(data) != id {
 		return false
 	}
-	size := uint64(nodeImageSize(data))
+	size := nodeImageSize(data)
 	if size > uint64(len(data)) || forWAL && size != uint64(len(data)) {
 		return false
 	}
@@ -276,7 +276,7 @@ func nodeImage(data []byte, id page.ID, pageSize int64, forWAL, checksums bool) 
 	if err != nil {
 		return nil, err
 	}
-	size, span := nodeImageSize(data), count*int(pageSize)
+	size, span := int(nodeImageSize(data)), count*int(pageSize)
 	if forWAL {
 		if nodeChecksum(data) != 0 || len(data) != size {
 			return nil, ErrInvalid
@@ -310,7 +310,7 @@ func ValidateWALNode(data []byte, id page.ID) error {
 	if kind != NodeTypeLeaf && kind != NodeTypeBranch {
 		return ErrInvalid
 	}
-	if uint64(nodeImageSize(data)) != uint64(len(data)) {
+	if nodeImageSize(data) != uint64(len(data)) {
 		return ErrInvalid
 	}
 	return checkBody(data, true, nil)
@@ -324,7 +324,7 @@ func ReadCheckedNodeSpan(data []byte, checksums bool) (Node, error) {
 			return Node{}, err
 		}
 	}
-	size := nodeImageSize(data)
+	size := int(nodeImageSize(data))
 	return nodeFromImage(sealed(data, size))
 }
 
@@ -467,7 +467,7 @@ func CommonEntries(base, target Node, baseIndex, targetIndex, limit int) int {
 func ReadNodeImage(data []byte, id page.ID, pageSize int64, wal, checksums bool) (Node, error) {
 	var image []byte
 	if plainNodeHeader(data, id, pageSize, wal, checksums) {
-		size := nodeImageSize(data)
+		size := int(nodeImageSize(data))
 		image = sealed(data, size)
 	} else {
 		checked, err := nodeImage(data, id, pageSize, wal, checksums)
