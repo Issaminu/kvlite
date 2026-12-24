@@ -208,6 +208,17 @@ func (tx *Tx) lookupBucket(bucketName []byte) (*Bucket, error) {
 	return bucket, nil
 }
 
+// newBucket returns a handle for the bucket named name with root page root.
+// The first top-level handle of a transaction uses storage in the Tx.
+func (tx *Tx) newBucket(name []byte, root page.ID, parent *Bucket) *Bucket {
+	if parent == nil && !tx.firstBucketUsed {
+		tx.firstBucketUsed = true
+		tx.firstBucket = Bucket{tx: tx, name: name, rootPageID: root}
+		return &tx.firstBucket
+	}
+	return &Bucket{tx: tx, name: name, rootPageID: root, parentBucket: parent}
+}
+
 // loadBucket reads a bucket entry from the tree at parentRoot and opens the tree that the entry names. It returns (nil, nil) when no entry exists and [ErrIncompatibleValue] when the name belongs to a plain value.
 func (tx *Tx) loadBucket(parentRoot page.ID, bucketName []byte, parent *Bucket) (*Bucket, error) {
 	// The bucket keeps the stored name, so the lookup must return the key.
@@ -226,7 +237,7 @@ func (tx *Tx) openBucket(entry btree.Entry, parent *Bucket) (*Bucket, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Bucket{tx: tx, name: entry.Key(), rootPageID: rootPageID, parentBucket: parent}, nil
+	return tx.newBucket(entry.Key(), rootPageID, parent), nil
 }
 
 func decodeBucketRootPageID(entry btree.Entry) (page.ID, error) {

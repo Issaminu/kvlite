@@ -25,6 +25,8 @@ type Tx struct {
 	changes         uint64             // changes counts the changes to private state, so keepFailure can see whether a failed write changed the transaction.
 	failure         error              // failure is the ErrTxFailed error of the first write that failed after it changed the transaction.
 	bucket          *Bucket            // most transactions will only interact with a single bucket, we store it here instead of the [Tx.buckets] map attribute
+	firstBucket     Bucket             // firstBucket is the storage of the first top-level handle that the transaction opens, so a transaction that uses one bucket allocates no handle.
+	firstBucketUsed bool               // firstBucketUsed is true after firstBucket holds a handle. A later handle gets its own storage, so a deleted handle never changes.
 	buckets         map[string]*Bucket // created after a second top-level bucket so every caller in this tx observes the same in-memory state
 }
 
@@ -115,13 +117,28 @@ func (tx *Tx) nodeReader() btree.NodeReader {
 //
 // Do not start another transaction from fn. Use the Tx passed to fn. If fn panics, Update discards its changes before the panic continues.
 func (db *DB) Update(transaction func(tx *Tx) error) error {
+	if !db.groupsCommits() {
+		return db.updateNow(transaction)
+	}
 	if err := db.beginWriteOperation(); err != nil {
 		return err
 	}
 	defer db.endOperation()
-	if !db.memory && db.options.Synchronous == SyncFull {
-		return db.submitDurableUpdate(transaction)
+	return db.submitDurableUpdate(transaction)
+}
+
+// groupsCommits reports whether Update calls share group commits: a file database in [SyncFull] mode.
+func (db *DB) groupsCommits() bool {
+	return !db.memory && db.options.Synchronous == SyncFull
+}
+
+// updateNow is [DB.Update] for a handle that does not group commits.
+// The callback does not escape, so a caller can pass a closure that stays on its stack.
+func (db *DB) updateNow(transaction func(tx *Tx) error) error {
+	if err := db.beginWriteOperation(); err != nil {
+		return err
 	}
+	defer db.endOperation()
 	db.operationMu.Lock()
 	defer db.operationMu.Unlock()
 	return db.updateDirect(transaction)

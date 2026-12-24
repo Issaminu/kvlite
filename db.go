@@ -502,6 +502,10 @@ func (db *DB) Path() string {
 // empty value. If key names a nested bucket, Put returns
 // [ErrIncompatibleValue] instead of replacing the bucket.
 func (db *DB) Put(bucketName, key, value []byte) error {
+	// A group commit keeps the callback after the call, so only then the closure needs heap storage.
+	if !db.groupsCommits() {
+		return db.updateNow(func(tx *Tx) error { return tx.putManaged(bucketName, key, value) })
+	}
 	return db.Update(func(tx *Tx) error { return tx.putManaged(bucketName, key, value) })
 }
 
