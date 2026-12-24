@@ -77,7 +77,7 @@ jobs:
           echo "GOFLAGS=-exec=qemu-arm" >> "$GITHUB_ENV"
 
       - name: Test KVLite
-        run: go test -timeout=20m ./...
+        run: go test -timeout=10m ./...
 
   vet:
     name: Vet KVLite on linux/amd64
