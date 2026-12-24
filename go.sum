@@ -1,4 +1,4 @@
-github.com/Issaminu/blackout v0.0.0-20261224165839-866719a1da38 h1:aUhddf4KrWz9mEjQkEZEPn4tlscufj2gysC+MC7GFKM=
-github.com/Issaminu/blackout v0.0.0-20261224165839-866719a1da38/go.mod h1:G695M4fpY1DXDAe3fh98Mb+d8sfQk/V2ORewnBQau0E=
+github.com/Issaminu/blackout v0.1.0 h1:NDir+sxyehwwnmEGwasJ25M+yYOpu55XrN5o0FKfoaE=
+github.com/Issaminu/blackout v0.1.0/go.mod h1:G695M4fpY1DXDAe3fh98Mb+d8sfQk/V2ORewnBQau0E=
 golang.org/x/sys v0.29.0 h1:TPYlXGxvx1MGTn2GiZDhnjPA9wZzZeGKHHmKhHYvgaU=
 golang.org/x/sys v0.29.0/go.mod h1:/VUhepiaJMQUp4+oa/7Zr1D23ma6VTLIYjOOTFZPUcA=
