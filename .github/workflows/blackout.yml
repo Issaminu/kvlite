@@ -44,6 +44,10 @@ jobs:
           echo "Blackout seeds $start to $((start + 199)) of commit $GITHUB_SHA"
           go test ${{ matrix.parallel }} -timeout=20m -run 'TestBlackout$' -blackout.start="$start" -blackout.seeds=200 .
 
-      # TestBlackoutStress runs its clients in parallel, so the race detector checks real concurrent work here.
+      # The fixed seeds also run one goroutine at a time, so this step runs without the race detector too.
       - name: Run the fixed Blackout seeds and the other Blackout tests of KVLite
-        run: go test ${{ matrix.race }} ${{ matrix.parallel }} -timeout=20m -run '^Test(Blackout|SimulatedDisk_)' . ./internal/engine
+        run: go test ${{ matrix.parallel }} -timeout=20m -run '^TestBlackout' -skip '^TestBlackoutStress$' .
+
+      # TestBlackoutStress runs its clients in parallel, so the race detector checks real concurrent work here.
+      - name: Run the parallel stress test and the simulated-disk tests
+        run: go test -count=1 ${{ matrix.race }} ${{ matrix.parallel }} -timeout=20m -run '^(TestBlackoutStress$|TestSimulatedDisk_)' . ./internal/engine
