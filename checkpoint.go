@@ -120,6 +120,7 @@ func (db *DB) copyVisible(meta *page.Meta, targetSize int64, copyAll bool) (wal.
 	if len(records) != 0 {
 		// Mark that the main file changed so non-coherent mappings fall back to file reads.
 		db.main.writes.Add(1)
+		db.mainFileSynced = false
 	}
 	// CopyPages also syncs the WAL when records is empty, so a following truncate never removes freed pages before their commit is durable.
 	if err := db.wal.CopyPages(db.main.file, records, checksums); err != nil {
@@ -135,6 +136,7 @@ func (db *DB) copyVisible(meta *page.Meta, targetSize int64, copyAll bool) (wal.
 		if err := fileio.SyncData(db.main.file); err != nil {
 			return 0, err
 		}
+		db.mainFileSynced = true
 	}
 	return maxTxID, nil
 }
@@ -155,6 +157,7 @@ func (db *DB) shrinkMainFile(targetSize int64, copyAll, syncAfter bool) error {
 	if !copyAll && !db.detachMappingsForShrink() {
 		return nil
 	}
+	db.mainFileSynced = false
 	if err := db.main.file.Truncate(targetSize); err != nil {
 		return err
 	}
@@ -162,6 +165,7 @@ func (db *DB) shrinkMainFile(targetSize int64, copyAll, syncAfter bool) error {
 		if err := fileio.SyncData(db.main.file); err != nil {
 			return err
 		}
+		db.mainFileSynced = true
 	}
 	return nil
 }

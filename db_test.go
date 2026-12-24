@@ -2847,6 +2847,68 @@ func TestIdenticalPutCommitDependsOnSyncMode(t *testing.T) {
 	}
 }
 
+// mainSyncCountFS counts the syncs of the main file.
+// Its main file is not an *os.File value, so KVLite syncs it with its Sync method.
+type mainSyncCountFS struct {
+	fileio.OSFS
+	mainSyncs int
+}
+
+func (fsys *mainSyncCountFS) OpenFile(name string, flag int, perm os.FileMode) (fileio.File, error) {
+	file, err := fsys.OSFS.OpenFile(name, flag, perm)
+	if err != nil || strings.HasSuffix(name, "-wal") {
+		return file, err
+	}
+	return &mainSyncCountFile{File: file, fsys: fsys}, nil
+}
+
+type mainSyncCountFile struct {
+	fileio.File
+	fsys *mainSyncCountFS
+}
+
+func (file *mainSyncCountFile) Sync() error {
+	file.fsys.mainSyncs++
+	return file.File.Sync()
+}
+
+// The WAL holds every commit after the last Sync, so a Sync syncs the main file only after a checkpoint wrote it, and the directory only after a new file name.
+func TestSync_SyncsTheMainFileAndDirectoryOnlyAfterAChange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "database")
+	directorySyncs := 0
+	fsys := &mainSyncCountFS{OSFS: fileio.OSFS{SyncDirectory: func(dir *os.File) error {
+		directorySyncs++
+		return fileio.Sync(dir)
+	}}}
+	db, err := open(path, 0600, &Options{Synchronous: SyncNone}, fsys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sync := func(step string, wantMain, wantDirectory int) {
+		t.Helper()
+		mainBefore, directoryBefore := fsys.mainSyncs, directorySyncs
+		if err := db.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		if main, directory := fsys.mainSyncs-mainBefore, directorySyncs-directoryBefore; main != wantMain || directory != wantDirectory {
+			t.Fatalf("%s: Sync made %d main-file and %d directory syncs, want %d and %d", step, main, directory, wantMain, wantDirectory)
+		}
+	}
+	// The first commit creates the WAL, and Open wrote the main file without a sync.
+	createBucket(t, db, testBucketName)
+	sync("first Sync", 1, 1)
+	if err := db.Put(testBucketName, []byte("key"), []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	sync("Sync after a commit", 0, 0)
+	if err := db.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	sync("Sync after a checkpoint", 1, 0)
+	sync("Sync without a change", 0, 0)
+}
+
 func TestUpdate_AutomaticCheckpointSyncsTheWALTruncate(t *testing.T) {
 	for name, mode := range map[string]Sync{"full": SyncFull, "normal": SyncNormal} {
 		t.Run(name, func(t *testing.T) {
@@ -11652,6 +11714,13 @@ func TestSyncFailureStopsDataOperations(t *testing.T) {
 					db.wal.SetSyncFileForTesting(func() error { return nil })
 				}
 				fsys.SetFaults(true)
+				if step == "main" && mode != SyncNone {
+					// SyncNormal and SyncFull synced the main file after its last write, so Sync has no main-file sync that can fail.
+					if err := db.Sync(); err != nil {
+						t.Fatalf("Sync with a synced main file: %v", err)
+					}
+					return
+				}
 				want := ErrDatabaseWriteFailed
 				if step == "wal" {
 					want = ErrWALWriteFailed

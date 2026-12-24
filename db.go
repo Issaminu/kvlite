@@ -36,6 +36,10 @@ type DB struct {
 	// Read operations pin a snapshot of index instead, so they take no lock and do not wait for a writer.
 	index index // the committed page versions and the snapshots that read them
 	stats Stats
+	// mainFileSynced is true after a sync of the main file, until the next write or truncate of it.
+	mainFileSynced bool
+	// directorySynced is true after a sync of the database directory, until a new file name, such as a new WAL.
+	directorySynced bool
 
 	operationMu      sync.RWMutex
 	lifecycleMu      sync.RWMutex
@@ -456,15 +460,22 @@ func (db *DB) close() error {
 	return nil
 }
 
-// syncMainFile syncs the main file and its directory.
+// syncMainFile syncs the main file and its directory, each only when it changed after its last sync.
+// A new handle syncs both once, because Open and an earlier handle can have changed them without a sync.
 // The caller holds operationMu and handles failures according to its operation.
 func (db *DB) syncMainFile() error {
-	if err := fileio.SyncData(db.main.file); err != nil {
-		return fmt.Errorf("sync database file: %w", err)
+	if !db.mainFileSynced {
+		if err := fileio.SyncData(db.main.file); err != nil {
+			return fmt.Errorf("sync database file: %w", err)
+		}
+		db.mainFileSynced = true
 	}
 	// Persist the current names so a removed older WAL cannot return after a power failure.
-	if err := db.fs.SyncDir(filepath.Dir(db.path)); err != nil {
-		return fmt.Errorf("sync database directory: %w", err)
+	if !db.directorySynced {
+		if err := db.fs.SyncDir(filepath.Dir(db.path)); err != nil {
+			return fmt.Errorf("sync database directory: %w", err)
+		}
+		db.directorySynced = true
 	}
 	return nil
 }

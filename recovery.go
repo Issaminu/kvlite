@@ -123,6 +123,7 @@ func (db *DB) createWAL(fsys fileio.FS, walPath string) (fileio.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.directorySynced = false
 	return mapWALWrites(file), nil
 }
 
