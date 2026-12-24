@@ -12388,6 +12388,51 @@ func TestBucketPutBatchOwnershipAndTransactionErrors(t *testing.T) {
 	}
 }
 
+// TestBucketPutBatch_RunsKeepEveryEntry puts batches that have more entries than one run of sorted entries.
+// The second batch gives each key the value of the key before it, with bytes that the callback read from the leaves that the batch changes.
+func TestBucketPutBatch_RunsKeepEveryEntry(t *testing.T) {
+	db := OpenMemory()
+	defer db.Close()
+	const count = 700
+	key := func(index int) []byte { return fmt.Appendf(nil, "key-%04d", index) }
+	value := func(index int) []byte { return fmt.Appendf(nil, "value-%04d", index) }
+	if err := db.Update(func(tx *Tx) error {
+		bucket, err := tx.CreateBucket(testBucketName)
+		if err != nil {
+			return err
+		}
+		// Each key occurs two times in a random order, and the second value must stay.
+		random := rand.New(rand.NewSource(1124))
+		entries := make([]KeyValue, 0, 2*count)
+		for _, index := range random.Perm(count) {
+			entries = append(entries, KeyValue{key(index), []byte("replaced")})
+		}
+		for _, index := range random.Perm(count) {
+			entries = append(entries, KeyValue{key(index), value(index)})
+		}
+		if err := bucket.PutBatch(entries); err != nil {
+			return err
+		}
+		entries = entries[:0]
+		for index := 1; index < count; index++ {
+			borrowed, err := bucket.Get(key(index - 1))
+			if err != nil {
+				return err
+			}
+			entries = append(entries, KeyValue{key(index), borrowed})
+		}
+		return bucket.PutBatch(entries)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for index := range count {
+		got, err := db.Get(testBucketName, key(index))
+		if want := value(max(index-1, 0)); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("key %d: %q, want %q, error %v", index, got, want, err)
+		}
+	}
+}
+
 func ExampleDB_PutBatch() {
 	db := OpenMemory()
 	defer db.Close()

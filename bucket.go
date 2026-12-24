@@ -373,20 +373,31 @@ func (bucket *Bucket) PutBatch(entries []KeyValue) (err error) {
 		}
 		return entries[order[index]]
 	}
+	// The tree gets the sorted entries in runs, so it finds each leaf once for the entries of that leaf.
+	// A run is in the stack frame, so a batch needs no storage for it.
+	var storage [64]btree.Entry
+	run := storage[:0]
 	for index := range entries {
 		pair := at(index)
-		if index+1 < len(entries) && bytes.Equal(pair.Key, at(index+1).Key) {
+		last := index+1 == len(entries)
+		if !last && bytes.Equal(pair.Key, at(index+1).Key) {
 			continue
 		}
-		if err := bucket.putBucketEntry(btree.NewEntry(0, pair.Key, pair.Value)); err != nil {
+		run = append(run, btree.NewEntry(0, pair.Key, pair.Value))
+		if len(run) < len(storage) && !last {
+			continue
+		}
+		if err := bucket.putBucketEntry(run...); err != nil {
 			return err
 		}
+		run = run[:0]
 	}
 	return nil
 }
 
-func (bucket *Bucket) putBucketEntry(entry btree.Entry) error {
-	newRoot, err := bucket.tx.tree.PutEntry(bucket.rootPageID, entry)
+// putBucketEntry puts entries, which must be in ascending key order, into the tree of this bucket.
+func (bucket *Bucket) putBucketEntry(entries ...btree.Entry) error {
+	newRoot, err := bucket.tx.tree.PutEntries(bucket.rootPageID, entries)
 	if err != nil {
 		return err
 	}

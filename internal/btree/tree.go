@@ -165,62 +165,109 @@ func (tree *Tree) validateEntry(entry Entry) error {
 // The store keeps all edits private until the enclosing transaction commits.
 // If page allocation fails after a node changes, the caller must discard its private transaction state.
 func (tree *Tree) PutEntry(root page.ID, entry Entry) (page.ID, error) {
-	if err := tree.validateEntry(entry); err != nil {
-		return 0, err
+	return tree.PutEntries(root, []Entry{entry})
+}
+
+// PutEntries inserts or replaces entries, which must be in ascending key order, and returns the resulting root page.
+// It finds each leaf once and applies all entries of that leaf, until a change moves entries to another node.
+// For equal keys, the last entry supplies the stored value.
+// The checks and the errors of each entry are those of PutEntry. An error can come after earlier entries changed the tree.
+func (tree *Tree) PutEntries(root page.ID, entries []Entry) (page.ID, error) {
+	for _, entry := range entries {
+		if err := tree.validateEntry(entry); err != nil {
+			return 0, err
+		}
 	}
 	var frames [8]treePathStep
-	node, path, err := tree.findLeaf(root, entry.Key(), frames[:0])
-	if err != nil {
-		return 0, err
-	}
-	index, existing, found, err := node.lookupLeaf(entry.Key())
-	if err != nil {
-		return 0, err
-	}
-	if found {
-		if existing.flags&BucketLeafFlag != entry.flags&BucketLeafFlag {
-			return 0, ErrIncompatibleValue
-		}
-		if tree.SkipIdenticalPuts && existing.flags == entry.flags && bytes.Equal(existing.value, entry.value) {
-			return root, nil
-		}
-	}
-	// A large one-entry leaf need not change when a new neighboring key arrives.
-	// This is a tree split decision independent of how either node is stored.
-	if !found && entry.flags == 0 && node.EntryCount() == 1 {
-		old, err := node.Entry(0)
+	for first := 0; first < len(entries); {
+		node, path, err := tree.findLeaf(root, entries[first].key, frames[:0])
 		if err != nil {
 			return 0, err
 		}
-		if old.flags == 0 && tree.needsOwnLeaf(old) {
-			return tree.insertNeighbor(root, node, old, entry, path)
+		upper, err := upperBound(path)
+		if err != nil {
+			return 0, err
+		}
+		// private is the writable node of the leaf, from the first entry that changes the leaf.
+		var private *MutableNode
+		// moved is true after a change that can move entries to another node, so the next entry needs a new search.
+		for moved := false; !moved && first < len(entries) && (upper == nil || bytes.Compare(entries[first].key, upper) < 0); first++ {
+			entry := entries[first]
+			index, existing, found, err := node.lookupLeaf(entry.key)
+			if err != nil {
+				return 0, err
+			}
+			if found {
+				if existing.flags&BucketLeafFlag != entry.flags&BucketLeafFlag {
+					return 0, ErrIncompatibleValue
+				}
+				if tree.SkipIdenticalPuts && existing.flags == entry.flags && bytes.Equal(existing.value, entry.value) {
+					continue
+				}
+			}
+			moved = true
+			// A large one-entry leaf need not change when a new neighboring key arrives.
+			// This is a tree split decision independent of how either node is stored.
+			if !found && entry.flags == 0 && node.EntryCount() == 1 {
+				old, err := node.Entry(0)
+				if err != nil {
+					return 0, err
+				}
+				if old.flags == 0 && tree.needsOwnLeaf(old) {
+					if root, err = tree.insertNeighbor(root, node, old, entry, path); err != nil {
+						return 0, err
+					}
+					continue
+				}
+			}
+			// A new entry after the last entry of the leaf can be an append to the tree.
+			tailInsert := !found && index == node.EntryCount()
+			if private == nil {
+				if private, err = tree.store.EditNode(node.PageID()); err != nil {
+					return 0, err
+				}
+			}
+			// An entry that needs more than one page cannot share its leaf, so it goes into a leaf of its own.
+			// The splits after a put into the leaf would give the same leaves, but each split copies the large value again.
+			others := private.EntryCount()
+			if found {
+				others--
+			}
+			if others > 0 && tree.needsOwnLeaf(entry) {
+				if root, err = tree.putLargeEntry(root, private, index, found, entry, path); err != nil {
+					return 0, err
+				}
+				continue
+			}
+			prepared := leafInsert{entry: entry, index: index, found: found}
+			pageStorage := tree.borrowSplitBuffer(private, prepared)
+			private.applyInsert(prepared)
+			if err := tree.recordBucketParent(private.PageID(), entry); err != nil {
+				return 0, err
+			}
+			// A leaf that needs no split keeps its entries and its path, so the next entry can use them.
+			moved = private.NeedsSplit(tree.store.PageSize())
+			root, err = tree.finishPut(root, private, path, tailInsert)
+			tree.returnSplitBuffer(private, pageStorage)
+			if err != nil {
+				return 0, err
+			}
+			// Refresh the read-only view so the next entry in the same leaf sees the updated image slice.
+			node = private.ReadOnly()
 		}
 	}
-	// A new entry after the last entry of the leaf can be an append to the tree.
-	tailInsert := !found && index == node.EntryCount()
-	private, err := tree.store.EditNode(node.PageID())
-	if err != nil {
-		return 0, err
+	return root, nil
+}
+
+// upperBound returns the first key after the key range of the leaf at the end of path, or nil for the last leaf of the tree.
+// The result borrows a node of path.
+func upperBound(path []treePathStep) ([]byte, error) {
+	for _, step := range slices.Backward(path) {
+		if step.childIndex < step.parent.EntryCount() {
+			return step.parent.separator(step.childIndex)
+		}
 	}
-	// An entry that needs more than one page cannot share its leaf, so it goes into a leaf of its own.
-	// The splits after a put into the leaf would give the same leaves, but each split copies the large value again.
-	others := private.EntryCount()
-	if found {
-		others--
-	}
-	if others > 0 && tree.needsOwnLeaf(entry) {
-		return tree.putLargeEntry(root, private, index, found, entry, path)
-	}
-	// The private node has the entries of node, so the search result is valid for it.
-	prepared := leafInsert{entry: entry, index: index, found: found}
-	pageStorage := tree.borrowSplitBuffer(private, prepared)
-	private.applyInsert(prepared)
-	if err := tree.recordBucketParent(private.PageID(), entry); err != nil {
-		return 0, err
-	}
-	root, err = tree.finishPut(root, private, path, tailInsert)
-	tree.returnSplitBuffer(private, pageStorage)
-	return root, err
+	return nil, nil
 }
 
 // borrowSplitBuffer moves leaf to the split buffer of the store when prepared makes a leaf in a page buffer split.
@@ -535,15 +582,9 @@ func (tree *Tree) DeleteEntries(root page.ID, keys [][]byte) (page.ID, bool, err
 		if err != nil {
 			return 0, changed, err
 		}
-		var upper []byte
-		for _, step := range slices.Backward(path) {
-			if step.childIndex < step.parent.EntryCount() {
-				upper, err = step.parent.separator(step.childIndex)
-				if err != nil {
-					return 0, changed, err
-				}
-				break
-			}
+		upper, err := upperBound(path)
+		if err != nil {
+			return 0, changed, err
 		}
 		last := first
 		for last < len(ordered) && (upper == nil || bytes.Compare(ordered[last], upper) < 0) {

@@ -1599,3 +1599,120 @@ func TestTreePutLargeEntry_RecordsNewBucketParent(t *testing.T) {
 		t.Fatalf("repair of the moved bucket root: %v", err)
 	}
 }
+
+// TestTreePutEntries_SortedRunsKeepEveryKey puts sorted runs of entries into trees with small pages.
+// The runs have equal keys, keys of many leaves, many new keys for one leaf, and values larger than a page.
+func TestTreePutEntries_SortedRunsKeepEveryKey(t *testing.T) {
+	for _, pageSize := range []int64{128, 512, 4096} {
+		t.Run(fmt.Sprint(pageSize), func(t *testing.T) {
+			store := &memoryTreeStore{pageSize: pageSize, nextID: 3, nodes: make(map[page.ID]*MutableNode)}
+			tree := newTestTree(store)
+			root := NewLeafNode(2)
+			store.StageNode(root)
+			rootID := root.PageID()
+			reference := make(map[string][]byte)
+			keys := separatorTestKeys("mixed", 512)
+			random := rand.New(rand.NewSource(1124))
+			for round := range 240 {
+				// Even rounds put a range of neighbor keys, and odd rounds put random keys.
+				start := random.Intn(len(keys))
+				run := make([]Entry, 1+random.Intn(96))
+				for index := range run {
+					key := keys[(start+index)%len(keys)]
+					if round%2 == 1 {
+						key = keys[random.Intn(len(keys))]
+					}
+					value := fmt.Appendf(nil, "value-%d-%d", round, index)
+					if random.Intn(24) == 0 {
+						value = bytes.Repeat([]byte{byte(round)}, int(2*pageSize))
+					}
+					run[index] = NewEntry(0, key, value)
+				}
+				// A stable sort keeps the order of equal keys, so the last one must win.
+				slices.SortStableFunc(run, func(a, b Entry) int { return bytes.Compare(a.key, b.key) })
+				for _, entry := range run {
+					reference[string(entry.key)] = entry.value
+				}
+				var err error
+				if rootID, err = tree.Tree.PutEntries(rootID, run); err != nil {
+					t.Fatalf("round %d: %v", round, err)
+				}
+				store.dirty = nil
+				if round%8 != 0 && round != 239 {
+					continue
+				}
+				current, err := tree.node(rootID, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkSeparatorTree(t, tree, store, current, reference)
+				for _, node := range store.nodes {
+					if node.NeedsSplit(pageSize) {
+						t.Fatalf("round %d: node %d has %d entries in %d bytes", round, node.PageID(), node.EntryCount(), node.ImageSize())
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestTreePutEntries_EditsEachLeafOnce replaces every value of a tree in one sorted run.
+// The tree must ask the store for each leaf one time, and identical values must change no node.
+func TestTreePutEntries_EditsEachLeafOnce(t *testing.T) {
+	store := &countingPutStore{memoryTreeStore: &memoryTreeStore{pageSize: 4096, nextID: 3, nodes: make(map[page.ID]*MutableNode)}}
+	tree := newTestTree(store)
+	root := NewLeafNode(2)
+	store.StageNode(root)
+	entries := func(value string) []Entry {
+		run := make([]Entry, 600)
+		for index := range run {
+			run[index] = NewEntry(0, fmt.Appendf(nil, "key-%05d", index), []byte(value))
+		}
+		return run
+	}
+	rootID, err := tree.Tree.PutEntries(root.PageID(), entries("first value"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaves := 0
+	for _, node := range store.nodes {
+		if node.IsLeaf() {
+			leaves++
+		}
+	}
+	if leaves < 3 {
+		t.Fatalf("tree has %d leaves, want 3 or more", leaves)
+	}
+	store.dirty, store.writes = nil, 0
+	if got, err := tree.Tree.PutEntries(rootID, entries("other value")); err != nil || got != rootID {
+		t.Fatalf("replace: root %d, want %d, error %v", got, rootID, err)
+	}
+	if store.writes != leaves || len(store.dirty) != leaves {
+		t.Fatalf("replace: %d edits of %d nodes, want one edit of each of %d leaves", store.writes, len(store.dirty), leaves)
+	}
+	store.dirty, store.writes = nil, 0
+	tree.SkipIdenticalPuts = true
+	if got, err := tree.Tree.PutEntries(rootID, entries("other value")); err != nil || got != rootID {
+		t.Fatalf("identical: root %d, want %d, error %v", got, rootID, err)
+	}
+	if store.writes != 0 || len(store.dirty) != 0 {
+		t.Fatalf("identical: %d edits of %d nodes, want none", store.writes, len(store.dirty))
+	}
+	// A bucket entry in the run stops the run.
+	// The entries before it are in the tree.
+	if _, _, err := tree.Tree.DeleteEntry(rootID, []byte("key-00300")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := tree.Tree.PutEntry(rootID, NewEntry(BucketLeafFlag, []byte("key-00300"), page.EncodeID(900))); err != nil || got != rootID {
+		t.Fatalf("bucket entry: root %d, error %v", got, err)
+	}
+	if _, err := tree.Tree.PutEntries(rootID, entries("last value")); !errors.Is(err, ErrIncompatibleValue) {
+		t.Fatalf("run across a bucket entry: %v", err)
+	}
+	for index, want := range map[int]string{0: "last value", 299: "last value", 301: "other value", 599: "other value"} {
+		entry, found, err := tree.Tree.FindEntryRef(rootID, fmt.Appendf(nil, "key-%05d", index), false)
+		if err != nil || !found || string(entry.value) != want {
+			t.Fatalf("key %d: %q, want %q, found %t, error %v", index, entry.value, want, found, err)
+		}
+	}
+}
