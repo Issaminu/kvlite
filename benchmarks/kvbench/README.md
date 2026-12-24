@@ -1,6 +1,6 @@
 # KVBench
 
-KVBench compares KVLite, bbolt, LMDB, and Redis through their public APIs. It runs deterministic workloads, checks the stored results, and records timing, storage use, and environment details. See [benchmark results](../../BENCHMARKS.md) for recorded runs.
+KVBench compares KVLite, bbolt, LMDB, and Redis through their public APIs. It runs deterministic workloads, checks the stored results, and records timing, storage use, and environment details.
 
 KVLite, bbolt, and LMDB are embedded databases running inside the Go process. Redis runs as a separate server, so its measurements include the client, server, and network path. The suite uses each engine's native operations and identifies differences in their contracts below.
 
@@ -9,7 +9,6 @@ KVLite, bbolt, and LMDB are embedded databases running inside the Go process. Re
 Start Docker, then run from this directory. The runner builds and tests inside a pinned Go image; a host Go installation is not required.
 
 ```sh
-cd benchmarks/kvbench
 ./run-docker.sh
 ```
 

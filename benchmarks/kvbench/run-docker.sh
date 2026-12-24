@@ -12,8 +12,24 @@ readonly redis_name="${run_id}-redis"
 readonly go_name="${run_id}-go"
 suite_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly suite_dir
-repository_dir="$(cd "${suite_dir}/../.." && pwd)"
+if [[ -n "${KVLITE_DIR:-}" ]]; then
+	repository_dir="$(cd "${KVLITE_DIR}" && pwd)"
+elif [[ -f "${suite_dir}/../kvlite/go.mod" ]]; then
+	repository_dir="$(cd "${suite_dir}/../kvlite" && pwd)"
+else
+	repository_dir="$(cd "${suite_dir}/../.." && pwd)"
+fi
 readonly repository_dir
+if [[ "${suite_dir}" == "${repository_dir}/benchmarks/kvbench" ]]; then
+	container_suite_dir="/workspace/benchmarks/kvbench"
+	container_kvlite_dir="/workspace"
+	extra_suite_mount=()
+else
+	container_suite_dir="/workspace/kvbench"
+	container_kvlite_dir="/workspace/kvlite"
+	extra_suite_mount=(--mount "type=bind,source=${suite_dir},target=/workspace/kvbench,readonly")
+fi
+readonly container_suite_dir container_kvlite_dir
 results_dir="${KVBENCH_RESULTS_DIR:-/tmp/kvlite-kvbench-results}"
 usage="usage: ./run-docker.sh [light|medium|large] [--engines=kvlite,bbolt,lmdb,redis] [--workloads=focused|reads|writes|deletes|mixed|all] [--storage=tmpfs|volume] [--case=durable:BenchmarkName/scale=light/...] [--profile] [--profile-engines=kvlite,bbolt,lmdb,redis] [--skip-tests]"
 benchmark_scale="light"
@@ -314,8 +330,9 @@ start_go() {
 		"${benchmark_data_mount[@]}" \
 		--volume "${cache_volume_name}:/go-cache" \
 		--mount "type=bind,source=${results_dir},target=/benchmark-results" \
-		--mount "type=bind,source=${repository_dir},target=/workspace,readonly" \
-		--workdir /workspace/benchmarks/kvbench \
+		--mount "type=bind,source=${repository_dir},target=${container_kvlite_dir},readonly" \
+		"${extra_suite_mount[@]}" \
+		--workdir "${container_suite_dir}" \
 		"${go_image}" \
 		sleep infinity >/dev/null
 }
@@ -378,7 +395,7 @@ run_go() {
 	local engine="$2"
 	shift 2
 	docker exec \
-		--workdir /workspace/benchmarks/kvbench \
+		--workdir "${container_suite_dir}" \
 		--env GOCACHE=/go-cache/build \
 		--env GOMODCACHE=/go-cache/mod \
 		--env TMPDIR=/benchmark-data/tmp \
@@ -395,12 +412,12 @@ run_go() {
 # Keep Blackout campaigns and its own packages out of benchmark preflight.
 run_root_tests() {
 	docker exec \
-		--workdir /workspace \
+		--workdir "${container_kvlite_dir}" \
 		--env GOCACHE=/go-cache/build \
 		--env GOMODCACHE=/go-cache/mod \
 		--env TMPDIR=/tmp/kvlite-tests \
 		"${go_name}" \
-		sh -c 'mkdir -p "$GOCACHE" "$GOMODCACHE" "$TMPDIR" && exec go test -count=1 -skip "Blackout|SimulatedDisk" . ./internal/btree ./internal/checksum ./internal/fileio ./internal/page ./internal/wal'
+		sh -c 'mkdir -p "$GOCACHE" "$GOMODCACHE" "$TMPDIR" && exec go test -count=1 -skip "Blackout|SimulatedDisk" . ./internal/engine ./internal/btree ./internal/checksum ./internal/fileio ./internal/freelist ./internal/mvcc ./internal/page ./internal/wal ./tests'
 }
 
 engine_order() {
