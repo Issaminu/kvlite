@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request stops the older run.
+# Each push to main gets its own group, so no commit on main loses its result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   blackout:
     name: Blackout simulation (${{ matrix.goarch }})
