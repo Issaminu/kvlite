@@ -93,7 +93,7 @@ jobs:
         run: go vet ./...
 
   build:
-    name: Build KVLite for each cross-platform target
+    name: Build KVLite for each target without a test job
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -101,12 +101,12 @@ jobs:
         with:
           go-version: '1.26.8'
 
-      # These targets only build. The test jobs above run the tests.
+      # These targets only build. The test jobs above compile and test the other targets.
       # The loop reports every failing target before the step fails.
       - name: Build KVLite for each target
         run: |
           failed=0
-          for target in aix/ppc64 android/arm64 linux/386 linux/amd64 linux/arm linux/arm64 linux/loong64 linux/mips linux/mips64 linux/mips64le linux/mipsle linux/ppc64 linux/ppc64le linux/riscv64 linux/s390x openbsd/386 openbsd/amd64 openbsd/arm openbsd/arm64 openbsd/ppc64 openbsd/riscv64 solaris/amd64 windows/386 windows/amd64 windows/arm64; do
+          for target in aix/ppc64 android/arm64 linux/loong64 linux/mips linux/mips64 linux/mips64le linux/mipsle linux/ppc64 linux/ppc64le linux/riscv64 linux/s390x openbsd/386 openbsd/amd64 openbsd/arm openbsd/arm64 openbsd/ppc64 openbsd/riscv64 solaris/amd64; do
             echo "go build for $target"
             GOOS="${target%/*}" GOARCH="${target#*/}" go build ./... || failed=1
           done
