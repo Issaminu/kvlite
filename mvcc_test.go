@@ -304,7 +304,7 @@ func TestMVCC_OldSnapshotReadsFreedAndReusedPages(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			db := open(t)
 			value := func(index int, generation string) []byte {
-				return bytes.Repeat([]byte(fmt.Sprintf("%s-%04d|", generation, index)), 20)
+				return bytes.Repeat(fmt.Appendf(nil, "%s-%04d|", generation, index), 20)
 			}
 			fill := func(tx *Tx, name, generation string) error {
 				bucket, err := tx.CreateBucket([]byte(name))

@@ -13,7 +13,7 @@ import (
 )
 
 func indexPage(pageID page.ID, txid wal.TxID) wal.CommittedPage {
-	return wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeMeta, PageID: pageID, TxID: txid}, Payload: []byte(fmt.Sprint(txid))}
+	return wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeMeta, PageID: pageID, TxID: txid}, Payload: fmt.Append(nil, txid)}
 }
 
 func chainTxIDs(index *index, pageID page.ID) []wal.TxID {

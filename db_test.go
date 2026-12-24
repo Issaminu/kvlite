@@ -12821,11 +12821,3 @@ func separatorFileKeys(kind string, count int) [][]byte {
 	}
 	return keys
 }
-
-func (db *DB) lookupCommittedPage(id page.ID, key []byte, includeKey bool) (btree.Entry, bool, page.ID, error) {
-	node, err := db.nodeReader().ReadNode(id)
-	if err != nil {
-		return btree.Entry{}, false, 0, err
-	}
-	return node.Lookup(key, includeKey)
-}
