@@ -1,2 +1,2 @@
-# The default output directory of the Blackout runner (internal/blackout/supervisor).
+# Default output directory of the Blackout supervisor (github.com/Issaminu/blackout/supervisor).
 /blackout-results/

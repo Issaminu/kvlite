@@ -2,7 +2,7 @@
 
 A blazingly-fast embedded key/value database for Go.
 
-![Go Reference](https://pkg.go.dev/badge/github.com/Issaminu/kvlite.svg) ![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go) ![Benchmark results](https://img.shields.io/badge/benchmarks-results-2563EB) ![MIT License](https://img.shields.io/badge/license-MIT-green) ![Ask DeepWiki](https://deepwiki.com/badge.svg)
+[![Go Reference](https://pkg.go.dev/badge/github.com/Issaminu/kvlite.svg)](https://pkg.go.dev/github.com/Issaminu/kvlite) [![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go)](https://go.dev/) [![Benchmark results](https://img.shields.io/badge/benchmarks-results-2563EB)](BENCHMARKS.md) [![MIT License](https://img.shields.io/badge/license-MIT-green)](LICENSE) [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/Issaminu/kvlite)
 
 KVLite uses a paged B+ tree. It supports transactions, nested buckets, key and bucket deletion, page reuse, ordered cursors, prefix scans, range scans, and read-only database handles.
 
@@ -341,7 +341,9 @@ All synchronization modes use the WAL. Writes can continue during backups, and `
 
 ## Crash testing with Blackout
 
-Blackout is KVLite's deterministic simulation test. It runs KVLite on simulated storage, crashes the process, cuts the power, and damages the files. After each crash, it opens the database again and compares the result with a model. It is inspired by the designs of [TigerBeetle's VOPR](https://docs.tigerbeetle.com/concepts/safety/).
+[Blackout](https://github.com/Issaminu/blackout) is an engine-agnostic deterministic simulation testing framework for Go key/value stores, originally built for KVLite and inspired by [TigerBeetle's VOPR](https://docs.tigerbeetle.com/concepts/safety/). It runs KVLite on simulated storage (`blackout/disk`), crashes the process, cuts the power, and damages the files. After each crash, it opens the database again and compares the result with an exact state model.
+
+Blackout automatically detects every capability an engine supports; KVLite implements the baseline plus every optional capability (nested buckets, batch deletes, range/prefix/reverse scans, shortcuts, backups, read-only recovery, all three sync modes, WAL checkpoints, group commit, data-page checksums, bit rot, cursor invalidation, and strict API contracts).
 
 One 64-bit seed selects the database options, the workload, the time of each crash, and each decision of the simulated storage. The same seed and code give the same run, so each failure has a command that replays it.
 
@@ -436,7 +438,7 @@ Inside a callback, use `bucket.Stats()` for page counts, plain entry counts, tre
 
 A writable handle takes an exclusive file lock. Read-only handles take shared locks and can run together. `Options.LockTimeout` limits how long `Open` waits for a conflicting lock. Its zero value waits without a time limit.
 
-KVLite supports Linux, macOS, and Windows, and CI runs the tests on each of them. implements file locks for Linux, Android, macOS, the BSD systems, Solaris, illumos, and Windows. `Open` returns an unsupported-operation error on other systems, such as AIX.
+KVLite supports Linux, macOS, and Windows, and CI runs the tests on each of them. KVLite implements file locks for Linux, Android, macOS, the BSD systems, Solaris, illumos, and Windows. `Open` returns an unsupported-operation error on other systems, such as AIX.
 
 Run independent read transactions on one open database:
 
@@ -465,6 +467,7 @@ for range 2 {
 | Option                     | Default                            | Effect                                                             |
 | -------------------------- | ---------------------------------- | ------------------------------------------------------------------ |
 | `ReadOnly`                 | `false`                            | Opens a writable database and creates it when needed.              |
+| `DataPageChecksums`        | `false`                            | Enables CRC32C checksums over leaf and branch data pages for new files. |
 | `LockTimeout`              | `0`                                | Waits without a time limit for a conflicting file lock.            |
 | `Synchronous`              | `SyncFull`                         | Synchronizes log data before a non-empty update returns.           |
 | `MaxWriteBatchSize`        | `100`                              | Limits the write callbacks in one `SyncFull` WAL commit.            |
@@ -555,6 +558,11 @@ GOARCH=386 go test ./... -count=1
 GOOS=windows GOARCH=386 go vet ./...
 GOOS=linux GOARCH=arm go vet ./...
 ```
+
+## Related repositories
+
+- [Blackout](https://github.com/Issaminu/blackout) — deterministic simulation testing framework, simulated crash/power-failure storage (`blackout/disk`), and autonomous supervisor
+- [KVBench](https://github.com/Issaminu/kvbench) — reproducible benchmark suite comparing KVLite, bbolt, LMDB, and Redis
 
 ## License
 
