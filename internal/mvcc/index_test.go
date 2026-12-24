@@ -1,4 +1,4 @@
-package kvlite
+package mvcc
 
 import (
 	"fmt"
@@ -16,7 +16,7 @@ func indexPage(pageID page.ID, txid wal.TxID) wal.CommittedPage {
 	return wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeMeta, PageID: pageID, TxID: txid}, Payload: fmt.Append(nil, txid)}
 }
 
-func chainTxIDs(index *index, pageID page.ID) []wal.TxID {
+func chainTxIDs(index *Index, pageID page.ID) []wal.TxID {
 	var txids []wal.TxID
 	for version := index.newestVersion(pageID); version != nil; version = version.older.Load() {
 		txids = append(txids, version.TxID())
@@ -24,35 +24,11 @@ func chainTxIDs(index *index, pageID page.ID) []wal.TxID {
 	return txids
 }
 
-func noPatchBase(page.ID) (wal.CommittedPage, bool) {
-	return wal.CommittedPage{}, false
-}
-
-func (index *index) committedRecords() map[page.ID]wal.CommittedPage {
-	records := make(map[page.ID]wal.CommittedPage, index.Len())
-	index.forEachChain(func(pageID page.ID, table *pageTable, slot int) {
-		if version := table.newest[slot].Load(); !version.pageDeleted {
-			records[pageID] = version.Page
-		}
-	})
-	return records
-}
-
-func (index *index) versionCount() int {
-	count := 0
-	index.forEachChain(func(_ page.ID, table *pageTable, slot int) {
-		for version := table.newest[slot].Load(); version != nil; version = version.older.Load() {
-			count++
-		}
-	})
-	return count
-}
-
 // liveTxIDs returns the transaction IDs of the live snapshots, oldest first.
-func liveTxIDs(index *index) []wal.TxID {
+func liveTxIDs(index *Index) []wal.TxID {
 	var txids []wal.TxID
 	for s := index.oldest.Load(); s != nil; s = s.newer {
-		txids = append(txids, s.txid)
+		txids = append(txids, s.TxID)
 	}
 	return txids
 }
@@ -68,11 +44,11 @@ type modelVersion struct {
 func TestIndexCleanUp_MatchesModel(t *testing.T) {
 	for seed := range uint64(300) {
 		random := rand.New(rand.NewPCG(seed, 7))
-		var index index
+		var index Index
 		const pages = 12
 		model := make([][]modelVersion, pages) // newest first; never loses a version that a live snapshot reads
 		type modelPin struct {
-			pin  readPin
+			pin  ReadPin
 			txid wal.TxID
 		}
 		var pins []modelPin
@@ -93,8 +69,8 @@ func TestIndexCleanUp_MatchesModel(t *testing.T) {
 					}
 				}
 			}
-			index.publishCommit(txid, changed, retired)
-			index.publishSnapshot(&snapshot{txid: txid})
+			index.PublishCommit(txid, changed, retired)
+			index.PublishSnapshot(&Snapshot{TxID: txid})
 		}
 		live := func() []wal.TxID {
 			txids := []wal.TxID{txid}
@@ -161,19 +137,19 @@ func TestIndexCleanUp_MatchesModel(t *testing.T) {
 				commit()
 			case choice < 6:
 				what = "pin"
-				pins = append(pins, modelPin{pin: index.pinNewest(), txid: txid})
+				pins = append(pins, modelPin{pin: index.PinNewest(), txid: txid})
 			case choice < 9:
 				what = "unpin"
 				if len(pins) != 0 {
 					i := random.IntN(len(pins))
-					index.unpin(pins[i].pin)
+					index.Unpin(pins[i].pin)
 					pins = slices.Delete(pins, i, i+1)
 				}
 			default:
 				what = "drop"
 				// A checkpoint copies the versions visible to the oldest live snapshot and drops them from the index.
 				maxTxID := live()[0]
-				index.dropUpTo(maxTxID)
+				index.DropUpTo(maxTxID)
 				for pageID := range pages {
 					for i, version := range model[pageID] {
 						if version.txid <= maxTxID {
@@ -197,7 +173,7 @@ func TestIndexCleanUp_MatchesModel(t *testing.T) {
 // TestIndexCleanUp_ConcurrentReads runs read operations against a writer that commits all the time.
 // Transaction T changes page p when T is a multiple of p+1. So a snapshot knows the version of each page that it must read.
 func TestIndexCleanUp_ConcurrentReads(t *testing.T) {
-	var index index
+	var index Index
 	const pages = 16
 	const commits = 30000
 	commit := func(txid wal.TxID) {
@@ -207,8 +183,8 @@ func TestIndexCleanUp_ConcurrentReads(t *testing.T) {
 				changed = append(changed, indexPage(page.ID(pageID), txid))
 			}
 		}
-		index.publishCommit(txid, changed, nil)
-		index.publishSnapshot(&snapshot{txid: txid})
+		index.PublishCommit(txid, changed, nil)
+		index.PublishSnapshot(&Snapshot{TxID: txid})
 	}
 	commit(1)
 	var stop atomic.Bool
@@ -221,8 +197,8 @@ func TestIndexCleanUp_ConcurrentReads(t *testing.T) {
 			defer readers.Done()
 			random := rand.New(rand.NewPCG(uint64(reader), 1))
 			for !stop.Load() {
-				pin := index.pinNewest()
-				s := pin.snapshot.txid
+				pin := index.PinNewest()
+				s := pin.Snapshot.TxID
 				for range 1 + random.IntN(40) {
 					pageID := random.IntN(pages)
 					want := s / wal.TxID(pageID+1) * wal.TxID(pageID+1)
@@ -232,7 +208,7 @@ func TestIndexCleanUp_ConcurrentReads(t *testing.T) {
 						failure.CompareAndSwap(nil, &message)
 					}
 				}
-				index.unpin(pin)
+				index.Unpin(pin)
 				reads.Add(1)
 			}
 		}()
@@ -249,7 +225,7 @@ func TestIndexCleanUp_ConcurrentReads(t *testing.T) {
 	if got := liveTxIDs(&index); !slices.Equal(got, []wal.TxID{commits + 1}) {
 		t.Fatalf("live snapshots %v after the reads ended", got)
 	}
-	if count := index.versionCount(); count != pages {
+	if count := index.VersionCount(); count != pages {
 		t.Fatalf("the index keeps %d versions of %d pages after the reads ended", count, pages)
 	}
 	t.Logf("%d read operations", reads.Load())
@@ -259,7 +235,7 @@ func TestIndexCleanUp_ConcurrentReads(t *testing.T) {
 // The test keeps the transaction of the copied version of each page in mainFile, as a checkpoint keeps the image in the main file.
 // A read that finds no version in the index must find its version there.
 func TestIndexCleanUp_ConcurrentReadsAndCheckpoints(t *testing.T) {
-	var index index
+	var index Index
 	const pages = 16
 	const commits = 40000
 	var mainFile [pages]atomic.Uint64
@@ -270,17 +246,17 @@ func TestIndexCleanUp_ConcurrentReadsAndCheckpoints(t *testing.T) {
 				changed = append(changed, indexPage(page.ID(pageID), txid))
 			}
 		}
-		index.checkpointCanCopy()
-		index.publishCommit(txid, changed, nil)
-		index.publishSnapshot(&snapshot{txid: txid})
+		index.CheckpointCanCopy()
+		index.PublishCommit(txid, changed, nil)
+		index.PublishSnapshot(&Snapshot{TxID: txid})
 	}
 	checkpoint := func() {
-		maxTxID := index.oldestLive().txid
-		for _, record := range index.checkpointPages(maxTxID) {
+		maxTxID := index.OldestLive().TxID
+		for _, record := range index.CheckpointPages(maxTxID) {
 			mainFile[record.Header.PageID].Store(uint64(record.Header.TxID))
 		}
-		index.dropUpTo(maxTxID)
-		if maxTxID == index.newestTxID() {
+		index.DropUpTo(maxTxID)
+		if maxTxID == index.NewestTxID() {
 			index.Reset()
 		}
 	}
@@ -295,8 +271,8 @@ func TestIndexCleanUp_ConcurrentReadsAndCheckpoints(t *testing.T) {
 			defer readers.Done()
 			random := rand.New(rand.NewPCG(uint64(reader), 1))
 			for !stop.Load() {
-				pin := index.pinNewest()
-				s := pin.snapshot.txid
+				pin := index.PinNewest()
+				s := pin.Snapshot.TxID
 				rounds := 1 + random.IntN(8)
 				if reader%8 == 0 {
 					rounds = 2000 // a long read operation
@@ -315,7 +291,7 @@ func TestIndexCleanUp_ConcurrentReadsAndCheckpoints(t *testing.T) {
 						failure.CompareAndSwap(nil, &message)
 					}
 				}
-				index.unpin(pin)
+				index.Unpin(pin)
 				reads.Add(1)
 			}
 		}()
@@ -335,7 +311,7 @@ func TestIndexCleanUp_ConcurrentReadsAndCheckpoints(t *testing.T) {
 	if got := liveTxIDs(&index); !slices.Equal(got, []wal.TxID{commits + 1}) {
 		t.Fatalf("live snapshots %v after the reads ended", got)
 	}
-	if older := index.versionCount() - index.Len(); older != 0 {
+	if older := index.VersionCount() - index.Len(); older != 0 {
 		t.Fatalf("the index keeps %d older versions after the reads ended", older)
 	}
 	t.Logf("%d read operations", reads.Load())

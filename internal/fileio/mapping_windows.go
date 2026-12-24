@@ -1,6 +1,6 @@
 //go:build windows
 
-package kvlite
+package fileio
 
 import (
 	"os"
@@ -9,18 +9,17 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// systemMapMainFile maps the first length bytes of file for read-only access.
+// MapFile maps the first length bytes of file for read-only access.
 //
 // The file must already hold length bytes.
 // A read-only mapping cannot extend a file.
 // Windows rejects a mapping of an empty file.
-// [mainFile.mapWholeFile] maps the current file length, so it meets these conditions.
 //
 // A mapped view keeps its own reference to the mapping object.
 // This function closes the mapping handle before it returns.
 // The view then holds the last reference.
-// [systemUnmapMainFile] releases that reference.
-func systemMapMainFile(file *os.File, length int, _ bool) ([]byte, error) {
+// [UnmapFile] releases that reference.
+func MapFile(file *os.File, length int, _ bool) ([]byte, error) {
 	if length <= 0 {
 		return nil, os.ErrInvalid
 	}
@@ -57,22 +56,22 @@ func systemMapMainFile(file *os.File, length int, _ bool) ([]byte, error) {
 	// MapViewOfFile returns the base address of the view as a uintptr.
 	// The address belongs to the operating system, not to the Go heap.
 	// The garbage collector never moves or frees it.
-	// It stays valid until systemUnmapMainFile runs.
+	// It stays valid until UnmapFile runs.
 	base := *(*unsafe.Pointer)(unsafe.Pointer(&address))
 	return unsafe.Slice((*byte)(base), length), nil
 }
 
-// systemUnmapMainFile releases one mapped view.
-// The caller must pass the complete slice that [systemMapMainFile] returned.
-func systemUnmapMainFile(data []byte) error {
+// UnmapFile releases one mapped view.
+// The caller must pass the complete slice that [MapFile] returned.
+func UnmapFile(data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}
 	return windows.UnmapViewOfFile(uintptr(unsafe.Pointer(&data[0])))
 }
 
-// Windows does not guarantee that file writes update an existing mapped view.
-const systemMappingFollowsWrites = false
+// MappingFollowsWrites is false on Windows because file writes are not guaranteed to update an existing mapped view.
+const MappingFollowsWrites = false
 
-// WAL writes use the file on Windows.
-const systemMappingAllowsWrites = false
+// MappingAllowsWrites is false on Windows; WAL writes use the file directly.
+const MappingAllowsWrites = false

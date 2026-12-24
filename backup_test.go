@@ -148,7 +148,7 @@ func TestBackupReadOnlyWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Keep the main file and WAL as they are after a process exit.
-	if err := db.main.unmapAll(); err != nil {
+	if err := db.main.UnmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.closeFiles(); err != nil {
@@ -671,7 +671,7 @@ func TestBackup_CheckpointBetweenSaveAndStat(t *testing.T) {
 	if err := db.Put(testBucketName, []byte("large"), value); err != nil {
 		t.Fatal(err)
 	}
-	db.main.file = &statHookFile{File: db.main.file, afterStat: db.Checkpoint}
+	db.main.File = &statHookFile{File: db.main.File, afterStat: db.Checkpoint}
 	backupPath := filepath.Join(dir, "backup")
 	if err := db.Backup(backupPath); err != nil {
 		t.Fatalf("backup with a checkpoint after its size check: %v", err)

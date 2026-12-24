@@ -16,6 +16,7 @@ import (
 
 	"github.com/Issaminu/kvlite/internal/btree"
 	"github.com/Issaminu/kvlite/internal/fileio"
+	"github.com/Issaminu/kvlite/internal/mvcc"
 	"github.com/Issaminu/kvlite/internal/page"
 	"github.com/Issaminu/kvlite/internal/wal"
 )
@@ -23,15 +24,15 @@ import (
 // newTestMemoryDB returns a memory database handle with meta whose index holds only root.
 func newTestMemoryDB(meta *page.Meta, root *btree.MutableNode) *DB {
 	db := &DB{memory: true}
-	db.index.maxUnreadImages = int(maxImageBufferBytes / meta.PageSize())
-	db.index.push(root.PageID(), &pageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: root.PageID(), TxID: 1}, Payload: copyImageForTest(root)}})
+	db.index.SetMaxUnreadImages(int(maxImageBufferBytes / meta.PageSize()))
+	db.index.Push(root.PageID(), &mvcc.PageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: root.PageID(), TxID: 1}, Payload: copyImageForTest(root)}})
 	db.publishSnapshot(1, meta, nil)
 	return db
 }
 
 // memoryNode returns the committed node of a memory database at id, or nil.
 func memoryNode(db *DB, id page.ID) *btree.MutableNode {
-	version := db.index.Lookup(id, db.index.newestTxID())
+	version := db.index.Lookup(id, db.index.NewestTxID())
 	if version == nil {
 		return nil
 	}
@@ -44,18 +45,7 @@ func memoryNode(db *DB, id page.ID) *btree.MutableNode {
 func activeSnapshotReaders(db *DB) int64 {
 	db.operationMu.Lock()
 	defer db.operationMu.Unlock()
-	// Count the live snapshots that a read operation uses: every replaced one, and the newest when it is pinned.
-	var readers int64
-	db.index.cleanMu.Lock()
-	defer db.index.cleanMu.Unlock()
-	for s := db.index.oldest.Load(); s != nil; s = s.newer {
-		if s != db.index.newest.Load() {
-			readers += max(s.reads.remaining.Load(), 1)
-		} else if s.reads.pinned() {
-			readers++
-		}
-	}
-	return readers
+	return db.index.ActiveReaders()
 }
 
 // newParking returns a channel that parks a transaction callback and a function that releases it once.
@@ -593,7 +583,7 @@ func TestMVCC_OldVersionsLeaveTheIndex(t *testing.T) {
 				}
 			}
 			db.operationMu.Lock()
-			pinned := db.index.versionCount() - db.index.Len()
+			pinned := db.index.VersionCount() - db.index.Len()
 			db.operationMu.Unlock()
 			if pinned == 0 || pinned > 10 {
 				// The old snapshot keeps one older version of each changed page. Snapshots between the rounds had no readers.
@@ -609,7 +599,7 @@ func TestMVCC_OldVersionsLeaveTheIndex(t *testing.T) {
 				}
 			}
 			db.operationMu.Lock()
-			older := db.index.versionCount() - db.index.Len()
+			older := db.index.VersionCount() - db.index.Len()
 			db.operationMu.Unlock()
 			// Only the snapshot of the last commit is live. It can read one older version of each page that the last commit changed.
 			if older > 3 {
@@ -696,7 +686,7 @@ func TestMVCC_RecoveryAfterPartialCheckpoint(t *testing.T) {
 
 	// Leave the files as a process exit does, without a checkpoint.
 	db.operationMu.Lock()
-	err = errors.Join(db.main.unmapAll(), db.closeFiles())
+	err = errors.Join(db.main.UnmapAll(), db.closeFiles())
 	db.operationMu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -847,11 +837,11 @@ func TestMVCC_CheckpointAfterPageReuseWithAMiddleSnapshot(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	oldest := db.index.pinNewest()
+	oldest := db.index.PinNewest()
 	oldestPinned := true
 	defer func() {
 		if oldestPinned {
-			db.index.unpin(oldest)
+			db.index.Unpin(oldest)
 		}
 	}()
 	// Deleting bucket b frees its root page, and a large value in bucket a takes that page as a continuation page.
@@ -861,8 +851,8 @@ func TestMVCC_CheckpointAfterPageReuseWithAMiddleSnapshot(t *testing.T) {
 	if err := db.Put([]byte("a"), []byte("k"), bytes.Repeat([]byte("v"), int(db.committedMeta().PageSize())+100)); err != nil {
 		t.Fatal(err)
 	}
-	middle := db.index.pinNewest()
-	defer db.index.unpin(middle)
+	middle := db.index.PinNewest()
+	defer db.index.Unpin(middle)
 	// A small value frees the continuation page again, and the root of bucket c reuses it.
 	if err := db.Put([]byte("a"), []byte("k"), []byte("small")); err != nil {
 		t.Fatal(err)
@@ -873,7 +863,7 @@ func TestMVCC_CheckpointAfterPageReuseWithAMiddleSnapshot(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	db.index.unpin(oldest)
+	db.index.Unpin(oldest)
 	oldestPinned = false
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("checkpoint after page reuse: %v", err)
@@ -908,14 +898,14 @@ func TestMVCC_CloseWaitsForTheCheckpointOfTheLastBatch(t *testing.T) {
 	// Pinned old snapshots give the checkpoint snapshots to remove from the map.
 	var pins []readPin
 	for index := range 128 {
-		pins = append(pins, db.index.pinNewest())
+		pins = append(pins, db.index.PinNewest())
 		if err := db.Put(testBucketName, []byte("key"), []byte{byte(index)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	gate := &writeGateFile{File: db.main.file, entered: make(chan struct{}), resume: make(chan struct{})}
+	gate := &writeGateFile{File: db.main.File, entered: make(chan struct{}), resume: make(chan struct{})}
 	db.operationMu.Lock()
-	db.main.file = gate
+	db.main.File = gate
 	db.wal.SetCheckpointThresholdBytes(1)
 	db.operationMu.Unlock()
 	// This write returns, and its checkpoint then stops in its first main-file write.
@@ -930,10 +920,10 @@ func TestMVCC_CloseWaitsForTheCheckpointOfTheLastBatch(t *testing.T) {
 	}
 	time.Sleep(5 * time.Millisecond)
 	for _, pin := range pins[1:] {
-		db.index.unpin(pin)
+		db.index.Unpin(pin)
 	}
 	close(gate.resume)
-	db.index.unpin(pins[0])
+	db.index.Unpin(pins[0])
 	if err := <-closed; err != nil {
 		t.Fatal(err)
 	}

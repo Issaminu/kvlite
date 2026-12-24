@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/Issaminu/kvlite/internal/btree"
+	"github.com/Issaminu/kvlite/internal/fileio"
 	"github.com/Issaminu/kvlite/internal/page"
 	"github.com/Issaminu/kvlite/internal/wal"
 )
@@ -11,7 +12,7 @@ import (
 var (
 	ErrPathRequired         = errors.New("path required")                       // ErrPathRequired means Open or Backup received an empty path.
 	ErrDatabaseNotOpen      = errors.New("database not open")                   // ErrDatabaseNotOpen means the DB is closed. Data operations and Checkpoint return it after Close.
-	ErrDatabaseLocked       = errors.New("database is locked")                  // ErrDatabaseLocked means Open did not acquire a conflicting database-file lock before the configured positive timeout expired.
+	ErrDatabaseLocked       = fileio.ErrLocked                                  // ErrDatabaseLocked means Open did not acquire a conflicting database-file lock before the configured positive timeout expired.
 	ErrInvalid              = page.ErrInvalid                                   // ErrInvalid means that stored data is damaged or not valid, or that an argument such as an Options field is not valid.
 	ErrVersionMismatch      = page.ErrVersionMismatch                           // ErrVersionMismatch means the database file or its write-ahead log uses a format version that this KVLite version cannot read.
 	ErrChecksum             = page.ErrChecksum                                  // ErrChecksum means stored bytes do not match their checksum. The data is damaged.

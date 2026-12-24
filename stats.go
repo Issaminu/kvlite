@@ -76,9 +76,9 @@ func (db *DB) Stats() (Stats, error) {
 	defer db.operationMu.RUnlock()
 
 	// The read lock stops commits, so the newest snapshot holds the committed state for the whole call.
-	committed := db.index.newestSnapshot()
+	committed := db.index.NewestSnapshot()
 	result := db.stats
-	result.PageSize = int(committed.meta.PageSize())
+	result.PageSize = int(committed.Meta.PageSize())
 	var err error
 	result.DataSize, err = db.logicalFileSize()
 	if err != nil {
@@ -86,7 +86,7 @@ func (db *DB) Stats() (Stats, error) {
 	}
 	if db.wal != nil {
 		stats := db.wal.Stats()
-		info, err := db.main.file.Stat()
+		info, err := db.main.File.Stat()
 		if err != nil {
 			return Stats{}, err
 		}
@@ -95,17 +95,17 @@ func (db *DB) Stats() (Stats, error) {
 		if err != nil {
 			return Stats{}, err
 		}
-		result.WALPageCount = db.index.committedPageCount(committed.meta.PageSize())
+		result.WALPageCount = db.index.CommittedPageCount(committed.Meta.PageSize())
 		result.WALBytesSinceCheckpoint = stats.BytesSinceCheckpoint
 		result.CheckpointThresholdBytes = stats.CheckpointThresholdBytes
 		result.WALBytesWritten = stats.TotalBytesWritten
 		result.WALCommitCount = stats.CommitCount
 		result.CheckpointCount = stats.CheckpointCount
 	}
-	result.AllocatedPageCount = committed.allocation.allocatedPageCount()
-	result.LastPageID = uint64(committed.meta.LastPage())
+	result.AllocatedPageCount = committed.Allocation.AllocatedPageCount()
+	result.LastPageID = uint64(committed.Meta.LastPage())
 	result.ReusablePageCount = result.LastPageID + 1 - result.AllocatedPageCount
-	result.AllocationMetadataPageCount = uint64(len(committed.allocation.segments))
+	result.AllocationMetadataPageCount = uint64(committed.Allocation.SegmentCount())
 	return result, nil
 }
 

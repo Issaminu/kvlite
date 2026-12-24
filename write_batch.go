@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/Issaminu/kvlite/internal/btree"
+	"github.com/Issaminu/kvlite/internal/freelist"
 	"github.com/Issaminu/kvlite/internal/page"
 )
 
@@ -48,7 +49,7 @@ type writeResult struct {
 type writeBatchState struct {
 	meta       *page.Meta
 	dirty      map[page.ID]*btree.MutableNode
-	allocation *allocationChanges
+	allocation *freelist.Changes
 	metaDirty  bool
 	tree       btree.Tree
 }
@@ -156,7 +157,7 @@ func (db *DB) runWriteBatch(requests []*writeRequest, allowYield bool) bool {
 		}
 		return false
 	}
-	state := writeBatchState{meta: db.index.newestSnapshot().meta}
+	state := writeBatchState{meta: db.index.NewestSnapshot().Meta}
 	// A single caller makes batches of one request, so the first result needs no heap storage.
 	var firstResult [1]writeResult
 	results := firstResult[:0]
@@ -179,7 +180,7 @@ func (db *DB) runWriteBatch(requests []*writeRequest, allowYield bool) bool {
 			results = append(results, result)
 			tx.keepSpareMaps()
 		} else {
-			transactionChangedState := len(tx.store.dirty) > 0 || tx.metaDirty || (tx.allocationOwned && tx.allocation.changed())
+			transactionChangedState := len(tx.store.dirty) > 0 || tx.metaDirty || (tx.allocationOwned && tx.allocation.Changed())
 			result.dependsOnCommit = hasPendingWrites || transactionChangedState
 			results = append(results, result)
 			if !transactionChangedState {
@@ -246,7 +247,7 @@ func (db *DB) runWriteBatch(requests []*writeRequest, allowYield bool) bool {
 // The page buffer of the earlier node then goes back to the pool, and the next callback copies its nodes into pooled buffers.
 // Without this, each callback of a batch gets new storage for each node that it changes.
 func (db *DB) mergeCallbackNodes(batch, callback map[page.ID]*btree.MutableNode) {
-	pageSize := db.index.newestSnapshot().meta.PageSize()
+	pageSize := db.index.NewestSnapshot().Meta.PageSize()
 	for id, node := range callback {
 		if earlier, ok := batch[id]; ok {
 			if buffer := earlier.ReplacedPageBuffer(node, pageSize); buffer != nil {

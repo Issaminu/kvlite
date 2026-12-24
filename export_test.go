@@ -6,6 +6,7 @@ import (
 
 	"github.com/Issaminu/kvlite/internal/btree"
 	"github.com/Issaminu/kvlite/internal/fileio"
+	"github.com/Issaminu/kvlite/internal/freelist"
 	"github.com/Issaminu/kvlite/internal/page"
 )
 
@@ -89,8 +90,8 @@ func BlackoutAbandon(db *DB) {
 	db.lifecycleMu.Unlock()
 	db.operationMu.Lock()
 	// After a simulated restart the mapping is already gone, so an error is expected.
-	_ = db.main.unmapAll()
-	db.main.mapping.Store(nil)
+	_ = db.main.UnmapAll()
+	db.main.ClearMapping()
 	db.operationMu.Unlock()
 }
 
@@ -145,15 +146,15 @@ func BlackoutDataPageChecksums(db *DB) bool {
 // readNodePages returns the pages of one node in the main file, through the current mapping, in the newest committed state.
 // Tests call it while no write runs, so the mapped bytes stay valid.
 func (db *DB) readNodePages(pageID page.ID) ([]byte, error) {
-	return db.main.readNodePages(db.index.newestSnapshot(), pageID)
+	return snapshotReadNodePages(db.index.NewestSnapshot(), pageID)
 }
 
 // committedMeta returns the metadata of the newest snapshot.
 func (db *DB) committedMeta() *page.Meta {
-	return db.index.newestSnapshot().meta
+	return db.index.NewestSnapshot().Meta
 }
 
 // committedAllocation returns the allocation bitmap of the newest snapshot.
-func (db *DB) committedAllocation() *allocationBitmap {
-	return db.index.newestSnapshot().allocation
+func (db *DB) committedAllocation() *freelist.Bitmap {
+	return db.index.NewestSnapshot().Allocation
 }

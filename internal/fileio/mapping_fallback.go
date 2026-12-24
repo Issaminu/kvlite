@@ -1,6 +1,6 @@
 //go:build !aix && !darwin && !dragonfly && !freebsd && !linux && !netbsd && !solaris && !windows
 
-package kvlite
+package fileio
 
 import (
 	"errors"
@@ -8,17 +8,18 @@ import (
 	"os"
 )
 
-// Without a mapping, reads use the file.
+// MapFile returns ErrUnsupported on platforms without safe memory-mapped file I/O.
 // OpenBSD builds this file: it has no unified buffer cache, so a mapping can show old pages after a write to the file.
 // SQLite also disables memory-mapped I/O on OpenBSD, because it is known to not work there (sqliteInt.h).
-func systemMapMainFile(*os.File, int, bool) ([]byte, error) {
+func MapFile(*os.File, int, bool) ([]byte, error) {
 	return nil, fmt.Errorf("main-file mapping: %w", errors.ErrUnsupported)
 }
 
-func systemUnmapMainFile([]byte) error {
+// UnmapFile does nothing on platforms without memory-mapped file I/O.
+func UnmapFile([]byte) error {
 	return nil
 }
 
-const systemMappingFollowsWrites = false
+const MappingFollowsWrites = false
 
-const systemMappingAllowsWrites = false
+const MappingAllowsWrites = false

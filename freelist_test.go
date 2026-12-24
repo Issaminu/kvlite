@@ -8,11 +8,12 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/Issaminu/kvlite/internal/btree"
+	"github.com/Issaminu/kvlite/internal/fileio"
+	"github.com/Issaminu/kvlite/internal/freelist"
 	"github.com/Issaminu/kvlite/internal/page"
 	"github.com/Issaminu/kvlite/internal/wal"
 )
@@ -38,7 +39,7 @@ func (db *DB) validatePageOwnershipWith(readNode func(page.ID) (*btree.MutableNo
 		if _, exists := visited[pageID]; exists {
 			return fmt.Errorf("tree page %d has more than one owner: %w", pageID, ErrInvalid)
 		}
-		if !db.committedAllocation().allocated(pageID) {
+		if !db.committedAllocation().Allocated(pageID) {
 			return fmt.Errorf("allocation bitmap marks reachable page %d free: %w", pageID, ErrInvalid)
 		}
 		visited[pageID] = struct{}{}
@@ -51,7 +52,7 @@ func (db *DB) validatePageOwnershipWith(readNode func(page.ID) (*btree.MutableNo
 			if _, exists := visited[id]; exists {
 				return fmt.Errorf("continuation page %d has more than one owner: %w", id, ErrInvalid)
 			}
-			if !db.committedAllocation().allocated(id) {
+			if !db.committedAllocation().Allocated(id) {
 				return fmt.Errorf("reachable continuation page %d is free: %w", id, ErrInvalid)
 			}
 			visited[id] = struct{}{}
@@ -73,16 +74,16 @@ func (db *DB) validatePageOwnershipWith(readNode func(page.ID) (*btree.MutableNo
 		}
 	}
 
-	allocatedPages := db.committedAllocation().allocatedPageCount()
-	reservedPages := uint64(2 + len(db.committedAllocation().segments))
+	allocatedPages := db.committedAllocation().AllocatedPageCount()
+	reservedPages := uint64(2 + db.committedAllocation().SegmentCount())
 	if allocatedPages < reservedPages {
 		return fmt.Errorf("allocation bitmap marks %d pages used, want at least %d: %w", allocatedPages, reservedPages, ErrInvalid)
 	}
 	if uint64(len(visited)) == allocatedPages-reservedPages {
 		return nil
 	}
-	for pageID := firstTreePageID; pageID <= db.committedMeta().LastPage(); pageID++ {
-		if !db.committedAllocation().allocated(pageID) || db.committedAllocation().isSegmentPage(pageID) {
+	for pageID := freelist.FirstTreePageID; pageID <= db.committedMeta().LastPage(); pageID++ {
+		if !db.committedAllocation().Allocated(pageID) || db.committedAllocation().IsSegmentPage(pageID) {
 			continue
 		}
 		if _, reachable := visited[pageID]; !reachable {
@@ -90,128 +91,6 @@ func (db *DB) validatePageOwnershipWith(readNode func(page.ID) (*btree.MutableNo
 		}
 	}
 	return fmt.Errorf("tree owns %d pages, allocation bitmap marks %d tree pages used: %w", len(visited), allocatedPages-reservedPages, ErrInvalid)
-}
-
-func TestAllocationChangesPageRecordsOnlyIncludeChangedSegments(t *testing.T) {
-	bitmap := newAllocationBitmap(4096)
-	id := page.NewMeta(4096).Root() + 1
-	changes := newAllocationChanges(bitmap)
-	changes.markAllocated(id)
-	if got := changes.pageRecords(); len(got) != 1 || got[0].PageID != firstAllocationSegmentID || !bytes.Equal(got[0].Payload, changes.segment(0).data) {
-		t.Fatalf("changed allocation pages: got %+v", got)
-	}
-	if got := newAllocationChanges(bitmap).pageRecords(); len(got) != 0 {
-		t.Fatalf("unchanged allocation pages: got %+v", got)
-	}
-	changes.release(id)
-	if got := changes.pageRecords(); len(got) != 0 {
-		t.Fatalf("restored allocation page: got %+v", got)
-	}
-}
-
-// TestAllocationChangesPublishKeepsTheEarlierBitmap publishes allocation changes and checks that the bitmap of the earlier commit stays unchanged.
-// A snapshot reads the bitmap of its own commit while later commits publish new bitmaps.
-func TestAllocationChangesPublishKeepsTheEarlierBitmap(t *testing.T) {
-	earlier := newAllocationBitmap(4096)
-	segments := len(earlier.segments)
-	first := page.NewMeta(4096).Root() + 1
-	changes := newAllocationChanges(earlier)
-	changes.markAllocated(first)
-	changes.addSegment()
-	later := changes.publish()
-	if earlier.allocated(first) || len(earlier.segments) != segments {
-		t.Fatal("publish changed the earlier bitmap")
-	}
-	if !later.allocated(first) || len(later.segments) != segments+earlier.segmentsPerGroup() {
-		t.Fatal("the published bitmap lost a change")
-	}
-}
-
-func TestAllocationChangesCloneIsIndependent(t *testing.T) {
-	bitmap := newAllocationBitmap(4096)
-	first := page.NewMeta(4096).Root() + 1
-	changes := newAllocationChanges(bitmap)
-	changes.markAllocated(first)
-
-	clone := changes.clone()
-	clone.markAllocated(first + 1)
-
-	if bitmap.allocated(first) {
-		t.Fatal("private allocation changed the committed bitmap")
-	}
-	if changes.allocated(first + 1) {
-		t.Fatal("cloned allocation changed its parent")
-	}
-	if !clone.allocated(first + 1) {
-		t.Fatal("clone did not record its allocation")
-	}
-}
-
-func TestAllocationChangesReusesFreePageAndRetiresTailPage(t *testing.T) {
-	bitmap := newAllocationBitmap(4096)
-	first := page.NewMeta(4096).Root() + 1
-	bitmap.markAllocated(first)
-	bitmap.markAllocated(first + 1)
-	changes := newAllocationChanges(bitmap)
-	changes.release(first)
-
-	if got, err := changes.allocate(first + 1); err != nil || got != first {
-		t.Fatalf("reused page: got %d, error %v; want page %d", got, err, first)
-	}
-	if changes.pagesReused != 1 {
-		t.Fatalf("reused pages: got %d, want 1", changes.pagesReused)
-	}
-	if err := changes.retire(first + 1); err != nil {
-		t.Fatal(err)
-	}
-	if changes.pagesRetired != 1 {
-		t.Fatalf("retired pages: got %d, want 1", changes.pagesRetired)
-	}
-	meta := page.NewMeta(4096)
-	meta.SetLastPage(first + 1)
-	if !changes.finalize(meta) {
-		t.Fatal("finalize did not lower the last page")
-	}
-	if got := meta.LastPage(); got != first {
-		t.Fatalf("last page: got %d, want %d", got, first)
-	}
-	if changes.tailPagesRemoved != 1 {
-		t.Fatalf("removed tail pages: got %d, want 1", changes.tailPagesRemoved)
-	}
-	if changes.allocated(first + 1) {
-		t.Fatal("retired tail page is still allocated")
-	}
-}
-
-func TestAllocationFinalizeTracksRemovedTailSegment(t *testing.T) {
-	const pageSize = 4096
-	bitmap := newAllocationBitmap(pageSize)
-	bitmap.addSegment()
-	firstRemoved := bitmap.segmentsPerGroup()
-	head := bitmap.segmentPageID(firstRemoved)
-	highest := head + page.ID(bitmap.segmentsPerGroup())
-	bitmap.markAllocated(highest)
-	changes := newAllocationChanges(bitmap)
-	if err := changes.retire(highest); err != nil {
-		t.Fatal(err)
-	}
-	meta := page.NewMeta(pageSize)
-	meta.SetLastPage(highest)
-	changes.finalize(meta)
-	for index := firstRemoved; index < len(bitmap.segments); index++ {
-		id := bitmap.segmentPageID(index)
-		if _, found := changes.obsoleteWALPages[id]; !found {
-			t.Fatalf("removed allocation page %d was not recorded", id)
-		}
-	}
-	if got := meta.LastPage(); got != meta.Root() {
-		t.Fatalf("last page: got %d, want root %d", got, meta.Root())
-	}
-	clone := changes.clone()
-	delete(clone.obsoleteWALPages, head)
-	if _, found := changes.obsoleteWALPages[head]; !found {
-		t.Fatal("clone changed the original obsolete page set")
-	}
 }
 
 func TestReadAllocationBitmapReadsNewDatabase(t *testing.T) {
@@ -226,11 +105,11 @@ func TestReadAllocationBitmapReadsNewDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(bitmap.segments) != bitmap.segmentsPerGroup() || bitmap.allocatedPageCount() != uint64(page.AllocationSegmentPages(db.committedMeta().PageSize()))+3 {
-		t.Fatalf("new database allocation: %d segments, %d used pages", len(bitmap.segments), bitmap.allocatedPageCount())
+	if bitmap.SegmentCount() != bitmap.SegmentsPerGroup() || bitmap.AllocatedPageCount() != uint64(page.AllocationSegmentPages(db.committedMeta().PageSize()))+3 {
+		t.Fatalf("new database allocation: %d segments, %d used pages", bitmap.SegmentCount(), bitmap.AllocatedPageCount())
 	}
-	if bitmap.segments[0].firstFreeBit != db.committedMeta().Root()+1 {
-		t.Fatalf("first free bit: got %d, want %d", bitmap.segments[0].firstFreeBit, db.committedMeta().Root()+1)
+	if bitmap.FirstFreeBit(0) != db.committedMeta().Root()+1 {
+		t.Fatalf("first free bit: got %d, want %d", bitmap.FirstFreeBit(0), db.committedMeta().Root()+1)
 	}
 }
 
@@ -242,30 +121,30 @@ func TestReadAllocationBitmapReadsOnlySegmentPages(t *testing.T) {
 	}
 	defer file.Close()
 
-	bitmap := newAllocationBitmap(pageSize)
-	bitmap.addSegment()
+	bitmap := freelist.NewBitmap(pageSize)
+	bitmap.AddSegment()
 	meta := page.NewMeta(pageSize)
-	lastIndex := len(bitmap.segments) - 1
-	meta.SetLastPage(bitmap.segmentPageID(lastIndex))
+	lastIndex := bitmap.SegmentCount() - 1
+	meta.SetLastPage(bitmap.SegmentPageID(lastIndex))
 	meta.RefreshChecksum()
-	for index := range bitmap.segments {
-		pageID := bitmap.segmentPageID(index)
-		if _, err := file.WriteAt(bitmap.encodeSegment(index), int64(pageID)*pageSize); err != nil {
+	for index := range bitmap.SegmentCount() {
+		pageID := bitmap.SegmentPageID(index)
+		if _, err := file.WriteAt(bitmap.EncodeSegment(index), int64(pageID)*pageSize); err != nil {
 			t.Fatal(err)
 		}
 	}
-	db := &DB{main: mainFile{file: file}}
+	db := &DB{main: fileio.MainFile{File: file}}
 	loaded, err := db.readAllocationBitmap(meta, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(loaded.segments) != 2*bitmap.segmentsPerGroup() || !loaded.allocated(meta.LastPage()) {
-		t.Fatalf("loaded allocation: %d segments, last page %d allocated: %t", len(loaded.segments), meta.LastPage(), loaded.allocated(meta.LastPage()))
+	if loaded.SegmentCount() != 2*bitmap.SegmentsPerGroup() || !loaded.Allocated(meta.LastPage()) {
+		t.Fatalf("loaded allocation: %d segments, last page %d allocated: %t", loaded.SegmentCount(), meta.LastPage(), loaded.Allocated(meta.LastPage()))
 	}
 
-	valid := bitmap.encodeSegment(lastIndex)
+	valid := bitmap.EncodeSegment(lastIndex)
 	data := slices.Clone(valid)
-	data[allocationHeaderSize] ^= 1
+	data[freelist.HeaderSize] ^= 1
 	if _, err := file.WriteAt(data, int64(meta.LastPage())*pageSize); err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +165,7 @@ func TestReadAllocationBitmapRejectsMissingTail(t *testing.T) {
 	defer file.Close()
 
 	meta := page.NewMeta(512)
-	db := &DB{main: mainFile{file: file}}
+	db := &DB{main: fileio.MainFile{File: file}}
 	if _, err := db.readAllocationBitmap(meta, nil); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("missing allocation page: got %v, want invalid file error", err)
 	}
@@ -303,19 +182,19 @@ func TestReadAllocationBitmapAcceptsCommittedWALTail(t *testing.T) {
 	meta := page.NewMeta(db.committedMeta().PageSize())
 	meta.SetLastPage(meta.Root() + 1)
 	meta.RefreshChecksum()
-	oldBitmap := newAllocationBitmap(meta.PageSize())
-	bitmap := newAllocationBitmap(meta.PageSize())
-	bitmap.markAllocated(meta.LastPage())
+	oldBitmap := freelist.NewBitmap(meta.PageSize())
+	bitmap := freelist.NewBitmap(meta.PageSize())
+	bitmap.MarkAllocated(meta.LastPage())
 	records := []wal.WALRecord{
-		{Header: wal.RecordHeader{Type: wal.RecordTypeAllocation, PageID: firstAllocationSegmentID}, Payload: oldBitmap.encodeSegment(0)},
-		{Header: wal.RecordHeader{Type: wal.RecordTypeAllocation, PageID: firstAllocationSegmentID}, Payload: bitmap.encodeSegment(0)},
+		{Header: wal.RecordHeader{Type: wal.RecordTypeAllocation, PageID: freelist.FirstSegmentID}, Payload: oldBitmap.EncodeSegment(0)},
+		{Header: wal.RecordHeader{Type: wal.RecordTypeAllocation, PageID: freelist.FirstSegmentID}, Payload: bitmap.EncodeSegment(0)},
 		{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: meta.LastPage()}},
 	}
 	loaded, err := db.readAllocationBitmap(meta, records)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !loaded.allocated(meta.LastPage()) {
+	if !loaded.Allocated(meta.LastPage()) {
 		t.Fatalf("WAL tail page %d is free", meta.LastPage())
 	}
 }
@@ -336,7 +215,7 @@ func TestAllocationBitmapSurvivesPutAndReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 			lastPage := db.committedMeta().LastPage()
-			if !db.committedAllocation().allocated(lastPage) {
+			if !db.committedAllocation().Allocated(lastPage) {
 				t.Fatalf("new page %d is not allocated", lastPage)
 			}
 			if err := db.Close(); err != nil {
@@ -348,7 +227,7 @@ func TestAllocationBitmapSurvivesPutAndReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reopened.Close()
-			if !reopened.committedAllocation().allocated(lastPage) {
+			if !reopened.committedAllocation().Allocated(lastPage) {
 				t.Fatalf("reopened page %d is not allocated", lastPage)
 			}
 			value, err := reopened.Get([]byte("bucket"), []byte("key"))
@@ -370,10 +249,10 @@ func TestAllocationBitmapUsesCommittedWALOnReadOnlyOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	lastPage := db.committedMeta().LastPage()
-	if _, found := db.index.patchBase(firstAllocationSegmentID); !found {
+	if _, found := db.index.PatchBase(freelist.FirstSegmentID); !found {
 		t.Fatal("write did not put the allocation page in the WAL")
 	}
-	if err := db.main.unmapAll(); err != nil {
+	if err := db.main.UnmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.closeFiles(); err != nil {
@@ -385,7 +264,7 @@ func TestAllocationBitmapUsesCommittedWALOnReadOnlyOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer readOnly.Close()
-	if !readOnly.committedAllocation().allocated(lastPage) {
+	if !readOnly.committedAllocation().Allocated(lastPage) {
 		t.Fatalf("read-only open marks WAL page %d free", lastPage)
 	}
 	value, err := readOnly.Get([]byte("bucket"), []byte("key"))
@@ -401,12 +280,12 @@ func TestOpenRejectsDamagedWALAllocationBeforeCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	pageSize := db.committedMeta().PageSize()
-	damaged := slices.Clone(db.committedAllocation().encodeSegment(0))
-	damaged[allocationHeaderSize] ^= 1
-	if err := db.persist(nil, []wal.AllocationRecord{{PageID: firstAllocationSegmentID, Payload: damaged}}, nil); err != nil {
+	damaged := slices.Clone(db.committedAllocation().EncodeSegment(0))
+	damaged[freelist.HeaderSize] ^= 1
+	if err := db.persist(nil, []wal.AllocationRecord{{PageID: freelist.FirstSegmentID, Payload: damaged}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.main.unmapAll(); err != nil {
+	if err := db.main.UnmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.closeFiles(); err != nil {
@@ -425,10 +304,10 @@ func TestOpenRejectsDamagedWALAllocationBeforeCheckpoint(t *testing.T) {
 	}
 	defer file.Close()
 	mainPage := make([]byte, pageSize)
-	if _, err := file.ReadAt(mainPage, int64(firstAllocationSegmentID)*pageSize); err != nil {
+	if _, err := file.ReadAt(mainPage, int64(freelist.FirstSegmentID)*pageSize); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyAllocationPage(mainPage, pageSize, firstAllocationSegmentID); err != nil {
+	if err := freelist.VerifyPage(mainPage, pageSize, freelist.FirstSegmentID); err != nil {
 		t.Fatalf("failed open damaged the main allocation page: %v", err)
 	}
 }
@@ -462,7 +341,7 @@ func TestDeleteReusesRetiredPageAfterReopen(t *testing.T) {
 			}
 			createBucket(t, db, []byte("tail"))
 			lastPage := db.committedMeta().LastPage()
-			usedPages := db.committedAllocation().allocatedPageCount()
+			usedPages := db.committedAllocation().AllocatedPageCount()
 			if err := db.Update(func(tx *Tx) error {
 				bucket, err := tx.Bucket([]byte("data"))
 				if err != nil {
@@ -477,7 +356,7 @@ func TestDeleteReusesRetiredPageAfterReopen(t *testing.T) {
 			}); !errors.Is(err, errDiscardTx) {
 				t.Fatalf("rolled-back page retirement: got %v, want callback error", err)
 			}
-			if got := db.committedAllocation().allocatedPageCount(); got != usedPages {
+			if got := db.committedAllocation().AllocatedPageCount(); got != usedPages {
 				t.Fatalf("used pages after rollback: got %d, want %d", got, usedPages)
 			}
 			if valueAfterRollback, err := db.Get([]byte("data"), []byte{1}); err != nil || !bytes.Equal(valueAfterRollback, value) {
@@ -505,7 +384,7 @@ func TestDeleteReusesRetiredPageAfterReopen(t *testing.T) {
 				if db.index.Len() == 0 {
 					t.Fatal("delete did not leave committed WAL pages for recovery")
 				}
-				if err := db.main.unmapAll(); err != nil {
+				if err := db.main.UnmapAll(); err != nil {
 					t.Fatal(err)
 				}
 				if err := db.closeFiles(); err != nil {
@@ -528,8 +407,8 @@ func TestDeleteReusesRetiredPageAfterReopen(t *testing.T) {
 			}
 
 			var freePage page.ID
-			for pageID := firstTreePageID; pageID <= lastPage; pageID++ {
-				if !db.committedAllocation().allocated(pageID) {
+			for pageID := freelist.FirstTreePageID; pageID <= lastPage; pageID++ {
+				if !db.committedAllocation().Allocated(pageID) {
 					freePage = pageID
 					break
 				}
@@ -796,8 +675,8 @@ func TestDeleteRemovesRetiredTreePagesFromWAL(t *testing.T) {
 			if after.PagesRetired <= before.PagesRetired {
 				t.Fatal("delete did not retire a tree page")
 			}
-			for pageID, record := range db.index.committedRecords() {
-				if record.Header.Type == wal.RecordTypeNode && !db.committedAllocation().allocated(pageID) {
+			for pageID, record := range db.index.CommittedRecords() {
+				if record.Header.Type == wal.RecordTypeNode && !db.committedAllocation().Allocated(pageID) {
 					t.Fatalf("WAL kept retired tree page %d", pageID)
 				}
 			}
@@ -834,7 +713,7 @@ func TestCheckRejectsReachablePageMarkedFree(t *testing.T) {
 		t.Fatalf("check valid database: %v", err)
 	}
 	pageSize := db.committedMeta().PageSize()
-	pagesPerSegment := db.committedAllocation().pagesPerSegment()
+	pagesPerSegment := db.committedAllocation().PagesPerSegment()
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -844,13 +723,13 @@ func TestCheckRejectsReachablePageMarkedFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	segment := make([]byte, pageSize)
-	if _, err := file.ReadAt(segment, int64(firstAllocationSegmentID)*pageSize); err != nil {
+	if _, err := file.ReadAt(segment, int64(freelist.FirstSegmentID)*pageSize); err != nil {
 		_ = file.Close()
 		t.Fatal(err)
 	}
-	clearAllocationBit(segment[allocationHeaderSize:], childPageID%pagesPerSegment)
-	sealAllocationPage(segment)
-	if _, err := file.WriteAt(segment, int64(firstAllocationSegmentID)*pageSize); err != nil {
+	freelist.ClearBit(segment[freelist.HeaderSize:], childPageID%pagesPerSegment)
+	freelist.SealPage(segment)
+	if _, err := file.WriteAt(segment, int64(freelist.FirstSegmentID)*pageSize); err != nil {
 		_ = file.Close()
 		t.Fatal(err)
 	}
@@ -901,11 +780,11 @@ func TestCheckRejectsAllocatedPageWithoutOwner(t *testing.T) {
 		t.Fatalf("check valid database: %v", err)
 	}
 
-	for pageID := firstTreePageID; pageID <= db.committedMeta().LastPage(); pageID++ {
-		if db.committedAllocation().allocated(pageID) || db.committedAllocation().isSegmentPage(pageID) {
+	for pageID := freelist.FirstTreePageID; pageID <= db.committedMeta().LastPage(); pageID++ {
+		if db.committedAllocation().Allocated(pageID) || db.committedAllocation().IsSegmentPage(pageID) {
 			continue
 		}
-		db.committedAllocation().markAllocated(pageID)
+		db.committedAllocation().MarkAllocated(pageID)
 		if err := db.validatePageOwnership(); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("check page %d with no owner: got %v, want ErrInvalid", pageID, err)
 		}
@@ -917,17 +796,17 @@ func TestCheckRejectsAllocatedPageWithoutOwner(t *testing.T) {
 func TestAllocationReopensAndReusesPageFromSecondSegment(t *testing.T) {
 	const pageSize int64 = 4096
 	path := filepath.Join(t.TempDir(), "database")
-	bitmap := newAllocationBitmap(pageSize)
+	bitmap := freelist.NewBitmap(pageSize)
 	// Fill the first segment in a sparse file. This avoids writing thousands of tree pages.
-	for index := range bitmap.segments[0].bitmapBits() {
-		bitmap.segments[0].bitmapBits()[index] = 0xff
+	seg0 := bitmap.SegmentData(0)[freelist.HeaderSize:]
+	for index := range seg0 {
+		seg0[index] = 0xff
 	}
-	bitmap.segments[0].firstFreeBit = bitmap.pagesPerSegment()
 	// The next logical frame is in the same physical bitmap group.
-	secondPage := bitmap.pagesPerSegment()
+	secondPage := bitmap.PagesPerSegment()
 	highPage := secondPage + 1
 	// Keep a used page after secondPage so that secondPage is an interior free page.
-	bitmap.markAllocated(highPage)
+	bitmap.MarkAllocated(highPage)
 
 	meta := page.NewMeta(pageSize)
 	meta.SetLastPage(highPage)
@@ -942,9 +821,9 @@ func TestAllocationReopensAndReusesPageFromSecondSegment(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for index := range bitmap.segments {
-		pageID := bitmap.segmentPageID(index)
-		if _, err := file.WriteAt(bitmap.encodeSegment(index), int64(pageID)*pageSize); err != nil {
+	for index := range bitmap.SegmentCount() {
+		pageID := bitmap.SegmentPageID(index)
+		if _, err := file.WriteAt(bitmap.EncodeSegment(index), int64(pageID)*pageSize); err != nil {
 			_ = file.Close()
 			t.Fatal(err)
 		}
@@ -1029,7 +908,7 @@ func TestDeleteWALFailureKeepsTreeAndAllocationState(t *testing.T) {
 	if err := db.checkpointWAL(); err != nil {
 		t.Fatal(err)
 	}
-	allocationBefore := slices.Clone(db.committedAllocation().encodeSegment(0))
+	allocationBefore := slices.Clone(db.committedAllocation().EncodeSegment(0))
 	lastPageBefore := db.committedMeta().LastPage()
 	wantErr := errors.New("WAL sync failed")
 	db.wal.SetSyncFileForTesting(func() error { return wantErr })
@@ -1049,7 +928,7 @@ func TestDeleteWALFailureKeepsTreeAndAllocationState(t *testing.T) {
 		t.Fatalf("delete commit: got %v, want %v", err, wantErr)
 	}
 	db.wal.SetSyncFileForTesting(nil)
-	if !bytes.Equal(db.committedAllocation().encodeSegment(0), allocationBefore) {
+	if !bytes.Equal(db.committedAllocation().EncodeSegment(0), allocationBefore) {
 		t.Fatal("failed delete commit changed allocation state")
 	}
 	if db.committedMeta().LastPage() != lastPageBefore {
@@ -1078,7 +957,7 @@ func TestOpenRejectsCorruptAllocationSegment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	offset := int64(firstAllocationSegmentID)*pageSize + pageSize - 1
+	offset := int64(freelist.FirstSegmentID)*pageSize + pageSize - 1
 	if _, err := file.WriteAt([]byte{0xff}, offset); err != nil {
 		_ = file.Close()
 		t.Fatal(err)
@@ -1164,321 +1043,6 @@ func TestBucketDeleteIsVisibleInsideTransactionAndAfterCommit(t *testing.T) {
 	}
 }
 
-func TestHighestSetBitMatchesBitWalk(t *testing.T) {
-	check := func(data []byte) {
-		t.Helper()
-		want := -1
-		for index, value := range data {
-			for bit := range 8 {
-				if value&(1<<bit) != 0 {
-					want = index*8 + bit
-				}
-			}
-		}
-		got, found := highestSetBit(data)
-		if found != (want >= 0) || found && got != want {
-			t.Fatalf("length=%d: got (%d, %t), want bit %d", len(data), got, found, want)
-		}
-	}
-	check(nil)
-	for length := 0; length <= 65; length++ {
-		data := make([]byte, length)
-		check(data)
-		for bit := range length * 8 {
-			data[bit/8] |= 1 << (bit % 8)
-			check(data)
-			data[0] |= 1
-			check(data)
-			clear(data)
-		}
-	}
-	for _, length := range []int{4080, 4081, 4096, 4097, 16368} {
-		data := make([]byte, length)
-		check(data)
-		for _, bit := range []int{0, 1, 7, 8, 63, 64, length * 4, length*8 - 1} {
-			data[bit/8] |= 1 << (bit % 8)
-			check(data)
-			clear(data)
-		}
-		for index := range data {
-			data[index] = 0xff
-		}
-		check(data)
-	}
-}
-
-func TestHighestAllocatedMatchesOverlayBitWalk(t *testing.T) {
-	for _, pageSize := range []int64{64, 128, 4096} {
-		t.Run(fmt.Sprint(pageSize), func(t *testing.T) {
-			bitmap := &allocationBitmap{pageSize: pageSize, groupSegments: 1, segments: make([]allocationSegment, 3)}
-			for index := range bitmap.segments {
-				bitmap.segments[index].data = make([]byte, pageSize)
-			}
-			pages := bitmap.pagesPerSegment()
-			changes := newAllocationChanges(bitmap)
-			walk := func(count int, segment func(int) *allocationSegment) page.ID {
-				for index := count - 1; index >= 0; index-- {
-					data := segment(index).bitmapBits()
-					for bit := len(data)*8 - 1; bit >= 0; bit-- {
-						if data[bit/8]&(1<<uint(bit%8)) != 0 {
-							return page.ID(index)*pages + page.ID(bit)
-						}
-					}
-				}
-				return page.Meta1ID
-			}
-			check := func() {
-				t.Helper()
-				if got, want := bitmap.highestAllocated(), walk(len(bitmap.segments), func(index int) *allocationSegment { return &bitmap.segments[index] }); got != want {
-					t.Fatalf("committed highest=%d, want %d", got, want)
-				}
-				if got, want := changes.highestAllocated(), walk(changes.segmentCount, changes.segment); got != want {
-					t.Fatalf("private highest=%d, want %d", got, want)
-				}
-			}
-			check()
-			for _, id := range []page.ID{0, 1, pages - 1, pages, pages + 1, 2*pages - 1} {
-				bitmap.markAllocated(id)
-				check()
-			}
-			changes = newAllocationChanges(bitmap)
-			clear(changes.writableSegment(1).bitmapBits())
-			check()
-			if got := bitmap.highestAllocated(); got != 2*pages-1 {
-				t.Fatalf("private clear changed committed highest: %d", got)
-			}
-			for _, id := range []page.ID{2 * pages, 2*pages + 63, 3*pages - 1} {
-				changes.markAllocated(id)
-				check()
-			}
-			changes.segmentCount = 2
-			check()
-			changes.segmentCount = 4
-			changes.dirtySegments[3] = &allocationSegment{data: make([]byte, pageSize)}
-			changes.markAllocated(4*pages - 1)
-			check()
-		})
-	}
-}
-
-func TestAllocationSpanAvoidsReservedStorage(t *testing.T) {
-	bitmap := newAllocationBitmap(4096)
-	changes := newAllocationChanges(bitmap)
-	last := page.NewMeta(bitmap.pageSize).LastPage()
-	head, err := changes.allocateSpan(last, 4)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for step := range page.ID(4) {
-		if !changes.allocated(head+step) || changes.isSegmentPage(head+step) {
-			t.Fatal("span uses free or reserved storage")
-		}
-	}
-	if err := changes.retire(head + 1); err != nil {
-		t.Fatal(err)
-	}
-	other, err := changes.allocate(head + 3)
-	if err != nil || other == head+1 {
-		t.Fatalf("retired page reused before publication: %d, %v", other, err)
-	}
-	for index := range bitmap.segments {
-		for at := range bitmap.segments[index].bitmapBits() {
-			bitmap.segments[index].bitmapBits()[at] = 0xff
-		}
-		bitmap.segments[index].firstFreeBit = bitmap.pagesPerSegment()
-	}
-	changes = newAllocationChanges(bitmap)
-	boundary := bitmap.pagesPerGroup()
-	head, err = changes.allocateSpan(boundary-2, 4)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if head != boundary+page.AllocationSegmentPages(bitmap.pageSize) {
-		t.Fatalf("span head=%d crosses allocation storage", head)
-	}
-	for step := page.ID(0); step < page.AllocationSegmentPages(bitmap.pageSize); step++ {
-		if !changes.allocated(boundary+step) || !changes.isSegmentPage(boundary+step) {
-			t.Fatal("new allocation span is not reserved")
-		}
-	}
-}
-
-func TestAllocationSpanSearchReusesEarlierSpace(t *testing.T) {
-	for _, test := range []struct {
-		name       string
-		firstCount int
-		nextCount  int
-		holeStart  page.ID
-		holeCount  int
-		freePage   page.ID
-		want       page.ID
-	}{
-		{"freed page completes earlier span", 6, 6, 20, 5, 25, 20},
-		{"smaller request fits earlier gap", 6, 5, 20, 5, 0, 20},
-		{"freed page completes large span", 128, 128, 20, 127, 147, 20},
-		{"search start cannot be negative", 128, 128, 2, 127, 1, 1},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			bitmap := newAllocationBitmap(16384)
-			root := page.NewMeta(bitmap.pageSize).Root()
-			last := root + 512
-			for id := root + 1; id <= last; id++ {
-				bitmap.markAllocated(id)
-			}
-			changes := newAllocationChanges(bitmap)
-			for offset := 0; offset < test.holeCount; offset++ {
-				changes.release(root + test.holeStart + page.ID(offset))
-			}
-			head, err := changes.allocateSpan(last, test.firstCount)
-			if err != nil || head != last+1 {
-				t.Fatalf("initial span: got %d, error %v; want %d", head, err, last+1)
-			}
-			last = head + page.ID(test.firstCount) - 1
-			if test.freePage != 0 {
-				changes.release(root + test.freePage)
-			}
-			head, err = changes.allocateSpan(last, test.nextCount)
-			if err != nil || head != root+test.want {
-				t.Fatalf("earlier span: got %d, error %v; want %d", head, err, root+test.want)
-			}
-		})
-	}
-
-	t.Run("later release keeps earlier search position", func(t *testing.T) {
-		bitmap := newAllocationBitmap(16384)
-		root := page.NewMeta(bitmap.pageSize).Root()
-		last := root + 512
-		for id := root + 1; id <= last; id++ {
-			bitmap.markAllocated(id)
-		}
-		changes := newAllocationChanges(bitmap)
-		for _, start := range []page.ID{root + 20, root + 40} {
-			for offset := range page.ID(6) {
-				changes.release(start + offset)
-			}
-		}
-		head, err := changes.allocateSpan(last, 6)
-		if err != nil || head != root+20 {
-			t.Fatalf("first span: got %d, error %v; want %d", head, err, root+20)
-		}
-		changes.release(root + 400)
-		head, err = changes.allocateSpan(last, 6)
-		if err != nil || head != root+40 {
-			t.Fatalf("next span: got %d, error %v; want %d", head, err, root+40)
-		}
-	})
-}
-
-func TestAllocationFramesUseIndependentPageImages(t *testing.T) {
-	bitmap := newAllocationBitmap(4096)
-	if len(bitmap.segments) != bitmap.segmentsPerGroup() {
-		t.Fatal("initial bitmap group has an incomplete frame count")
-	}
-	for index := range bitmap.segments {
-		if len(bitmap.segments[index].data) != int(bitmap.pageSize) {
-			t.Fatal("bitmap frame is not one page")
-		}
-		if err := verifyAllocationPage(bitmap.encodeSegment(index), bitmap.pageSize, bitmap.segmentPageID(index)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	original := slices.Clone(bitmap.segments[1].data)
-	changes := newAllocationChanges(bitmap)
-	changes.markAllocated(bitmap.pagesPerSegment() + 7)
-	records := changes.pageRecords()
-	if len(records) != 1 || records[0].PageID != bitmap.segmentPageID(1) || len(records[0].Payload) != int(bitmap.pageSize) {
-		t.Fatal("one changed bitmap bit did not produce exactly one page image")
-	}
-	if !bytes.Equal(bitmap.segments[1].data, original) || &changes.segment(1).data[0] == &bitmap.segments[1].data[0] {
-		t.Fatal("private frame change modified or borrowed its committed frame")
-	}
-	if err := verifyAllocationPage(records[0].Payload, bitmap.pageSize, records[0].PageID); err != nil {
-		t.Fatal(err)
-	}
-	if err := verifyAllocationPage(append(slices.Clone(records[0].Payload), records[0].Payload...), bitmap.pageSize, records[0].PageID); !errors.Is(err, page.ErrInvalid) {
-		t.Fatal("multi-page allocation record was accepted")
-	}
-}
-
-func TestAllocationFinalizeKeepsInteriorRetirementAndReclaimsTail(t *testing.T) {
-	bitmap := newAllocationBitmap(4096)
-	meta := page.NewMeta(bitmap.pageSize)
-	root := meta.Root()
-	for offset := page.ID(1); offset <= 3; offset++ {
-		bitmap.markAllocated(root + offset)
-	}
-	meta.SetLastPage(root + 3)
-	changes := newAllocationChanges(bitmap)
-	if err := changes.retire(root + 1); err != nil {
-		t.Fatal(err)
-	}
-	if changes.finalize(meta) || meta.LastPage() != root+3 {
-		t.Fatal("interior retirement moved the live data tail")
-	}
-	if changes.allocated(root+1) || !changes.allocated(root+3) {
-		t.Fatal("interior retirement changed the wrong allocation bits")
-	}
-	if !bitmap.allocated(root + 1) {
-		t.Fatal("private retirement changed committed allocation")
-	}
-	bitmap = changes.publish()
-	changes = newAllocationChanges(bitmap)
-	if err := changes.retire(root + 3); err != nil {
-		t.Fatal(err)
-	}
-	if !changes.finalize(meta) || meta.LastPage() != root+2 {
-		t.Fatal("retired data tail was not reclaimed")
-	}
-	if changes.tailPagesRemoved != 1 {
-		t.Fatalf("reclaimed tail=%d", changes.tailPagesRemoved)
-	}
-}
-
-func TestAllocationSegmentFitsMaximumNode(t *testing.T) {
-	for _, size := range []int64{64, 128, 512, 4096, 16384, 65536} {
-		span := int64(page.AllocationSegmentPages(size))
-		available := span*(size-allocationHeaderSize)*8 - span - 2
-		needed := (int64(btree.MaxValueSize) + int64(btree.MaxKeySize) + 128 + size - 1) / size
-		if span <= 0 || available < needed {
-			t.Fatalf("page size %d leaves %d pages, need %d", size, available, needed)
-		}
-	}
-}
-
-func TestAllocationNodeSpanCrossesLogicalFrame(t *testing.T) {
-	bitmap := newAllocationBitmap(4096)
-	boundary := bitmap.pagesPerSegment()
-	for index := range bitmap.segments[0].bitmapBits() {
-		bitmap.segments[0].bitmapBits()[index] = 0xff
-	}
-	clearAllocationBit(bitmap.segments[0].bitmapBits(), boundary-2)
-	clearAllocationBit(bitmap.segments[0].bitmapBits(), boundary-1)
-	bitmap.segments[0].firstFreeBit = boundary - 2
-	bitmap.markAllocated(boundary + 2)
-	changes := newAllocationChanges(bitmap)
-	head, err := changes.allocateSpan(boundary+2, 4)
-	if err != nil || head != boundary-2 {
-		t.Fatalf("cross-frame span=%d error=%v", head, err)
-	}
-	for offset := range page.ID(4) {
-		if !changes.allocated(head+offset) || changes.isSegmentPage(head+offset) {
-			t.Fatal("cross-frame span has invalid ownership")
-		}
-	}
-	if changes.pagesReused != 4 || len(changes.dirtySegments) != 2 {
-		t.Fatal("cross-frame allocation did not update both logical frames")
-	}
-	bitmap.markAllocated(boundary - 2)
-	bitmap.markAllocated(boundary - 1)
-	grow := newAllocationChanges(bitmap)
-	if !grow.extendSpan(boundary-2, 2, 4, boundary+2) {
-		t.Fatal("logical frame boundary blocked in-place growth")
-	}
-	if len(grow.dirtySegments) != 1 || !grow.allocated(boundary+1) {
-		t.Fatal("growth did not limit copy-on-write to the changed frame")
-	}
-}
-
 func TestNativeUnchangedSpansStillFinalizeRetirement(t *testing.T) {
 	db := OpenMemory()
 	defer db.Close()
@@ -1514,7 +1078,7 @@ func TestNativeUnchangedSpansStillFinalizeRetirement(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if db.committedAllocation().allocated(retired) || db.committedMeta().LastPage() != last || db.committedMeta().Root() != root {
+	if db.committedAllocation().Allocated(retired) || db.committedMeta().LastPage() != last || db.committedMeta().Root() != root {
 		t.Fatal("unchanged-span commit lost retirement or moved the live tail")
 	}
 	got, err := db.Get([]byte("data"), []byte("key"))
@@ -1548,7 +1112,7 @@ func TestNativeNodeSpanRepairsNestedRootAndKeepsRollbackPrivate(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if !db.committedAllocation().allocated(oldHead + 1) {
+	if !db.committedAllocation().Allocated(oldHead + 1) {
 		t.Fatal("fixture did not block in-place growth")
 	}
 	original := memoryNode(db, oldHead)
@@ -1582,7 +1146,7 @@ func TestNativeNodeSpanRepairsNestedRootAndKeepsRollbackPrivate(t *testing.T) {
 	if original.PageID() != oldHead || string(original.EntryAt(0).Value()) != "old" {
 		t.Fatal("relocation changed the original node")
 	}
-	if db.committedAllocation().allocated(oldHead) {
+	if db.committedAllocation().Allocated(oldHead) {
 		t.Fatal("old span stayed allocated")
 	}
 	if err := db.View(func(tx *Tx) error {
@@ -1630,7 +1194,7 @@ func TestNativeNodeSpanMovesCatalogRoot(t *testing.T) {
 	if db.committedMeta().Root() == oldRoot.PageID() {
 		t.Fatal("catalog relocation did not publish its metadata root")
 	}
-	if oldRoot.PageID() != firstAllocationSegmentID+page.AllocationSegmentPages(db.committedMeta().PageSize()) || oldRoot.EntryCount() != 0 {
+	if oldRoot.PageID() != freelist.FirstSegmentID+page.AllocationSegmentPages(db.committedMeta().PageSize()) || oldRoot.EntryCount() != 0 {
 		t.Fatal("catalog relocation changed the committed original")
 	}
 	if err := db.View(func(tx *Tx) error { _, err := tx.Bucket(name); return err }); err != nil {
@@ -1738,7 +1302,7 @@ func TestNativeNodeSpanRepairsUnchangedBranch(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if !db.committedAllocation().allocated(oldHead + 1) {
+	if !db.committedAllocation().Allocated(oldHead + 1) {
 		t.Fatal("fixture did not block the leaf span")
 	}
 	value := bytes.Repeat([]byte{'g'}, int(db.committedMeta().PageSize())*2)
@@ -1752,7 +1316,7 @@ func TestNativeNodeSpanRepairsUnchangedBranch(t *testing.T) {
 	if err != nil || !bytes.Equal(got, value) {
 		t.Fatalf("branch child after move: %v", err)
 	}
-	if db.committedAllocation().allocated(oldHead) {
+	if db.committedAllocation().Allocated(oldHead) {
 		t.Fatal("moved leaf head remained allocated")
 	}
 	if err := db.validatePageOwnership(); err != nil {
@@ -1801,7 +1365,7 @@ func TestNativeNodeSpanGrowsAndShrinksInPlace(t *testing.T) {
 		t.Fatal("growth changed the committed original")
 	}
 	for offset := page.ID(0); offset <= extraPages; offset++ {
-		if !db.committedAllocation().allocated(head + offset) {
+		if !db.committedAllocation().Allocated(head + offset) {
 			t.Fatal("grown span contains a free page")
 		}
 	}
@@ -1814,7 +1378,7 @@ func TestNativeNodeSpanGrowsAndShrinksInPlace(t *testing.T) {
 		t.Fatal("shrink did not retain the head and reclaim the tail")
 	}
 	for offset := page.ID(1); offset <= extraPages; offset++ {
-		if db.committedAllocation().allocated(head + offset) {
+		if db.committedAllocation().Allocated(head + offset) {
 			t.Fatal("surplus pages remain allocated")
 		}
 	}
@@ -1933,7 +1497,7 @@ func TestNativeNodeSpanBatchParentChanges(t *testing.T) {
 				t.Fatalf("relocated leaf through its new parent: %v", err)
 			}
 			view := &DB{}
-			view.publishSnapshot(1, prepared.meta, prepared.allocation.publish())
+			view.publishSnapshot(1, prepared.meta, prepared.allocation.Publish())
 			if err := view.validatePageOwnershipWith(probe.store.decodedNode); err != nil {
 				t.Fatal(err)
 			}
@@ -1992,235 +1556,77 @@ func TestNativeNodeSpanBatchCatalogRootCollapse(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := &DB{}
-	view.publishSnapshot(1, prepared.meta, prepared.allocation.publish())
+	view.publishSnapshot(1, prepared.meta, prepared.allocation.Publish())
 	if err := view.validatePageOwnershipWith(probe.store.decodedNode); err != nil {
 		t.Fatal(err)
 	}
 }
 
 // TestAllocationBitmapOwnsNodePagesChecksAllBits covers byte and word boundaries.
-func TestAllocationBitmapOwnsNodePagesChecksAllBits(t *testing.T) {
-	bitmap := newAllocationBitmap(4096)
-	start := page.NewMeta(4096).Root() + 1
-	for _, count := range []int{1, 2, 7, 8, 9, 17, 63, 64, 65, 128, 257} {
-		for offset := range page.ID(8) {
-			head := start + offset
-			for i := range count {
-				bitmap.markAllocated(head + page.ID(i))
-			}
-			if !bitmap.ownsNodePages(head, count) {
-				t.Fatalf("allocated span %d+%d was rejected", head, count)
-			}
-			for i := range count {
-				id := head + page.ID(i)
-				segment := bitmap.writableSegment(bitmap.segmentIndex(id))
-				clearAllocationBit(segment.bitmapBits(), id%bitmap.pagesPerSegment())
-				if bitmap.ownsNodePages(head, count) {
-					t.Fatalf("span accepted free tail page %d", id)
-				}
-				setAllocationBit(segment.bitmapBits(), id%bitmap.pagesPerSegment())
-			}
-		}
-	}
-	for _, test := range []struct {
-		head  page.ID
-		count int
-	}{{0, 1}, {firstAllocationSegmentID, 1}, {firstAllocationSegmentID + 1, 1}, {bitmap.pagesPerGroup(), 1}, {start, 0}, {^page.ID(0), 1}, {^page.ID(0), 2}, {bitmap.pagesPerGroup() - 1, 2}} {
-		if bitmap.ownsNodePages(test.head, test.count) {
-			t.Fatalf("invalid span %+v was accepted", test)
-		}
-	}
-}
 
-// Data can cross a logical bitmap frame because all metadata frames stay at the group start.
-func TestAllocationBitmapOwnsNodePagesAcrossFrames(t *testing.T) {
-	bitmap := newAllocationBitmap(4096)
-	head := bitmap.pagesPerSegment() - 7
-	for i := range 20 {
-		bitmap.markAllocated(head + page.ID(i))
-	}
-	if !bitmap.ownsNodePages(head, 20) {
-		t.Fatal("span across bitmap frames was rejected")
-	}
-	middle := bitmap.pagesPerSegment() + 3
-	segment := bitmap.writableSegment(bitmap.segmentIndex(middle))
-	clearAllocationBit(segment.bitmapBits(), middle%bitmap.pagesPerSegment())
-	if bitmap.ownsNodePages(head, 20) {
-		t.Fatal("missing bit in second frame was ignored")
-	}
-}
-
-func TestReleaseWordMatchesIndividualPages(t *testing.T) {
-	for _, size := range []int64{128, 4096} {
-		t.Run(fmt.Sprint(size), func(t *testing.T) {
-			base := newAllocationBitmap(size)
-			base.addSegment()
-			checkReleaseWords(t, base)
-		})
-	}
-	// A component fixture with a 72-bit frame exercises the scalar boundary fallback.
-	t.Run("unaligned-frame", func(t *testing.T) {
-		base := &allocationBitmap{pageSize: 25, groupSegments: 1}
-		base.addSegment()
-		base.addSegment()
-		base.markAllocated(page.Meta0ID)
-		base.markAllocated(page.Meta1ID)
-		checkReleaseWords(t, base)
-	})
-}
-
-func checkReleaseWords(t *testing.T, base *allocationBitmap) {
-	t.Helper()
-	width := base.pagesPerSegment()
-	coverage := width * page.ID(len(base.segments))
-	dataStart := firstAllocationSegmentID + page.ID(base.segmentsPerGroup())
-	heads := []page.ID{0, 64, (dataStart + 63) / 64 * 64, (width - 1) / 64 * 64,
-		width / 64 * 64, base.pagesPerGroup() / 64 * 64, (coverage - 1) / 64 * 64, (coverage + 63) / 64 * 64}
-	for _, head := range heads {
-		for bit := range page.ID(64) {
-			id := head + bit
-			if id < coverage && bit%3 != 0 && !base.isSegmentPage(id) {
-				base.markAllocated(id)
-			}
-		}
-	}
-	snapshot := make([]string, len(base.segments))
-	for i := range base.segments {
-		snapshot[i] = string(base.segments[i].data)
-	}
-	for _, head := range heads {
-		for _, mask := range []uint64{0, ^uint64(0), 0x8000000000000001, 0x5555555555555555} {
-			start := newAllocationChanges(base)
-			start.spanCount, start.spanCursor = 17, coverage-1
-			left, right := start.clone(), start.clone()
-			for repeat := range 2 {
-				left.releaseWord(head/64, mask)
-				for bit := range page.ID(64) {
-					if mask&(uint64(1)<<bit) != 0 {
-						right.release(head + bit)
-					}
+func BenchmarkOpenPersistentAllocation(b *testing.B) {
+	for _, segmentCount := range []int{1, 8, 64, 512} {
+		b.Run(fmt.Sprintf("segments-%d", segmentCount), func(b *testing.B) {
+			path, logicalBytes := benchmarkAllocationDatabase(b, segmentCount)
+			b.ReportAllocs()
+			for b.Loop() {
+				db, err := Open(path, 0600, &Options{ReadOnly: true})
+				if err != nil {
+					b.Fatal(err)
 				}
-				if !reflect.DeepEqual(left, right) {
-					t.Fatalf("release differs at head=%d mask=%x repeat=%d", head, mask, repeat)
+				if err := db.Close(); err != nil {
+					b.Fatal(err)
 				}
 			}
-			metaLeft, metaRight := page.NewMeta(4096), page.NewMeta(4096)
-			metaLeft.SetLastPage(coverage - 1)
-			metaRight.SetLastPage(coverage - 1)
-			for repeat := range 2 {
-				left.finalize(metaLeft)
-				right.finalize(metaRight)
-				if !reflect.DeepEqual(left, right) || !reflect.DeepEqual(metaLeft, metaRight) ||
-					!reflect.DeepEqual(left.walRetiredPages(), right.walRetiredPages()) {
-					t.Fatalf("finalization differs at head=%d mask=%x repeat=%d", head, mask, repeat)
-				}
-			}
-		}
-	}
-	for i := range base.segments {
-		if string(base.segments[i].data) != snapshot[i] {
-			t.Fatalf("release changed shared bitmap frame %d", i)
-		}
-	}
-}
-
-func retirementFixture(highest page.ID) *allocationBitmap {
-	bitmap := newAllocationBitmap(4096)
-	for id := page.NewMeta(4096).Root(); id <= highest; id++ {
-		bitmap.markAllocated(id)
-	}
-	return bitmap
-}
-
-func TestRetirementSpanRoundTrip(t *testing.T) {
-	for _, test := range []struct{ head, count int }{{63, 2}, {64, 64}, {126, 5}, {192, 130}} {
-		t.Run(fmt.Sprintf("%d/%d", test.head, test.count), func(t *testing.T) {
-			head, end := page.ID(test.head), page.ID(test.head+test.count)
-			base := retirementFixture(end)
-			changes := newAllocationChanges(base)
-			if err := changes.retireSpan(head, test.count); err != nil {
-				t.Fatal(err)
-			}
-			if changes.pagesRetired != uint64(test.count) {
-				t.Fatalf("retirement count: %d", changes.pagesRetired)
-			}
-			seen := make(map[page.ID]bool)
-			changes.forEachRetired(func(id page.ID) {
-				if id < head || id >= end || seen[id] {
-					t.Fatalf("invalid or repeated page: %d", id)
-				}
-				seen[id] = true
-			})
-			if len(seen) != test.count {
-				t.Fatalf("visited %d pages", len(seen))
-			}
-			raw := changes.walRetiredPages()
-			for id := head; id < end; id++ {
-				if _, ok := raw[id]; !ok || !changes.allocated(id) || !changes.isRetired(id) {
-					t.Fatalf("retirement lost ownership or raw page %d", id)
-				}
-			}
-			if err := changes.retire(head); !errors.Is(err, page.ErrInvalid) {
-				t.Fatalf("duplicate accepted: %v", err)
-			}
-			meta := page.NewMeta(4096)
-			meta.SetLastPage(end)
-			changes.finalize(meta)
-			changes.finalize(meta)
-			for id := head; id < end; id++ {
-				if changes.allocated(id) || !base.allocated(id) {
-					t.Fatalf("private release changed base or retained %d", id)
-				}
-			}
-			published := newAllocationChanges(changes.publish())
-			if id, err := published.allocate(meta.LastPage()); err != nil || id != head {
-				t.Fatalf("reuse after publication: %d, %v", id, err)
-			}
+			b.ReportMetric(float64(logicalBytes), "logical-B")
+			b.ReportMetric(float64(segmentCount), "allocation-pages")
 		})
 	}
 }
 
-func TestRetirementCloneAndFailureIsolation(t *testing.T) {
-	changes := newAllocationChanges(retirementFixture(100))
-	if err := changes.retire(65); err != nil {
-		t.Fatal(err)
+func benchmarkAllocationDatabase(b *testing.B, segmentCount int) (string, int64) {
+	b.Helper()
+	path := filepath.Join(b.TempDir(), "database")
+	db, err := Open(path, 0600, &Options{Synchronous: SyncNone})
+	if err != nil {
+		b.Fatal(err)
 	}
-	trial := changes.clone()
-	if err := trial.retireSpan(60, 10); !errors.Is(err, page.ErrInvalid) {
-		t.Fatalf("overlap in later word accepted: %v", err)
+	pageSize := db.committedMeta().PageSize()
+	if err := db.Close(); err != nil {
+		b.Fatal(err)
 	}
-	if changes.isRetired(60) || changes.pagesRetired != 1 || len(changes.walRetiredPages()) != 1 {
-		t.Fatal("failed private retirement changed earlier callback")
+
+	bitmap := freelist.NewBitmap(pageSize)
+	for bitmap.SegmentCount() < segmentCount {
+		bitmap.AddSegment()
 	}
-	clone := changes.clone()
-	if err := clone.retire(66); err != nil {
-		t.Fatal(err)
+	meta := page.NewMeta(pageSize)
+	meta.SetLastPage(bitmap.HighestAllocated())
+	meta.RefreshChecksum()
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		b.Fatal(err)
 	}
-	if err := changes.retire(67); err != nil {
-		t.Fatal(err)
-	}
-	if changes.isRetired(66) || clone.isRetired(67) {
-		t.Fatal("same-word updates escaped their callback")
-	}
-	clone.obsoleteWALPages = map[page.ID]struct{}{firstAllocationSegmentID: {}}
-	if raw := clone.walRetiredPages(); len(raw) != 3 {
-		t.Fatalf("combined WAL retirement: %+v", raw)
-	}
-	empty := newAllocationChanges(retirementFixture(100))
-	if empty.walRetiredPages() != nil {
-		t.Fatal("empty WAL retirement is not nil")
-	}
-	empty.obsoleteWALPages = map[page.ID]struct{}{firstAllocationSegmentID: {}}
-	if raw := empty.walRetiredPages(); len(raw) != 1 {
-		t.Fatalf("allocation-only WAL retirement: %+v", raw)
-	}
-	invalid := newAllocationChanges(newAllocationBitmap(4096))
-	for _, span := range []struct {
-		head  page.ID
-		count int
-	}{{firstAllocationSegmentID, 1}, {63, 3}, {64, 0}, {^page.ID(0), 2}} {
-		if err := invalid.retireSpan(span.head, span.count); !errors.Is(err, page.ErrInvalid) {
-			t.Fatalf("invalid span accepted: %+v, %v", span, err)
+	for _, offset := range []int64{0, pageSize} {
+		if _, err := file.WriteAt(page.EncodeMeta(meta), offset); err != nil {
+			_ = file.Close()
+			b.Fatal(err)
 		}
 	}
+	for index := range bitmap.SegmentCount() {
+		pageID := bitmap.SegmentPageID(index)
+		if _, err := file.WriteAt(bitmap.EncodeSegment(index), int64(pageID)*pageSize); err != nil {
+			_ = file.Close()
+			b.Fatal(err)
+		}
+	}
+	logicalBytes := int64(meta.LastPage()+1) * pageSize
+	if err := file.Truncate(logicalBytes); err != nil {
+		_ = file.Close()
+		b.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		b.Fatal(err)
+	}
+	return path, logicalBytes
 }

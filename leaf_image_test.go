@@ -280,10 +280,10 @@ func TestLeafImageWAL_RandomChangesRecover(t *testing.T) {
 		if err := db.wal.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err := db.main.unmapAll(); err != nil {
+		if err := db.main.UnmapAll(); err != nil {
 			t.Fatal(err)
 		}
-		if err := db.main.file.Close(); err != nil {
+		if err := db.main.File.Close(); err != nil {
 			t.Fatal(err)
 		}
 		for _, readOnly := range []bool{true, false} {

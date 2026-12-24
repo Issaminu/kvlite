@@ -14,6 +14,8 @@ import (
 
 	"github.com/Issaminu/kvlite/internal/btree"
 	"github.com/Issaminu/kvlite/internal/fileio"
+	"github.com/Issaminu/kvlite/internal/freelist"
+	"github.com/Issaminu/kvlite/internal/mvcc"
 	"github.com/Issaminu/kvlite/internal/page"
 	"github.com/Issaminu/kvlite/internal/wal"
 )
@@ -29,12 +31,12 @@ type DB struct {
 	options *Options
 	memory  bool      // true for a database that [OpenMemory] created
 	fs      fileio.FS // the file system of the database files; nil for a memory database
-	main    mainFile  // the main file; it has no file for a memory database
+	main    fileio.MainFile // the main file; it has no file for a memory database
 	wal     *wal.WAL  // nil for a memory database
 
 	// Only writers, checkpoints, and maintenance change the fields below, and they hold operationMu exclusively.
 	// Read operations pin a snapshot of index instead, so they take no lock and do not wait for a writer.
-	index index // the committed page versions and the snapshots that read them
+	index mvcc.Index // the committed page versions and the snapshots that read them
 	stats Stats
 	// mainFileSynced is true after a sync of the main file, until the next write or truncate of it.
 	mainFileSynced bool
@@ -76,8 +78,8 @@ func (db *DB) ensureOpen() error {
 // After that failure, data operations must stop because the saved state is unknown.
 // It is safe to call without operationMu.
 func (db *DB) writeFailure() error {
-	if failure := db.main.failure.Load(); failure != nil {
-		return *failure
+	if failure := db.main.Failure(); failure != nil {
+		return failure
 	}
 	if db.wal == nil {
 		return nil
@@ -134,6 +136,34 @@ func (db *DB) endOperation() {
 //
 // The caller must call [DB.Close] when the database is no longer needed and must check its error.
 // Use [OpenMemory] to create a database with no file operations.
+// OpenMemory creates an empty database that stores all data in memory.
+// It does no file operations and creates no write-ahead log.
+// Each call creates an independent, writable database.
+//
+// Use the same buckets, transactions, and ordered reads as a database opened by [Open].
+// A write callback runs alone. A callback error or panic discards its changes.
+// Keys and values use [MaxKeySize] and [MaxValueSize].
+// Large entries use the same logical page counts as file storage.
+//
+// The caller must call [DB.Close] when the database is no longer needed.
+// Close discards all data. Data is also lost when the process ends.
+// [DB.Path] returns an empty string. File sync options do not apply.
+// [DB.Backup] cannot save a memory database.
+func OpenMemory() *DB {
+	meta := page.NewMeta(int64(os.Getpagesize()))
+	root := btree.NewLeafNode(meta.Root())
+	options := defaultOptions(meta.PageSize())
+	db := &DB{
+		memory:  true,
+		options: &options,
+	}
+	db.index.SetMaxUnreadImages(int(maxImageBufferBytes / meta.PageSize()))
+	// The index holds every page of a memory database. Transaction 1 creates the empty catalog root.
+	db.index.Push(root.PageID(), &mvcc.PageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: root.PageID(), TxID: 1}, Payload: root.Image()}})
+	db.publishSnapshot(1, meta, freelist.NewBitmap(meta.PageSize()))
+	return db
+}
+
 func Open(path string, mode os.FileMode, options *Options) (*DB, error) {
 	return open(path, mode, options, fileio.OSFS{})
 }
@@ -169,13 +199,13 @@ func open(path string, mode os.FileMode, options *Options, fsys fileio.FS) (*DB,
 	db := &DB{
 		path:    path,
 		fs:      fsys,
-		main:    mainFile{file: dbFile},
+		main:    fileio.MainFile{File: dbFile},
 		options: resolvedOptions,
 	}
 	// The main file descriptor owns the process lock. failOpen and Close release the lock when they close this file.
 	// A file of a simulated test FS has no descriptor and no lock.
-	if osFile, ok := db.main.file.(*os.File); ok {
-		if err := lockDatabaseFile(osFile, db.options.ReadOnly, db.options.LockTimeout); err != nil {
+	if osFile, ok := db.main.File.(*os.File); ok {
+		if err := fileio.LockFile(osFile, db.options.ReadOnly, db.options.LockTimeout); err != nil {
 			return db.failOpen(err)
 		}
 	}
@@ -281,14 +311,14 @@ func open(path string, mode os.FileMode, options *Options, fsys fileio.FS) (*DB,
 			return db.failOpen(err)
 		}
 	}
-	db.index.maxUnreadImages = int(maxImageBufferBytes / meta.PageSize())
+	db.index.SetMaxUnreadImages(int(maxImageBufferBytes / meta.PageSize()))
 	// A read-only handle keeps recovered WAL pages in the index. Its snapshots read them with the recovered transaction IDs.
 	db.publishSnapshot(db.wal.LastTxID(), meta, allocation)
 	// Check the complete catalog root, so a damaged root fails Open and not a later transaction.
 	if _, err := db.checkNode(meta.Root()); err != nil {
 		return db.failOpen(err)
 	}
-	if err := db.main.mapWholeFile(); err != nil {
+	if err := db.main.MapWholeFile(); err != nil {
 		return db.failOpen(err)
 	}
 
@@ -314,13 +344,13 @@ func open(path string, mode os.FileMode, options *Options, fsys fileio.FS) (*DB,
 // initializeNewDatabase writes meta, an empty bitmap, and an empty root.
 // It commits them to the WAL before the main file.
 func (db *DB) initializeNewDatabase(meta *page.Meta) error {
-	allocation := newAllocationBitmap(meta.PageSize())
+	allocation := freelist.NewBitmap(meta.PageSize())
 	root := btree.NewLeafNode(meta.Root())
 	meta.RefreshChecksum()
 	nodes := []wal.NodeRecord{{Image: root.Image()}}
-	pages := make([]wal.AllocationRecord, len(allocation.segments))
-	for i := range allocation.segments {
-		pages[i] = wal.AllocationRecord{PageID: allocation.segmentPageID(i), Payload: allocation.encodeSegment(i)}
+	pages := make([]wal.AllocationRecord, allocation.SegmentCount())
+	for i := range pages {
+		pages[i] = wal.AllocationRecord{PageID: allocation.SegmentPageID(i), Payload: allocation.EncodeSegment(i)}
 	}
 	if err := db.persist(nodes, pages, page.EncodeMeta(meta)); err != nil {
 		return fmt.Errorf("commit new database: %w", err)
@@ -337,14 +367,14 @@ func (db *DB) closeFiles() error {
 		walErr = db.wal.Close()
 	}
 	var dbErr error
-	if db.main.file != nil {
-		dbErr = db.main.file.Close()
+	if db.main.File != nil {
+		dbErr = db.main.File.Close()
 	}
 	return errors.Join(walErr, dbErr)
 }
 
 func (db *DB) failOpen(err error) (*DB, error) {
-	mappingErr := db.main.unmapAll()
+	mappingErr := db.main.UnmapAll()
 	closeErr := db.closeFiles()
 	if mappingErr != nil || closeErr != nil {
 		if mappingErr != nil {
@@ -384,7 +414,7 @@ func (db *DB) Sync() error {
 		return err
 	}
 	if err := db.syncMainFile(); err != nil {
-		return db.main.stopWrites(err)
+		return db.main.StopWrites(ErrDatabaseWriteFailed, err)
 	}
 	return nil
 }
@@ -407,7 +437,7 @@ func (db *DB) Close() error {
 	// closing prevents beginOperation from adding another operation while Wait is in progress. All queued updates finish before close touches the files.
 	db.activeOperations.Wait()
 	// Get and View take no lifecycle lock. Their pin keeps the handle open: they pin and then check closing, and Close sets closing and then waits for the pins.
-	db.index.waitForNoReads()
+	db.index.WaitForNoReads()
 	db.operationMu.Lock()
 	err := db.close()
 	db.operationMu.Unlock()
@@ -432,7 +462,7 @@ func (db *DB) close() error {
 	// After a failed WAL or main-file write, the saved state is unknown, so Close must not write more pages.
 	// A retained WAL can be recovered on the next Open.
 	if db.options.ReadOnly || db.writeFailure() != nil {
-		if err := db.main.unmapAll(); err != nil {
+		if err := db.main.UnmapAll(); err != nil {
 			return err
 		}
 		if err := db.closeFiles(); err != nil {
@@ -445,7 +475,7 @@ func (db *DB) close() error {
 	if db.wal != nil && (!db.index.Empty() || db.mainFileHasFreeTail()) {
 		// A Get that starts now pins for a moment before it sees closing, and it reads no page.
 		// Unmap first, so such a pin cannot hold a mapping that stops the truncate.
-		if err := db.main.unmapAll(); err != nil {
+		if err := db.main.UnmapAll(); err != nil {
 			return err
 		}
 		if err := db.checkpointWAL(); err != nil {
@@ -457,7 +487,7 @@ func (db *DB) close() error {
 			return err
 		}
 	}
-	if err := db.main.unmapAll(); err != nil {
+	if err := db.main.UnmapAll(); err != nil {
 		return err
 	}
 	if db.wal != nil {
@@ -465,7 +495,7 @@ func (db *DB) close() error {
 			return err
 		}
 	}
-	if err := db.main.file.Close(); err != nil {
+	if err := db.main.File.Close(); err != nil {
 		return err
 	}
 	return nil
@@ -476,7 +506,7 @@ func (db *DB) close() error {
 // The caller holds operationMu and handles failures according to its operation.
 func (db *DB) syncMainFile() error {
 	if !db.mainFileSynced {
-		if err := fileio.SyncData(db.main.file); err != nil {
+		if err := fileio.SyncData(db.main.File); err != nil {
 			return fmt.Errorf("sync database file: %w", err)
 		}
 		db.mainFileSynced = true
@@ -600,8 +630,8 @@ func (db *DB) Get(bucketName, key []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer db.index.unpin(pin)
-	return db.getCommittedValue(pin.snapshot, bucketName, key)
+	defer db.index.Unpin(pin)
+	return db.getCommittedValue(pin.Snapshot, bucketName, key)
 }
 
 // getCommittedValue returns an owned value from snapshot s.
@@ -613,7 +643,7 @@ func (db *DB) getCommittedValue(s *snapshot, bucketName, key []byte) ([]byte, er
 	if len(bucketName) == 0 {
 		return nil, ErrBucketNameRequired
 	}
-	bucketEntry, found, err := s.findEntry(s.meta.Root(), bucketName)
+	bucketEntry, found, err := db.snapshotFindEntry(s, s.Meta.Root(), bucketName)
 	if err != nil {
 		return nil, err
 	}
@@ -625,7 +655,7 @@ func (db *DB) getCommittedValue(s *snapshot, bucketName, key []byte) ([]byte, er
 		return nil, err
 	}
 
-	entry, found, err := s.findEntry(bucketRootPageID, key)
+	entry, found, err := db.snapshotFindEntry(s, bucketRootPageID, key)
 	if err != nil {
 		return nil, err
 	}
@@ -676,7 +706,7 @@ func (db *DB) GetBatch(bucketName []byte, keys [][]byte) ([][]byte, error) {
 // hasMeta reports whether the main file holds data.
 // A Stat error is not an empty file: Open would then write a new database over the old one.
 func (db *DB) hasMeta() (bool, error) {
-	fi, err := db.main.file.Stat()
+	fi, err := db.main.File.Stat()
 	if err != nil {
 		return false, err
 	}
@@ -689,7 +719,7 @@ var errMetaRead = errors.New("read metadata page")
 
 func (db *DB) readMetaAt(offset int64) (*page.Meta, error) {
 	data := make([]byte, page.MetaSize)
-	reader := io.NewSectionReader(db.main.file, offset, page.MetaSize)
+	reader := io.NewSectionReader(db.main.File, offset, page.MetaSize)
 	if err := fileio.ReadFull(reader, data); err != nil {
 		// A short file has no metadata page at offset.
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -835,13 +865,13 @@ func (db *DB) takeImageBuffer() []byte {
 		return buffer[:0]
 	}
 	// A new buffer has the pool size, so the pool can keep it later.
-	return make([]byte, 0, int(db.index.newestSnapshot().meta.PageSize()))
+	return make([]byte, 0, int(db.index.NewestSnapshot().Meta.PageSize()))
 }
 
 // returnImageBuffer gives back the storage of a node image that no reader and no transaction can read.
 // The caller must hold the exclusive database operation lock.
 func (db *DB) returnImageBuffer(buffer []byte) {
-	pageSize := db.index.newestSnapshot().meta.PageSize()
+	pageSize := db.index.NewestSnapshot().Meta.PageSize()
 	if int64(len(db.imageBuffers)+1)*pageSize > maxImageBufferBytes || !isPageBuffer(buffer, pageSize) {
 		return
 	}
@@ -851,20 +881,12 @@ func (db *DB) returnImageBuffer(buffer []byte) {
 // drainUnreadImages moves pooled node images that [index.cleanUp] reclaimed back into [DB.imageBuffers].
 // The caller must hold the exclusive database operation lock.
 func (db *DB) drainUnreadImages() {
-	if !db.index.hasUnreadImages.Load() {
-		return
-	}
-	pageSize := db.index.newestSnapshot().meta.PageSize()
-	db.index.cleanMu.Lock()
-	for _, buffer := range db.index.unreadImages {
+	pageSize := db.index.NewestSnapshot().Meta.PageSize()
+	db.index.DrainUnreadImages(func(buffer []byte) {
 		if int64(len(db.imageBuffers)+1)*pageSize <= maxImageBufferBytes && isPageBuffer(buffer, pageSize) {
 			db.imageBuffers = append(db.imageBuffers, buffer[:0])
 		}
-	}
-	clear(db.index.unreadImages)
-	db.index.unreadImages = db.index.unreadImages[:0]
-	db.index.hasUnreadImages.Store(false)
-	db.index.cleanMu.Unlock()
+	})
 }
 
 // takeSplitBuffer returns empty storage of two pages for a leaf between a change and its split.
@@ -873,7 +895,7 @@ func (db *DB) takeSplitBuffer() []byte {
 	buffer := db.splitBuffer
 	db.splitBuffer = nil
 	if buffer == nil {
-		buffer = make([]byte, 0, 2*int(db.index.newestSnapshot().meta.PageSize()))
+		buffer = make([]byte, 0, 2*int(db.index.NewestSnapshot().Meta.PageSize()))
 	}
 	return buffer[:0]
 }
@@ -881,7 +903,7 @@ func (db *DB) takeSplitBuffer() []byte {
 // returnSplitBuffer keeps buffer for the next split when it is storage that takeSplitBuffer returned.
 // The caller must hold the exclusive database operation lock.
 func (db *DB) returnSplitBuffer(buffer []byte) {
-	if int64(cap(buffer)) == 2*db.index.newestSnapshot().meta.PageSize() {
+	if int64(cap(buffer)) == 2*db.index.NewestSnapshot().Meta.PageSize() {
 		db.splitBuffer = buffer[:0]
 	}
 }

@@ -1,6 +1,6 @@
 //go:build windows
 
-package kvlite
+package fileio
 
 import (
 	"errors"

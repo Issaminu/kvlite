@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/Issaminu/kvlite/internal/btree"
+	"github.com/Issaminu/kvlite/internal/freelist"
 	"github.com/Issaminu/kvlite/internal/page"
 )
 
@@ -523,7 +524,7 @@ func (tx *Tx) deleteBucket(parent *Bucket, bucketName []byte) (err error) {
 	// pages is the complete checked physical ownership set, including continuations.
 	// Retire each ID once; FreePage would also retire an owning node's continuations.
 	for _, pageID := range pages {
-		if err := tx.writableAllocation().retire(pageID); err != nil {
+		if err := tx.writableAllocation().Retire(pageID); err != nil {
 			return err
 		}
 		delete(tx.store.dirty, pageID)
@@ -554,10 +555,10 @@ func (tx *Tx) collectBucketPages(root page.ID) ([]page.ID, error) {
 		if _, exists := seen[pageID]; exists {
 			return fmt.Errorf("bucket page %d has more than one owner: %w", pageID, ErrInvalid)
 		}
-		if pageID < firstTreePageID || allocation.isSegmentPage(pageID) || !allocation.allocated(pageID) {
+		if pageID < freelist.FirstTreePageID || allocation.IsSegmentPage(pageID) || !allocation.Allocated(pageID) {
 			return fmt.Errorf("bucket page %d is not allocated tree data: %w", pageID, ErrInvalid)
 		}
-		if allocation.isRetired(pageID) {
+		if allocation.IsRetired(pageID) {
 			return fmt.Errorf("bucket page %d is already retired: %w", pageID, ErrInvalid)
 		}
 		seen[pageID] = struct{}{}

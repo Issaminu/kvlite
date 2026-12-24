@@ -9,6 +9,7 @@ import (
 
 	"github.com/Issaminu/kvlite/internal/blackout/disk"
 	"github.com/Issaminu/kvlite/internal/fileio"
+	"github.com/Issaminu/kvlite/internal/freelist"
 )
 
 // These tests run KVLite on the simulated disk of package internal/blackout/disk.
@@ -255,7 +256,7 @@ type corruptOneMainReadFile struct {
 
 func (file *corruptOneMainReadFile) ReadAt(p []byte, offset int64) (int, error) {
 	n, err := file.File.ReadAt(p, offset)
-	pageStart := int64(firstTreePageID) * int64(file.fsys.PageSize())
+	pageStart := int64(freelist.FirstTreePageID) * int64(file.fsys.PageSize())
 	if file.fsys.armed && offset <= pageStart && pageStart < offset+int64(n) {
 		file.fsys.armed = false
 		p[pageStart-offset+20] ^= 1

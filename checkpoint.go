@@ -57,7 +57,7 @@ func (db *DB) checkpointWAL() (err error) {
 	}
 	defer func() {
 		// Every exit maps the file again in case a shrink detached the mapping or the file grew.
-		mapErr := db.main.refreshMapping(db.index.newestTxID())
+		mapErr := db.main.RefreshMapping(uint64(db.index.NewestTxID()))
 		db.unmapReplacedMappings()
 		err = errors.Join(err, mapErr)
 	}()
@@ -69,7 +69,7 @@ func (db *DB) checkpointWAL() (err error) {
 		}
 		return db.shrinkMainFile(targetSize, false, true)
 	}
-	maxTxID, err := db.copyVisible(db.index.newestSnapshot().meta, targetSize, false)
+	maxTxID, err := db.copyVisible(db.index.NewestSnapshot().Meta, targetSize, false)
 	if err != nil {
 		// The index keeps every version, so readers do not read the pages that the copy changed.
 		return err
@@ -114,16 +114,16 @@ func (db *DB) copyVisible(meta *page.Meta, targetSize int64, copyAll bool) (wal.
 
 	maxTxID := latest
 	if !copyAll {
-		maxTxID = min(db.index.oldestLive().txid, latest)
+		maxTxID = min(db.index.OldestLive().TxID, latest)
 	}
-	records := db.index.checkpointPages(maxTxID)
+	records := db.index.CheckpointPages(maxTxID)
 	if len(records) != 0 {
 		// Mark that the main file changed so non-coherent mappings fall back to file reads.
-		db.main.writes.Add(1)
+		db.main.MarkWritten()
 		db.mainFileSynced = false
 	}
 	// CopyPages also syncs the WAL when records is empty, so a following truncate never removes freed pages before their commit is durable.
-	if err := db.wal.CopyPages(db.main.file, records, checksums); err != nil {
+	if err := db.wal.CopyPages(db.main.File, records, checksums); err != nil {
 		return 0, err
 	}
 
@@ -133,7 +133,7 @@ func (db *DB) copyVisible(meta *page.Meta, targetSize int64, copyAll bool) (wal.
 		}
 	}
 	if db.options.Synchronous != SyncNone {
-		if err := fileio.SyncData(db.main.file); err != nil {
+		if err := fileio.SyncData(db.main.File); err != nil {
 			return 0, err
 		}
 		db.mainFileSynced = true
@@ -144,7 +144,7 @@ func (db *DB) copyVisible(meta *page.Meta, targetSize int64, copyAll bool) (wal.
 // shrinkMainFile truncates the main file down to targetSize if it is larger, and validates it is not shorter.
 // When copyAll is false, it first detaches all mappings; if an active reader holds one, it skips the truncate for a later checkpoint or Close.
 func (db *DB) shrinkMainFile(targetSize int64, copyAll, syncAfter bool) error {
-	info, err := db.main.file.Stat()
+	info, err := db.main.File.Stat()
 	if err != nil {
 		return err
 	}
@@ -158,11 +158,11 @@ func (db *DB) shrinkMainFile(targetSize int64, copyAll, syncAfter bool) error {
 		return nil
 	}
 	db.mainFileSynced = false
-	if err := db.main.file.Truncate(targetSize); err != nil {
+	if err := db.main.File.Truncate(targetSize); err != nil {
 		return err
 	}
 	if syncAfter && db.options.Synchronous != SyncNone {
-		if err := fileio.SyncData(db.main.file); err != nil {
+		if err := fileio.SyncData(db.main.File); err != nil {
 			return err
 		}
 		db.mainFileSynced = true
@@ -178,7 +178,7 @@ func (db *DB) finishCheckpoint(maxTxID wal.TxID) (bool, error) {
 	if db.index.Empty() {
 		return true, nil
 	}
-	db.index.dropUpTo(maxTxID)
+	db.index.DropUpTo(maxTxID)
 	if maxTxID != db.wal.LastTxID() {
 		return false, nil
 	}
@@ -193,7 +193,7 @@ func (db *DB) mainFileHasFreeTail() bool {
 	if err != nil {
 		return false
 	}
-	info, err := db.main.file.Stat()
+	info, err := db.main.File.Stat()
 	if err != nil {
 		return false
 	}
@@ -202,7 +202,7 @@ func (db *DB) mainFileHasFreeTail() bool {
 
 // logicalFileSize is the byte length through the last allocated page of the newest snapshot.
 func (db *DB) logicalFileSize() (int64, error) {
-	return fileSizeForMeta(db.index.newestSnapshot().meta)
+	return fileSizeForMeta(db.index.NewestSnapshot().Meta)
 }
 
 // fileSizeForMeta returns the logical file size of private or committed metadata.

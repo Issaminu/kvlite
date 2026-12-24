@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -29,6 +30,8 @@ import (
 	"github.com/Issaminu/kvlite/internal/blackout/disk"
 	"github.com/Issaminu/kvlite/internal/btree"
 	"github.com/Issaminu/kvlite/internal/fileio"
+	"github.com/Issaminu/kvlite/internal/freelist"
+	"github.com/Issaminu/kvlite/internal/mvcc"
 	"github.com/Issaminu/kvlite/internal/page"
 	"github.com/Issaminu/kvlite/internal/wal"
 )
@@ -126,14 +129,14 @@ func TestContinuedMainFileReads(t *testing.T) {
 							}
 						}
 					}
-					db.index.push(id, &pageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: id}, Payload: copyImageForTest(node)}})
+					db.index.Push(id, &mvcc.PageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: id}, Payload: copyImageForTest(node)}})
 				}
 				for _, entry := range entries {
 					entry.Value()[0] ^= 1
 				}
 			}
 			if !mapped {
-				if err := db.main.unmapAll(); err != nil {
+				if err := db.main.UnmapAll(); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -283,13 +286,13 @@ func writeContinuedReadDatabase(t *testing.T, checksums bool) (string, []byte, [
 			t.Fatal(err)
 		}
 	}
-	allocation := newAllocationBitmap(pageSize)
+	allocation := freelist.NewBitmap(pageSize)
 	nextID := meta.Root()
 	for _, node := range []*btree.MutableNode{catalog, branch, left, right} {
 		node.SetPageID(nextID)
 		nextID += page.ID(nodePageCountForTest(node, pageSize))
 	}
-	pagesPerFrame := page.ID((pageSize - allocationHeaderSize) * 8)
+	pagesPerFrame := page.ID((pageSize - freelist.HeaderSize) * 8)
 	right.SetPageID((right.PageID()/pagesPerFrame+1)*pagesPerFrame - 1)
 	branch.SetChild(0, left.PageID())
 	branch.SetChild(1, right.PageID())
@@ -304,18 +307,18 @@ func writeContinuedReadDatabase(t *testing.T, checksums bool) (string, []byte, [
 		for index := range count {
 			id := node.PageID() + page.ID(index)
 			write(id, span[int64(index)*pageSize:int64(index+1)*pageSize])
-			allocation.markAllocated(id)
+			allocation.MarkAllocated(id)
 			meta.SetLastPage(max(meta.LastPage(), id))
 		}
 		if node == right {
 			damagedPageID = node.PageID() + page.ID(count-1)
 		}
 	}
-	allocationData := make([]byte, int64(len(allocation.segments))*pageSize)
-	for index := range allocation.segments {
-		copy(allocationData[int64(index)*pageSize:], allocation.encodeSegment(index))
+	allocationData := make([]byte, int64(allocation.SegmentCount())*pageSize)
+	for index := range allocation.SegmentCount() {
+		copy(allocationData[int64(index)*pageSize:], allocation.EncodeSegment(index))
 	}
-	write(firstAllocationSegmentID, allocationData)
+	write(freelist.FirstSegmentID, allocationData)
 	meta.RefreshChecksum()
 	for _, id := range []page.ID{page.Meta0ID, page.Meta1ID} {
 		write(id, page.EncodeMeta(meta))
@@ -430,7 +433,7 @@ func TestOpen_RecoversBytePatch(t *testing.T) {
 	if !foundPatch {
 		t.Fatal("update did not write a byte patch")
 	}
-	if err := db.main.unmapAll(); err != nil {
+	if err := db.main.UnmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.closeFiles(); err != nil {
@@ -544,9 +547,9 @@ func writeEmptyDatabaseWithPageSize(t *testing.T, path string, pageSize int64) {
 			t.Fatal(err)
 		}
 	}
-	allocation := newAllocationBitmap(pageSize)
-	for index := range allocation.segments {
-		if _, err := file.WriteAt(allocation.encodeSegment(index), int64(allocation.segmentPageID(index))*pageSize); err != nil {
+	allocation := freelist.NewBitmap(pageSize)
+	for index := range allocation.SegmentCount() {
+		if _, err := file.WriteAt(allocation.EncodeSegment(index), int64(allocation.SegmentPageID(index))*pageSize); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -2348,15 +2351,15 @@ func TestOpen_NewDatabaseUsesOperatingSystemPageSize(t *testing.T) {
 		t.Fatalf("new database file size: got %d, want %d pages of %d bytes", got, pageCount, pageSize)
 	}
 	data := make([]byte, pageSize)
-	if _, err := db.main.file.ReadAt(data, int64(firstAllocationSegmentID)*pageSize); err != nil {
+	if _, err := db.main.File.ReadAt(data, int64(freelist.FirstSegmentID)*pageSize); err != nil {
 		t.Fatal(err)
 	}
-	segment, err := decodeAllocationSegment(data, pageSize, firstAllocationSegmentID)
+	segment, err := freelist.DecodeSegment(data, pageSize, freelist.FirstSegmentID)
 	if err != nil {
 		t.Fatalf("new database allocation page: %v", err)
 	}
 	for pageID := page.ID(0); pageID <= db.committedMeta().Root(); pageID++ {
-		if !allocationBitIsSet(segment.bitmapBits(), pageID) {
+		if !segment.BitIsSet(pageID) {
 			t.Fatalf("initial allocation page marks page %d free", pageID)
 		}
 	}
@@ -3912,7 +3915,7 @@ func TestUpdate_OverwriteDoesNotCommitUnchangedMetadata(t *testing.T) {
 		t.Fatalf("overwrite committed records: got %d, want one data record", db.index.Len())
 	}
 	for _, pageID := range [...]page.ID{page.Meta0ID, page.Meta1ID} {
-		if _, ok := db.index.patchBase(pageID); ok {
+		if _, ok := db.index.PatchBase(pageID); ok {
 			t.Fatalf("overwrite committed unchanged metadata page %d", pageID)
 		}
 	}
@@ -3960,13 +3963,13 @@ func TestReadNode_DoesNotChangeMainFileOffset(t *testing.T) {
 		t.Fatal(err)
 	}
 	const offset int64 = 7
-	if _, err := db.main.file.(*os.File).Seek(offset, io.SeekStart); err != nil {
+	if _, err := db.main.File.(*os.File).Seek(offset, io.SeekStart); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.committedNode(db.committedMeta().Root()); err != nil {
 		t.Fatal(err)
 	}
-	got, err := db.main.file.(*os.File).Seek(0, io.SeekCurrent)
+	got, err := db.main.File.(*os.File).Seek(0, io.SeekCurrent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3984,13 +3987,13 @@ func TestReadValidMainMeta_DoesNotChangeMainFileOffset(t *testing.T) {
 	defer db.Close()
 
 	const offset int64 = 7
-	if _, err := db.main.file.(*os.File).Seek(offset, io.SeekStart); err != nil {
+	if _, err := db.main.File.(*os.File).Seek(offset, io.SeekStart); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := db.readValidMainMeta(); err != nil {
 		t.Fatal(err)
 	}
-	got, err := db.main.file.(*os.File).Seek(0, io.SeekCurrent)
+	got, err := db.main.File.(*os.File).Seek(0, io.SeekCurrent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4011,13 +4014,13 @@ func TestCheckpoint_DoesNotChangeMainFileOffset(t *testing.T) {
 		t.Fatal(err)
 	}
 	const offset int64 = 7
-	if _, err := db.main.file.(*os.File).Seek(offset, io.SeekStart); err != nil {
+	if _, err := db.main.File.(*os.File).Seek(offset, io.SeekStart); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.checkpointWAL(); err != nil {
 		t.Fatal(err)
 	}
-	got, err := db.main.file.(*os.File).Seek(0, io.SeekCurrent)
+	got, err := db.main.File.(*os.File).Seek(0, io.SeekCurrent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -6281,7 +6284,7 @@ func TestWAL_OverlayRecordsCarryCommittedTxid(t *testing.T) {
 	}
 
 	wantTxid := db.wal.Stats().NextTxID - 1 // the txid the commit above was just stamped with
-	records := db.index.committedRecords()
+	records := db.index.CommittedRecords()
 	if len(records) == 0 {
 		t.Fatal("expected at least one overlay record after a commit")
 	}
@@ -6483,7 +6486,7 @@ func TestUpdate_FailedCheckpointDoesNotLeakOverlayData(t *testing.T) {
 	// Simulate the main file failing right when the checkpoint tries to write to
 	// it. wal.file (used for the WAL write itself) stays open, so the write
 	// succeeds and wal.overlay gets updated before the checkpoint step fails.
-	if err := db.main.file.Close(); err != nil {
+	if err := db.main.File.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -6520,7 +6523,7 @@ func TestPut_FailedCheckpointDoesNotChangeReadableValue(t *testing.T) {
 	}
 
 	db.wal.SetCheckpointThresholdBytes(db.wal.Stats().BytesSinceCheckpoint + 1)
-	if err := db.main.file.Close(); err != nil {
+	if err := db.main.File.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -6538,7 +6541,7 @@ func TestPut_FailedCheckpointDoesNotChangeReadableValue(t *testing.T) {
 
 	// The write batcher can still run the failed automatic checkpoint, so stop the files under the writer lock.
 	db.operationMu.Lock()
-	err = errors.Join(db.main.unmapAll(), db.wal.Close())
+	err = errors.Join(db.main.UnmapAll(), db.wal.Close())
 	db.operationMu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -6585,7 +6588,7 @@ func TestAudit_TwoWritableHandlesDoNotLoseCommittedData(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = second.Close()
-	_ = second.main.file.Close()
+	_ = second.main.File.Close()
 
 	reopened, err := openDB(path)
 	if err != nil {
@@ -6668,7 +6671,7 @@ func TestAudit_MidWALChecksumFailureStopsRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = db.wal.Close()
-	_ = db.main.file.Close()
+	_ = db.main.File.Close()
 
 	if len(walBytes) < wal.HeaderSize {
 		t.Fatalf("WAL is too small: %d bytes", len(walBytes))
@@ -6724,7 +6727,7 @@ func TestAudit_FinalWALChecksumFailureDiscardsTransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = db.wal.Close()
-	_ = db.main.file.Close()
+	_ = db.main.File.Close()
 
 	if len(walBytes) == 0 {
 		t.Fatal("WAL is empty")
@@ -7354,9 +7357,9 @@ func TestWriteBatch_RetirementReusesPrivateAllocationPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	original := db.committedAllocation().segments[0].data
+	original := db.committedAllocation().SegmentData(0)
 	wantOriginal := bytes.Clone(original)
-	var private *allocationSegment
+	var private []byte
 	var retiredPage page.ID
 	request := &writeRequest{
 		transaction: func(tx *Tx) error {
@@ -7369,7 +7372,7 @@ func TestWriteBatch_RetirementReusesPrivateAllocationPage(t *testing.T) {
 			if err := tx.DeleteBucket(name); err != nil {
 				return err
 			}
-			private = tx.allocation.dirtySegments[0]
+			private = tx.allocation.DirtySegmentData(0)
 			return nil
 		},
 		result: make(chan writeResult, 1),
@@ -7380,16 +7383,16 @@ func TestWriteBatch_RetirementReusesPrivateAllocationPage(t *testing.T) {
 	if result := <-request.result; result.err != nil || result.panicked || result.goexited {
 		t.Fatalf("write result: %+v", result)
 	}
-	if private == nil || &private.data[0] == &original[0] {
+	if private == nil || &private[0] == &original[0] {
 		t.Fatal("callback did not make a private allocation page")
 	}
-	if &db.committedAllocation().segments[0].data[0] != &private.data[0] {
+	if &db.committedAllocation().SegmentData(0)[0] != &private[0] {
 		t.Fatal("batch preparation copied the private allocation page again")
 	}
 	if !bytes.Equal(original, wantOriginal) {
 		t.Fatal("batch preparation changed the original allocation page")
 	}
-	if db.committedAllocation().allocated(retiredPage) {
+	if db.committedAllocation().Allocated(retiredPage) {
 		t.Fatal("retired bucket page is still allocated")
 	}
 }
@@ -7853,7 +7856,7 @@ func TestAudit_CommittedWALSurvivesCheckpointFailure(t *testing.T) {
 	if err := db.checkpointWAL(); err != nil {
 		t.Fatal(err)
 	}
-	mainFile := db.main.file
+	mainFile := db.main.File
 	writeErr := errors.New("injected main-file write failure")
 	db.wal.SetCheckpointThresholdBytes(1)
 	err = db.Update(func(tx *Tx) error {
@@ -7861,7 +7864,7 @@ func TestAudit_CommittedWALSurvivesCheckpointFailure(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		db.main.file = &directWriteGuard{File: mainFile, err: writeErr}
+		db.main.File = &directWriteGuard{File: mainFile, err: writeErr}
 		return bucket.Put([]byte("key"), []byte("new"))
 	})
 	if err != nil {
@@ -7873,7 +7876,7 @@ func TestAudit_CommittedWALSurvivesCheckpointFailure(t *testing.T) {
 	if got, err := db.Get(testBucketName, []byte("key")); err != nil || !bytes.Equal(got, []byte("new")) {
 		t.Fatalf("committed overlay value: got %q, err %v", got, err)
 	}
-	if err := db.main.unmapAll(); err != nil {
+	if err := db.main.UnmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.closeFiles(); err != nil {
@@ -8277,7 +8280,7 @@ func TestAudit_CheckpointFailureRetriesOnNextCommit(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if err := db.main.file.Close(); err != nil {
+		if err := db.main.File.Close(); err != nil {
 			return err
 		}
 		return bucket.Put([]byte("first"), []byte("one"))
@@ -8298,7 +8301,7 @@ func TestAudit_CheckpointFailureRetriesOnNextCommit(t *testing.T) {
 		t.Fatal("failed checkpoint did not retain the committed WAL")
 	}
 
-	db.main.file, err = os.OpenFile(path, os.O_RDWR, 0600)
+	db.main.File, err = os.OpenFile(path, os.O_RDWR, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -8350,11 +8353,11 @@ func TestAudit_ValidWALRecoversDamagedMainMeta(t *testing.T) {
 	if err := db.Put(testBucketName, []byte("key"), []byte("value")); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.main.unmapAll(); err != nil {
+	if err := db.main.UnmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	_ = db.wal.Close()
-	_ = db.main.file.Close()
+	_ = db.main.File.Close()
 
 	mainBytes, err := os.ReadFile(path)
 	if err != nil {
@@ -8464,11 +8467,11 @@ func TestAudit_CommitMarkerMustMatchRecordTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.main.unmapAll(); err != nil {
+	if err := db.main.UnmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	_ = db.wal.Close()
-	_ = db.main.file.Close()
+	_ = db.main.File.Close()
 
 	commitMarkerSize := wal.HeaderSize + wal.ChecksumSize
 	if len(firstWAL) <= commitMarkerSize || len(secondWAL) <= commitMarkerSize {
@@ -8520,7 +8523,7 @@ func TestAudit_RecoveryFailureKeepsCommittedWAL(t *testing.T) {
 	committed := committedWALRecords(records)
 
 	db.index.Reset()
-	if err := db.main.file.Close(); err != nil {
+	if err := db.main.File.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.ingestWalRecords(committed, db.committedMeta(), db.committedAllocation()); err == nil {
@@ -8865,10 +8868,10 @@ func TestPut_ConsecutivePageOwnership(t *testing.T) {
 			checkReleased := func(ids []page.ID) {
 				t.Helper()
 				for _, id := range ids {
-					if db.committedAllocation().allocated(id) {
+					if db.committedAllocation().Allocated(id) {
 						t.Fatalf("old continuation %d is still allocated", id)
 					}
-					if _, ok := db.index.patchBase(id); ok {
+					if _, ok := db.index.PatchBase(id); ok {
 						t.Fatalf("old continuation %d is still in the WAL view", id)
 					}
 				}
@@ -8931,7 +8934,7 @@ func TestPut_ConsecutivePageOwnership(t *testing.T) {
 				if id != secondHead+page.ID(i)+1 {
 					t.Fatalf("tail page %d is not consecutive after head %d", id, secondHead)
 				}
-				if !db.committedAllocation().allocated(id) {
+				if !db.committedAllocation().Allocated(id) {
 					t.Fatalf("new continuation %d is free", id)
 				}
 			}
@@ -9012,7 +9015,7 @@ func TestPut_ContinuedCommitFailure(t *testing.T) {
 			t.Fatal("failed commit changed page ownership or metadata")
 		}
 		for _, id := range ids {
-			if !db.committedAllocation().allocated(id) {
+			if !db.committedAllocation().Allocated(id) {
 				t.Fatalf("failed commit freed continuation %d", id)
 			}
 		}
@@ -9148,7 +9151,7 @@ func TestReadNode_ContinuedWALRecordUsesCommittedNode(t *testing.T) {
 	}
 	db.operationMu.Lock()
 	defer db.operationMu.Unlock()
-	record, ok := db.index.patchBase(leafPageID)
+	record, ok := db.index.PatchBase(leafPageID)
 	if !ok || len(record.Payload) == 0 {
 		t.Fatalf("leaf %d WAL record: found %t, bytes %d; want a committed node image", leafPageID, ok, len(record.Payload))
 	}
@@ -9352,7 +9355,7 @@ func TestDeleteBucket_ContinuedPages(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			before := db.committedAllocation().allocatedPageCount()
+			before := db.committedAllocation().AllocatedPageCount()
 			// A failed callback must keep every page owned by the nested tree.
 			err = db.Update(func(tx *Tx) error {
 				parent := mustBucket(t, tx, testBucketName)
@@ -9364,7 +9367,7 @@ func TestDeleteBucket_ContinuedPages(t *testing.T) {
 			if !errors.Is(err, errDiscardTx) {
 				t.Fatalf("rollback: %v", err)
 			}
-			if db.committedAllocation().allocatedPageCount() != before {
+			if db.committedAllocation().AllocatedPageCount() != before {
 				t.Fatal("rollback changed allocation")
 			}
 			if err := db.validatePageOwnership(); err != nil {
@@ -9376,14 +9379,14 @@ func TestDeleteBucket_ContinuedPages(t *testing.T) {
 			if !errors.Is(err, errDiscardTx) {
 				t.Fatalf("failed sync: %v", err)
 			}
-			if db.committedAllocation().allocatedPageCount() != before {
+			if db.committedAllocation().AllocatedPageCount() != before {
 				t.Fatal("failed sync changed allocation")
 			}
 			if err := db.validatePageOwnership(); err != nil {
 				t.Fatal(err)
 			}
 			db = reopenAfterWALWriteFailure(t, db, path, &Options{Synchronous: SyncFull, CheckpointThresholdBytes: 1 << 30})
-			if db.committedAllocation().allocatedPageCount() != before {
+			if db.committedAllocation().AllocatedPageCount() != before {
 				t.Fatal("reopen after failed sync changed allocation")
 			}
 			if err := db.Update(func(tx *Tx) error {
@@ -9400,7 +9403,7 @@ func TestDeleteBucket_ContinuedPages(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if db.committedAllocation().allocatedPageCount() >= before {
+			if db.committedAllocation().AllocatedPageCount() >= before {
 				t.Fatal("bucket deletion did not release pages")
 			}
 			if err := db.validatePageOwnership(); err != nil {
@@ -9603,14 +9606,14 @@ func TestDeleteBucket_ContinuedReadFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	var original [1]byte
-	if _, err := db.main.file.ReadAt(original[:], offset); err != nil {
+	if _, err := db.main.File.ReadAt(original[:], offset); err != nil {
 		t.Fatal(err)
 	}
 	damaged := []byte{original[0] ^ 1}
-	if _, err := db.main.file.WriteAt(damaged, offset); err != nil {
+	if _, err := db.main.File.WriteAt(damaged, offset); err != nil {
 		t.Fatal(err)
 	}
-	allocated, retired := db.committedAllocation().allocatedPageCount(), db.stats.PagesRetired
+	allocated, retired := db.committedAllocation().AllocatedPageCount(), db.stats.PagesRetired
 	if err := db.Update(func(tx *Tx) error {
 		if err := tx.DeleteBucket(testBucketName); !errors.Is(err, ErrChecksum) {
 			t.Fatalf("damaged descendant: %v", err)
@@ -9622,10 +9625,10 @@ func TestDeleteBucket_ContinuedReadFailure(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if db.committedAllocation().allocatedPageCount() != allocated || db.stats.PagesRetired != retired {
+	if db.committedAllocation().AllocatedPageCount() != allocated || db.stats.PagesRetired != retired {
 		t.Fatal("read failure retired pages")
 	}
-	if _, err := db.main.file.WriteAt(original[:], offset); err != nil {
+	if _, err := db.main.File.WriteAt(original[:], offset); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.validatePageOwnership(); err != nil {
@@ -9897,10 +9900,10 @@ func TestRecoveryWholeNodeSpanReuseAndBounds(t *testing.T) {
 		t.Run(fault, func(t *testing.T) {
 			meta := page.NewMeta(pageSize)
 			meta.SetLastPage(100)
-			allocation := newAllocationBitmap(pageSize)
+			allocation := freelist.NewBitmap(pageSize)
 			head := page.ID(20)
 			if fault == "allocation-page" {
-				head = firstAllocationSegmentID
+				head = freelist.FirstSegmentID
 			}
 			node := btree.NewLeafNode(head)
 			if err := node.InsertEntry(btree.NewEntry(0, []byte("key"), bytes.Repeat([]byte{'v'}, 3*pageSize))); err != nil {
@@ -9910,7 +9913,7 @@ func TestRecoveryWholeNodeSpanReuseAndBounds(t *testing.T) {
 			node.SetStoragePageCount(count)
 			for offset := range count {
 				if fault != "free-tail" || offset != count-1 {
-					allocation.markAllocated(head + page.ID(offset))
+					allocation.MarkAllocated(head + page.ID(offset))
 				}
 			}
 			if fault == "past-end" {
@@ -10080,11 +10083,11 @@ func TestMainSpanReadChecksReturnedHeader(t *testing.T) {
 			if !root.IsLeaf() || root.StoragePageCount() <= 2 {
 				t.Fatal("fixture has no large leaf")
 			}
-			if err := db.main.unmapAll(); err != nil {
+			if err := db.main.UnmapAll(); err != nil {
 				t.Fatal(err)
 			}
-			file := &changedSpanHeaderFile{File: db.main.file, offset: int64(root.PageID()) * db.committedMeta().PageSize(), pageSize: db.committedMeta().PageSize()}
-			db.main.file = file
+			file := &changedSpanHeaderFile{File: db.main.File, offset: int64(root.PageID()) * db.committedMeta().PageSize(), pageSize: db.committedMeta().PageSize()}
+			db.main.File = file
 			changes := []struct {
 				name  string
 				apply func([]byte)
@@ -10148,10 +10151,10 @@ func TestMainSpanReadRejectsShortBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.main.unmapAll(); err != nil {
+	if err := db.main.UnmapAll(); err != nil {
 		t.Fatal(err)
 	}
-	info, err := db.main.file.Stat()
+	info, err := db.main.File.Stat()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -10278,8 +10281,8 @@ func TestMappedWALProcessExit(t *testing.T) {
 				t.Fatal(e)
 			}
 		}
-		if f, ok := db.wal.FileForTesting().(*mappedWALFile); ok {
-			if len(f.backing) == 0 {
+		if f, ok := db.wal.FileForTesting().(*fileio.MappedWALFile); ok {
+			if !f.Mapped() {
 				t.Fatal("crash fixture did not exercise mapped WAL writes")
 			}
 			info, err := f.Stat()
@@ -10368,17 +10371,17 @@ func TestWALMappingInEverySyncMode(t *testing.T) {
 			if err = db.Put(testBucketName, []byte("key"), []byte("mapped value")); err != nil {
 				t.Fatal(err)
 			}
-			writer, mapped := db.wal.FileForTesting().(*mappedWALFile)
-			if mapped != systemMappingAllowsWrites {
-				t.Fatalf("options %+v: mapped writer=%t, want %t", options, mapped, systemMappingAllowsWrites)
+			writer, mapped := db.wal.FileForTesting().(*fileio.MappedWALFile)
+			if mapped != fileio.MappingAllowsWrites {
+				t.Fatalf("options %+v: mapped writer=%t, want %t", options, mapped, fileio.MappingAllowsWrites)
 			}
-			if mapped && len(writer.backing) == 0 {
+			if mapped && !writer.Mapped() {
 				t.Fatal("small transaction did not use the mapped writer")
 			}
 			if err = db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if mapped && len(writer.backing) != 0 {
+			if mapped && writer.Mapped() {
 				t.Fatal("close retained WAL mapping")
 			}
 			reader, err := Open(path, 0600, &Options{ReadOnly: true})
@@ -10386,7 +10389,7 @@ func TestWALMappingInEverySyncMode(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reader.Close()
-			if _, ok := reader.wal.FileForTesting().(*mappedWALFile); ok {
+			if _, ok := reader.wal.FileForTesting().(*fileio.MappedWALFile); ok {
 				t.Fatal("read-only handle selected a writable WAL mapping")
 			}
 			got, err := reader.Get(testBucketName, []byte("key"))
@@ -10612,7 +10615,7 @@ func TestPutContinuedReplacementRecoversCompleteFirstImage(t *testing.T) {
 	if err := db.Put(testBucketName, []byte("a"), want); err != nil {
 		t.Fatal(err)
 	}
-	version := db.index.Lookup(leafID, db.index.newestTxID())
+	version := db.index.Lookup(leafID, db.index.NewestTxID())
 	if version == nil || len(version.Page.Payload) == 0 {
 		t.Fatal("commit did not keep the replacement in the index")
 	}
@@ -10636,7 +10639,7 @@ func TestPutContinuedReplacementRecoversCompleteFirstImage(t *testing.T) {
 		t.Fatalf("first-image pages: got %d, want %d", pageRecords, wantPages)
 	}
 	// Close only the handles. Keep the WAL and skip checkpoint, as a process stop does.
-	if err := db.main.unmapAll(); err != nil {
+	if err := db.main.UnmapAll(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.closeFiles(); err != nil {
@@ -10947,7 +10950,7 @@ func TestNeighborInsertWALSkipsOldLeafImage(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, exists := db.index.patchBase(oldID); exists {
+		if _, exists := db.index.PatchBase(oldID); exists {
 			t.Fatal("WAL retained an image of the unchanged old leaf")
 		}
 		if err := db.Close(); err != nil {
@@ -10969,11 +10972,11 @@ func TestNeighborInsertWALRecovery(t *testing.T) {
 				if err := db.Put(testBucketName, []byte(key), want); err != nil {
 					t.Fatal(err)
 				}
-				if _, exists := db.index.patchBase(oldID); exists {
+				if _, exists := db.index.PatchBase(oldID); exists {
 					t.Fatal("neighbor insert wrote an unchanged leaf image")
 				}
 				// Leave the committed WAL in place, without a checkpoint.
-				if err := db.main.unmapAll(); err != nil {
+				if err := db.main.UnmapAll(); err != nil {
 					t.Fatal(err)
 				}
 				if err := db.closeFiles(); err != nil {
@@ -11615,7 +11618,7 @@ func TestSyncNativeWALWrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Close only the descriptors, leaving the durable WAL available for recovery.
-			if err := db.main.unmapAll(); err != nil {
+			if err := db.main.UnmapAll(); err != nil {
 				t.Fatal(err)
 			}
 			if err := db.closeFiles(); err != nil {
@@ -12479,15 +12482,15 @@ func TestCloseWaitsForBlockedGet(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			if err := db.main.unmapAll(); err != nil {
+			if err := db.main.UnmapAll(); err != nil {
 				t.Fatal(err)
 			}
 			readStarted := make(chan struct{})
 			releaseRead := make(chan struct{})
 			var release, block sync.Once
 			defer release.Do(func() { close(releaseRead) })
-			db.main.file = &changedSpanHeaderFile{
-				File: db.main.file, offset: int64(root) * db.committedMeta().PageSize(), pageSize: db.committedMeta().PageSize(),
+			db.main.File = &changedSpanHeaderFile{
+				File: db.main.File, offset: int64(root) * db.committedMeta().PageSize(), pageSize: db.committedMeta().PageSize(),
 				change: func([]byte) { block.Do(func() { close(readStarted); <-releaseRead }) },
 			}
 			getDone := make(chan error, 1)
@@ -12845,4 +12848,36 @@ func separatorFileKeys(kind string, count int) [][]byte {
 		keys[i] = key
 	}
 	return keys
+}
+
+
+func TestOptions_DoesNotExposePageSize(t *testing.T) {
+	if _, ok := reflect.TypeFor[Options]().FieldByName("PageSize"); ok {
+		t.Fatal("Options exposes PageSize")
+	}
+}
+
+func TestOptions_MaxWriteBatchSize(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		input int
+		want  int
+	}{
+		{name: "default", input: 0, want: 100},
+		{name: "one", input: 1, want: 1},
+		{name: "custom", input: 256, want: 256},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			resolved, err := resolveOptions(&Options{MaxWriteBatchSize: test.input}, 4096)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resolved.MaxWriteBatchSize != test.want {
+				t.Fatalf("maximum write batch size: got %d, want %d", resolved.MaxWriteBatchSize, test.want)
+			}
+		})
+	}
+	if _, err := resolveOptions(&Options{MaxWriteBatchSize: -1}, 4096); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("negative maximum write batch size: got %v, want ErrInvalid", err)
+	}
 }

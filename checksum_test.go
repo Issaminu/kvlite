@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Issaminu/kvlite/internal/btree"
+	"github.com/Issaminu/kvlite/internal/freelist"
 	"github.com/Issaminu/kvlite/internal/page"
 	"github.com/Issaminu/kvlite/internal/wal"
 )
@@ -26,8 +27,8 @@ func checkpointChecksumTest(t *testing.T, db *DB) {
 
 func checkDataPageFields(t *testing.T, db *DB, enabled bool) {
 	t.Helper()
-	for id := firstTreePageID; id <= db.committedMeta().LastPage(); id++ {
-		if !db.committedAllocation().allocated(id) || db.committedAllocation().isSegmentPage(id) {
+	for id := freelist.FirstTreePageID; id <= db.committedMeta().LastPage(); id++ {
+		if !db.committedAllocation().Allocated(id) || db.committedAllocation().IsSegmentPage(id) {
 			continue
 		}
 		data, err := db.readNodePages(id)
@@ -291,7 +292,7 @@ func TestDataPageChecksums_ControlPagesStayProtected(t *testing.T) {
 					data[page.MetaSize-1] ^= 1
 					data[pageSize+page.MetaSize-1] ^= 1
 				case "allocation":
-					data[2*pageSize+allocationHeaderSize] ^= 1
+					data[2*pageSize+freelist.HeaderSize] ^= 1
 				case "WAL":
 					log[len(log)-1] ^= 1
 					checksumSeed, err := wal.RecordChecksumSeed(log)

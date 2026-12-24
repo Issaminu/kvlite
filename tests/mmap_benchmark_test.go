@@ -1,4 +1,4 @@
-package kvlite
+package kvlite_test
 
 import (
 	"errors"
@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+
+	"github.com/Issaminu/kvlite"
 )
 
 // BenchmarkGet_LargeUniform measures point reads across a database that is
@@ -19,7 +21,7 @@ func BenchmarkGet_LargeUniform(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	db, err := Open(path, 0600, &Options{ReadOnly: true})
+	db, err := kvlite.Open(path, 0600, &kvlite.Options{ReadOnly: true})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -36,7 +38,7 @@ func BenchmarkGet_LargeUniformMiss(b *testing.B) {
 	if err := db.Close(); err != nil {
 		b.Fatal(err)
 	}
-	db, err := Open(path, 0600, &Options{ReadOnly: true})
+	db, err := kvlite.Open(path, 0600, &kvlite.Options{ReadOnly: true})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -49,8 +51,8 @@ func BenchmarkGet_LargeUniformMiss(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		keyIndex := random.Intn(len(missing))
-		if _, err := db.Get([]byte("bench"), missing[keyIndex]); !errors.Is(err, ErrKeyNotFound) {
-			b.Fatalf("got %v, want %v", err, ErrKeyNotFound)
+		if _, err := db.Get([]byte("bench"), missing[keyIndex]); !errors.Is(err, kvlite.ErrKeyNotFound) {
+			b.Fatalf("got %v, want %v", err, kvlite.ErrKeyNotFound)
 		}
 	}
 }
@@ -62,7 +64,7 @@ func BenchmarkGet_LargeUniformParallelWarm(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	db, err := Open(path, 0600, &Options{ReadOnly: true})
+	db, err := kvlite.Open(path, 0600, &kvlite.Options{ReadOnly: true})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -121,13 +123,13 @@ func BenchmarkGet_LargeUniformWAL(b *testing.B) {
 	benchmarkLargeUniformGets(b, db, keys)
 }
 
-func prepareLargeGetBenchmark(b *testing.B) (string, *DB, [][]byte) {
+func prepareLargeGetBenchmark(b *testing.B) (string, *kvlite.DB, [][]byte) {
 	b.Helper()
 	const entryCount = 64 * 1024
 
 	path := filepath.Join(b.TempDir(), "database")
-	db, err := Open(path, 0600, &Options{
-		Synchronous:              SyncNone,
+	db, err := kvlite.Open(path, 0600, &kvlite.Options{
+		Synchronous:              kvlite.SyncNone,
 		CheckpointThresholdBytes: math.MaxUint64,
 	})
 	if err != nil {
@@ -136,7 +138,7 @@ func prepareLargeGetBenchmark(b *testing.B) (string, *DB, [][]byte) {
 
 	keys := make([][]byte, entryCount)
 	value := make([]byte, 256)
-	err = db.Update(func(tx *Tx) error {
+	err = db.Update(func(tx *kvlite.Tx) error {
 		bucket, err := tx.CreateBucket([]byte("bench"))
 		if err != nil {
 			return err
@@ -156,7 +158,7 @@ func prepareLargeGetBenchmark(b *testing.B) (string, *DB, [][]byte) {
 	return path, db, keys
 }
 
-func benchmarkLargeUniformGets(b *testing.B, db *DB, keys [][]byte) {
+func benchmarkLargeUniformGets(b *testing.B, db *kvlite.DB, keys [][]byte) {
 	b.Helper()
 	random := rand.New(rand.NewSource(1))
 	b.ReportAllocs()
@@ -175,13 +177,13 @@ func BenchmarkCursorSeekParallel(b *testing.B) {
 	if err := db.Close(); err != nil {
 		b.Fatal(err)
 	}
-	db, err := Open(path, 0600, &Options{ReadOnly: true})
+	db, err := kvlite.Open(path, 0600, &kvlite.Options{ReadOnly: true})
 	if err != nil {
 		b.Fatal(err)
 	}
 	defer db.Close()
 	seek := func(start int) error {
-		return db.View(func(tx *Tx) error {
+		return db.View(func(tx *kvlite.Tx) error {
 			bucket, err := tx.Bucket([]byte("bench"))
 			if err != nil {
 				return err

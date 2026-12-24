@@ -9,6 +9,8 @@ import (
 
 	"github.com/Issaminu/kvlite/internal/btree"
 	"github.com/Issaminu/kvlite/internal/fileio"
+	"github.com/Issaminu/kvlite/internal/freelist"
+	"github.com/Issaminu/kvlite/internal/mvcc"
 	"github.com/Issaminu/kvlite/internal/page"
 	"github.com/Issaminu/kvlite/internal/wal"
 )
@@ -68,32 +70,32 @@ func (db *DB) backup(path string, copyFile func(io.Writer, io.Reader) (int64, er
 		return err
 	}
 
-	pin := db.index.pinNewest()
-	defer db.index.unpin(pin)
-	s := pin.snapshot
+	pin := db.index.PinNewest()
+	defer db.index.Unpin(pin)
+	s := pin.Snapshot
 	if err := db.writeFailure(); err != nil {
 		return err
 	}
-	size, err := fileSizeForMeta(s.meta)
+	size, err := fileSizeForMeta(s.Meta)
 	if err != nil {
 		return err
 	}
-	pageSize := s.meta.PageSize()
-	dataPageChecksums := s.meta.DataPageChecksums()
+	pageSize := s.Meta.PageSize()
+	dataPageChecksums := s.Meta.DataPageChecksums()
 	// The allocation bitmap of a snapshot does not change after its commit.
-	allocation := s.allocation
+	allocation := s.Allocation
 	// Save the page versions of the snapshot before the copy.
 	// A checkpoint can copy one of them to the main file and remove it from the index during the copy, but the backup then writes it again.
 	// A main-file page without such a version does not change while the snapshot is live.
 	pages := make(map[page.ID]wal.CommittedPage)
-	if err := db.index.VisitVisible(s.txid, func(pageID page.ID, version *pageVersion) error {
+	if err := db.index.VisitVisible(s.TxID, func(pageID page.ID, version *mvcc.PageVersion) error {
 		pages[pageID] = version.Page
 		return nil
 	}); err != nil {
 		return err
 	}
 	// Stat runs after the versions are saved: a checkpoint between the two either left a version in pages, or already grew the file that Stat sees.
-	info, err := db.main.file.Stat()
+	info, err := db.main.File.Stat()
 	if err != nil {
 		return err
 	}
@@ -111,7 +113,7 @@ func (db *DB) backup(path string, copyFile func(io.Writer, io.Reader) (int64, er
 	// A checkpoint can write main-file pages during the copy, but only pages that have a saved version, which replaces each of them.
 	// New pages of the snapshot can exist only in the saved versions.
 	length := min(info.Size(), size)
-	n, err := copyFile(io.NewOffsetWriter(temp, 0), io.NewSectionReader(db.main.file, 0, length))
+	n, err := copyFile(io.NewOffsetWriter(temp, 0), io.NewSectionReader(db.main.File, 0, length))
 	if err != nil {
 		return err
 	}
@@ -162,28 +164,29 @@ func (db *DB) backup(path string, copyFile func(io.Writer, io.Reader) (int64, er
 // A read can return wrong bytes, and the backup must hold one committed state.
 // Allocation pages always have a checksum. Tree pages have one only with data-page checksums.
 // WAL node images come from memory. Allocation spans are checked in all cases.
-func checkBackupPages(file io.ReaderAt, allocation *allocationBitmap, pages map[page.ID]wal.CommittedPage, size int64, dataPageChecksums bool) error {
-	for id := page.Meta1ID + 1; int64(id)*allocation.pageSize < size; id++ {
-		if !allocation.allocated(id) {
+func checkBackupPages(file io.ReaderAt, allocation *freelist.Bitmap, pages map[page.ID]wal.CommittedPage, size int64, dataPageChecksums bool) error {
+	pageSize := allocation.PageSize()
+	for id := page.Meta1ID + 1; int64(id)*pageSize < size; id++ {
+		if !allocation.Allocated(id) {
 			continue
 		}
-		segment := allocation.isSegmentPage(id)
+		segment := allocation.IsSegmentPage(id)
 		if segment {
-			if !allocation.isSegmentHead(id) {
+			if !allocation.IsSegmentHead(id) {
 				continue
 			}
-			data := make([]byte, allocation.pageSize)
-			if _, err := file.ReadAt(data, int64(id)*allocation.pageSize); err != nil {
+			data := make([]byte, pageSize)
+			if _, err := file.ReadAt(data, int64(id)*pageSize); err != nil {
 				return err
 			}
-			if err := verifyAllocationPage(data, allocation.pageSize, id); err != nil {
+			if err := freelist.VerifyPage(data, pageSize, id); err != nil {
 				return fmt.Errorf("check backup allocation %d: %w", id, err)
 			}
 			continue
 		}
 		if committed, inWAL := pages[id]; inWAL {
 			if committed.Header.Type == wal.RecordTypeNode {
-				count, err := btree.NodeSpan(committed.Payload, id, allocation.pageSize)
+				count, err := btree.NodeSpan(committed.Payload, id, pageSize)
 				if err != nil {
 					return err
 				}
@@ -194,21 +197,21 @@ func checkBackupPages(file io.ReaderAt, allocation *allocationBitmap, pages map[
 		if !dataPageChecksums {
 			continue
 		}
-		first := make([]byte, allocation.pageSize)
-		if _, err := file.ReadAt(first, int64(id)*allocation.pageSize); err != nil {
+		first := make([]byte, pageSize)
+		if _, err := file.ReadAt(first, int64(id)*pageSize); err != nil {
 			return err
 		}
-		count, err := btree.NodeSpan(first, id, allocation.pageSize)
+		count, err := btree.NodeSpan(first, id, pageSize)
 		if err != nil {
 			return err
 		}
-		if int64(count)*allocation.pageSize > size-int64(id)*allocation.pageSize {
+		if int64(count)*pageSize > size-int64(id)*pageSize {
 			return ErrInvalid
 		}
 		data := first
 		if count > 1 {
-			data = make([]byte, int64(count)*allocation.pageSize)
-			if _, err := file.ReadAt(data, int64(id)*allocation.pageSize); err != nil {
+			data = make([]byte, int64(count)*pageSize)
+			if _, err := file.ReadAt(data, int64(id)*pageSize); err != nil {
 				return err
 			}
 		}

@@ -3,11 +3,14 @@ package kvlite
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 
 	"github.com/Issaminu/kvlite/internal/btree"
 	"github.com/Issaminu/kvlite/internal/fileio"
+	"github.com/Issaminu/kvlite/internal/freelist"
+	"github.com/Issaminu/kvlite/internal/mvcc"
 	"github.com/Issaminu/kvlite/internal/page"
 	"github.com/Issaminu/kvlite/internal/wal"
 )
@@ -15,7 +18,7 @@ import (
 // replayWAL makes committed WAL pages visible in the selected open mode.
 // meta and allocation are the recovered committed state, which no snapshot holds yet.
 // It omits old allocation segments that a later commit removed from the file tail.
-func (db *DB) replayWAL(committed []wal.WALRecord, meta *page.Meta, allocation *allocationBitmap) error {
+func (db *DB) replayWAL(committed []wal.WALRecord, meta *page.Meta, allocation *freelist.Bitmap) error {
 	if len(committed) == 0 {
 		return nil
 	}
@@ -27,8 +30,8 @@ func (db *DB) replayWAL(committed []wal.WALRecord, meta *page.Meta, allocation *
 	}
 	visible := committed[:0]
 	for _, record := range committed {
-		if record.Header.Type == wal.RecordTypeAllocation && !allocation.isSegmentHead(record.Header.PageID) {
-			pagesPerGroup := allocation.pagesPerGroup()
+		if record.Header.Type == wal.RecordTypeAllocation && !allocation.IsSegmentHead(record.Header.PageID) {
+			pagesPerGroup := allocation.PagesPerGroup()
 			frames := page.AllocationSegmentPages(meta.PageSize())
 			if record.Header.PageID <= meta.LastPage() || record.Header.PageID%pagesPerGroup >= frames || record.Header.TxID >= latestMetaTxID {
 				return fmt.Errorf("allocation WAL record targets page %d: %w", record.Header.PageID, page.ErrInvalid)
@@ -76,7 +79,7 @@ func (db *DB) readOrCreateWal(fsys fileio.FS, path string, pageSize int64, syncD
 	var create func() (fileio.File, error)
 	if !db.options.ReadOnly {
 		if walFile != nil {
-			walFile = mapWALWrites(walFile)
+			walFile = fileio.MapWALWrites(walFile)
 		}
 		create = func() (fileio.File, error) { return db.createWAL(fsys, walPath) }
 	}
@@ -112,7 +115,7 @@ func (db *DB) readOrCreateWal(fsys fileio.FS, path string, pageSize int64, syncD
 // O_EXCL creates the file and refuses an existing name in one call.
 // O_CREATE without O_EXCL also creates the target of a dangling symbolic link, which O_EXCL refuses.
 func (db *DB) createWAL(fsys fileio.FS, walPath string) (fileio.File, error) {
-	info, err := db.main.file.Stat()
+	info, err := db.main.File.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -124,17 +127,17 @@ func (db *DB) createWAL(fsys fileio.FS, walPath string) (fileio.File, error) {
 		return nil, err
 	}
 	db.directorySynced = false
-	return mapWALWrites(file), nil
+	return fileio.MapWALWrites(file), nil
 }
 
-func (db *DB) ingestWalRecords(committed []wal.WALRecord, meta *page.Meta, allocation *allocationBitmap) error {
+func (db *DB) ingestWalRecords(committed []wal.WALRecord, meta *page.Meta, allocation *freelist.Bitmap) error {
 	committed, err := materializeWALPages(committed, meta, allocation)
 	if err != nil {
 		return err
 	}
 	for _, record := range committed {
 		// No snapshot exists yet, so the index keeps only the newest image of each page.
-		db.index.push(record.Header.PageID, &pageVersion{Page: wal.CommittedPage{Header: record.Header, Payload: record.Payload}})
+		db.index.Push(record.Header.PageID, &mvcc.PageVersion{Page: wal.CommittedPage{Header: record.Header, Payload: record.Payload}})
 	}
 	return db.checkpointAll(meta)
 }
@@ -188,7 +191,7 @@ func metaFromCommittedRecords(committed []wal.WALRecord) (*page.Meta, error) {
 
 // loadCommittedIntoIndex makes committed WAL pages visible to a read-only database.
 // It does not change the main file.
-func (db *DB) loadCommittedIntoIndex(committed []wal.WALRecord, meta *page.Meta, allocation *allocationBitmap) error {
+func (db *DB) loadCommittedIntoIndex(committed []wal.WALRecord, meta *page.Meta, allocation *freelist.Bitmap) error {
 	committed, err := materializeWALPages(committed, meta, allocation)
 	if err != nil {
 		return err
@@ -204,7 +207,7 @@ func (db *DB) loadCommittedIntoIndex(committed []wal.WALRecord, meta *page.Meta,
 	}
 	for _, record := range committed {
 		// No snapshot exists yet, so the index keeps only the newest image of each page.
-		db.index.push(record.Header.PageID, &pageVersion{Page: wal.CommittedPage{Header: record.Header, Payload: record.Payload}})
+		db.index.Push(record.Header.PageID, &mvcc.PageVersion{Page: wal.CommittedPage{Header: record.Header, Payload: record.Payload}})
 	}
 	return nil
 }
@@ -233,13 +236,13 @@ func walPageChains(records []wal.WALRecord) map[page.ID][]int {
 // It puts one complete record at the position of the last record of each page.
 // A later Delete can free a page that has older WAL records. Recovery skips that page.
 // A nil allocation skips the checks that need the allocation bits.
-func materializeWALPages(records []wal.WALRecord, meta *page.Meta, allocation *allocationBitmap) ([]wal.WALRecord, error) {
+func materializeWALPages(records []wal.WALRecord, meta *page.Meta, allocation *freelist.Bitmap) ([]wal.WALRecord, error) {
 	chains := walPageChains(records)
 	materialized := make([]wal.WALRecord, 0, len(records))
 	for index, record := range records {
 		if isWALPageRecord(record.Header.Type) {
 			chain := chains[record.Header.PageID]
-			if chain[len(chain)-1] != index || allocation != nil && !allocation.allocated(record.Header.PageID) {
+			if chain[len(chain)-1] != index || allocation != nil && !allocation.Allocated(record.Header.PageID) {
 				continue
 			}
 			var err error
@@ -255,7 +258,7 @@ func materializeWALPages(records []wal.WALRecord, meta *page.Meta, allocation *a
 // visibleWALNodeSpans removes an old node whose head became a newer node's raw
 // trailing page. Allocation bits alone cannot distinguish that reuse. Other
 // overlaps are invalid. No node can overlap allocation metadata or free pages.
-func visibleWALNodeSpans(records []wal.WALRecord, meta *page.Meta, allocation *allocationBitmap) ([]wal.WALRecord, error) {
+func visibleWALNodeSpans(records []wal.WALRecord, meta *page.Meta, allocation *freelist.Bitmap) ([]wal.WALRecord, error) {
 	var nodes []wal.WALRecord
 	for _, record := range records {
 		if record.Header.Type == wal.RecordTypeNode {
@@ -302,7 +305,7 @@ func visibleWALNodeSpans(records []wal.WALRecord, meta *page.Meta, allocation *a
 					return nil, page.ErrInvalid
 				}
 				for id := record.Header.PageID; id <= last; id++ {
-					if !allocation.allocated(id) || allocation.isSegmentPage(id) {
+					if !allocation.Allocated(id) || allocation.IsSegmentPage(id) {
 						return nil, fmt.Errorf("recovered node uses unavailable page %d: %w", id, page.ErrInvalid)
 					}
 				}
@@ -383,4 +386,95 @@ func materializeWALPage(records []wal.WALRecord, chain []int, pageSize int64) (w
 	}
 	last.Header.Type, last.Payload = base.Header.Type, image
 	return last, nil
+}
+
+// readAllocationBitmap reads the allocation pages named by meta.
+// A committed WAL image, changed by the byte patches after it, replaces the main-file image of the same page.
+// It reads every bitmap frame in the allocated groups and does not scan tree pages.
+// The records must contain only committed WAL records in file order.
+// The caller must not change records or their payloads while it uses the returned bitmap.
+func (db *DB) readAllocationBitmap(meta *page.Meta, records []wal.WALRecord) (*freelist.Bitmap, error) {
+	if err := validateMeta(meta); err != nil {
+		return nil, err
+	}
+	info, err := db.main.File.Stat()
+	if err != nil {
+		return nil, err
+	}
+	mainPages := uint64(info.Size() / meta.PageSize())
+	var availableLastPage page.ID
+	if mainPages != 0 {
+		availableLastPage = page.ID(mainPages - 1)
+	}
+	for _, record := range records {
+		if isWALPageRecord(record.Header.Type) {
+			last := record.Header.PageID
+			if record.Header.Type == wal.RecordTypeAllocation || record.Header.Type == wal.RecordTypeNode {
+				count := (int64(len(record.Payload)) + meta.PageSize() - 1) / meta.PageSize()
+				if count > 0 && page.ID(count)-1 <= ^page.ID(0)-last {
+					last += page.ID(count) - 1
+				}
+			}
+			availableLastPage = max(availableLastPage, last)
+		}
+	}
+	chains := walPageChains(records)
+	if meta.LastPage() > availableLastPage {
+		return nil, fmt.Errorf("metadata last page %d exceeds main-file and WAL page IDs: %w", meta.LastPage(), page.ErrInvalid)
+	}
+
+	probe := freelist.NewBitmapFromSegments(meta.PageSize(), nil)
+	segmentCount := int(meta.LastPage()/probe.PagesPerGroup()+1) * probe.SegmentsPerGroup()
+	segments := make([]freelist.Segment, segmentCount)
+	var groupData []byte
+	for index := range segments {
+		pageID := probe.SegmentPageID(index)
+		if index%probe.SegmentsPerGroup() == 0 {
+			groupData = nil
+			overlay := false
+			for frame := index; frame < index+probe.SegmentsPerGroup(); frame++ {
+				if _, found := chains[probe.SegmentPageID(frame)]; found {
+					overlay = true
+					break
+				}
+			}
+			if !overlay {
+				groupData = make([]byte, int64(probe.SegmentsPerGroup())*meta.PageSize())
+				if err := fileio.ReadFull(io.NewSectionReader(db.main.File, int64(pageID)*meta.PageSize(), int64(len(groupData))), groupData); err != nil {
+					return nil, fmt.Errorf("read allocation group at page %d: %w", pageID, err)
+				}
+			}
+		}
+		var data []byte
+		if chain, inWAL := chains[pageID]; inWAL {
+			record, err := materializeWALPage(records, chain, meta.PageSize())
+			if err != nil {
+				return nil, err
+			}
+			if record.Header.Type != wal.RecordTypeAllocation {
+				return nil, fmt.Errorf("WAL record type %d for allocation page %d: %w", record.Header.Type, pageID, page.ErrInvalid)
+			}
+			data = record.Payload
+		} else if groupData != nil {
+			start := int64(index%probe.SegmentsPerGroup()) * meta.PageSize()
+			end := start + meta.PageSize()
+			data = groupData[start:end:end]
+		} else {
+			data = make([]byte, meta.PageSize())
+			err = fileio.ReadFull(io.NewSectionReader(db.main.File, int64(pageID)*meta.PageSize(), int64(len(data))), data)
+			if err != nil {
+				return nil, fmt.Errorf("read allocation page %d: %w", pageID, err)
+			}
+		}
+		segment, err := freelist.DecodeSegment(data, meta.PageSize(), pageID)
+		if err != nil {
+			return nil, fmt.Errorf("decode allocation page %d: %w", pageID, err)
+		}
+		segments[index] = segment
+	}
+	bitmap := freelist.NewBitmapFromSegments(meta.PageSize(), segments)
+	if err := bitmap.Validate(meta); err != nil {
+		return nil, err
+	}
+	return bitmap, nil
 }

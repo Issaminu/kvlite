@@ -6,6 +6,8 @@ import (
 	"slices"
 
 	"github.com/Issaminu/kvlite/internal/btree"
+	"github.com/Issaminu/kvlite/internal/freelist"
+	"github.com/Issaminu/kvlite/internal/mvcc"
 	"github.com/Issaminu/kvlite/internal/page"
 	"github.com/Issaminu/kvlite/internal/wal"
 )
@@ -16,7 +18,7 @@ type Tx struct {
 	meta            *page.Meta
 	store           txTreeStore
 	tree            btree.Tree
-	allocation      *allocationChanges
+	allocation      *freelist.Changes
 	allocationOwned bool
 	metaOwned       bool
 	metaDirty       bool
@@ -35,10 +37,10 @@ type Tx struct {
 // newReadTx borrows the committed state of snapshot s for a read transaction.
 // The caller must keep s pinned until the transaction ends.
 func newReadTx(db *DB, s *snapshot) *Tx {
-	tx := &Tx{db: db, meta: s.meta, readOnly: true}
+	tx := &Tx{db: db, meta: s.Meta, readOnly: true}
 	tx.store = txTreeStore{
 		tx:        tx,
-		committed: s.nodeReader(),
+		committed: db.snapshotNodeReader(s),
 	}
 	tx.tree = *btree.NewTree(&tx.store)
 	return tx
@@ -150,7 +152,7 @@ func (db *DB) updateDirect(transaction func(tx *Tx) error) error {
 	if err := db.writeFailure(); err != nil {
 		return err
 	}
-	tx := newWriteTx(db, writeBatchState{meta: db.index.newestSnapshot().meta})
+	tx := newWriteTx(db, writeBatchState{meta: db.index.NewestSnapshot().Meta})
 	tx.tree.UseParentStorage(db.spareParents)
 	db.spareParents = nil
 	defer func() {
@@ -201,7 +203,7 @@ func (tx *Tx) commit() (bool, error) {
 
 	var retired map[page.ID]struct{}
 	if tx.allocationOwned {
-		retired = tx.allocation.walRetiredPages()
+		retired = tx.allocation.WALRetiredPages()
 	}
 
 	var txid wal.TxID
@@ -209,11 +211,11 @@ func (tx *Tx) commit() (bool, error) {
 	pageSize := tx.meta.PageSize()
 	if db.memory {
 		// Memory mode (no WAL file): stage dirty node images directly into the index.
-		txid = db.index.newestTxID() + 1
-		db.index.publishRetired(txid, retired)
+		txid = db.index.NewestTxID() + 1
+		db.index.PublishRetired(txid, retired)
 		for id, node := range tx.store.dirty {
 			record := nodeRecord(node, pageSize)
-			db.index.push(id, &pageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: id, TxID: txid}, Payload: record.Image, Pooled: record.Pooled}})
+			db.index.Push(id, &mvcc.PageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{Type: wal.RecordTypeNode, PageID: id, TxID: txid}, Payload: record.Image, Pooled: record.Pooled}})
 		}
 	} else {
 		// Step 1 (Disk I/O): write changed pages, allocation records, and metadata to the WAL file.
@@ -227,14 +229,14 @@ func (tx *Tx) commit() (bool, error) {
 		}()
 		var allocationPages []wal.AllocationRecord
 		if tx.allocationOwned {
-			allocationPages = tx.allocation.pageRecords()
+			allocationPages = tx.allocation.PageRecords()
 		}
 		if len(nodes) == 0 && len(allocationPages) == 0 && len(encodedMeta) == 0 {
 			return false, nil
 		}
 		var pages []wal.CommittedPage
 		var err error
-		txid, pages, needsCheckpoint, err = db.wal.Commit(nodes, allocationPages, encodedMeta, db.index.patchBase, db.index.checkpointCanCopy())
+		txid, pages, needsCheckpoint, err = db.wal.Commit(nodes, allocationPages, encodedMeta, db.index.PatchBase, db.index.CheckpointCanCopy())
 		defer db.wal.ReleasePages()
 		if err != nil {
 			return false, err
@@ -242,16 +244,16 @@ func (tx *Tx) commit() (bool, error) {
 
 		// Step 2 (Index): stage the committed page versions behind the current snapshot.
 		if txid != 0 {
-			db.index.publishCommit(txid, pages, retired)
+			db.index.PublishCommit(txid, pages, retired)
 		}
 	}
 
-	allocation := db.index.newestSnapshot().allocation
+	allocation := db.index.NewestSnapshot().Allocation
 	if tx.allocationOwned {
-		allocation = tx.allocation.publish()
-		db.stats.PagesReused += tx.allocation.pagesReused
-		db.stats.PagesRetired += tx.allocation.pagesRetired
-		db.stats.TailPagesReclaimed += tx.allocation.tailPagesRemoved
+		allocation = tx.allocation.Publish()
+		db.stats.PagesReused += tx.allocation.PagesReused()
+		db.stats.PagesRetired += tx.allocation.PagesRetired()
+		db.stats.TailPagesReclaimed += tx.allocation.TailPagesRemoved()
 	}
 	if txid == 0 {
 		// The WAL holds no new version: every page, the metadata page, and each allocation page equals its WAL image.
@@ -267,15 +269,15 @@ func (tx *Tx) commit() (bool, error) {
 
 // writableAllocation gives this callback its own allocation changes.
 // A failed callback cannot change allocation work from an earlier callback in the batch.
-func (tx *Tx) writableAllocation() *allocationChanges {
+func (tx *Tx) writableAllocation() *freelist.Changes {
 	tx.writableMeta()
 	if tx.allocationOwned {
 		return tx.allocation
 	}
 	if tx.allocation != nil {
-		tx.allocation = tx.allocation.clone()
+		tx.allocation = tx.allocation.Clone()
 	} else {
-		tx.allocation = newAllocationChanges(tx.db.index.newestSnapshot().allocation)
+		tx.allocation = freelist.NewChanges(tx.db.index.NewestSnapshot().Allocation)
 	}
 	tx.allocationOwned = true
 	return tx.allocation
@@ -363,11 +365,11 @@ func (db *DB) View(transaction func(tx *Tx) error) error {
 	if err != nil {
 		return err
 	}
-	defer db.index.unpin(pin)
+	defer db.index.Unpin(pin)
 	if err := db.writeFailure(); err != nil {
 		return err
 	}
-	tx := newReadTx(db, pin.snapshot)
+	tx := newReadTx(db, pin.Snapshot)
 	defer func() { tx.closed = true }()
 	return transaction(tx)
 }
@@ -414,11 +416,11 @@ func (tx *Tx) putCatalogEntry(entry btree.Entry) error {
 // persist writes raw records to the WAL and stages them in the index.
 // Used by database initialization and recovery tests; normal commits run inline in [Tx.commit].
 func (db *DB) persist(nodes []wal.NodeRecord, allocationPages []wal.AllocationRecord, encodedMeta []byte) error {
-	txid, pages, _, err := db.wal.Commit(nodes, allocationPages, encodedMeta, db.index.patchBase, db.index.checkpointCanCopy())
+	txid, pages, _, err := db.wal.Commit(nodes, allocationPages, encodedMeta, db.index.PatchBase, db.index.CheckpointCanCopy())
 	defer db.wal.ReleasePages()
 	if err != nil || txid == 0 {
 		return err
 	}
-	db.index.publishCommit(txid, pages, nil)
+	db.index.PublishCommit(txid, pages, nil)
 	return nil
 }

@@ -1,21 +1,23 @@
-package kvlite
+package kvlite_test
 
 import (
 	"bytes"
 	"fmt"
 	"path/filepath"
 	"testing"
+
+	"github.com/Issaminu/kvlite"
 )
 
 // TestUpdateGetBytesSurviveLaterPuts checks that a value from Get keeps its bytes after later puts change the same leaf in the same callback.
 // A private node changes its image in place, so a later put must not write over bytes that a caller still holds.
 func TestUpdateGetBytesSurviveLaterPuts(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "database"), 0600, &Options{Synchronous: SyncNone})
+	db, err := kvlite.Open(filepath.Join(t.TempDir(), "database"), 0600, &kvlite.Options{Synchronous: kvlite.SyncNone})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	err = db.Update(func(tx *Tx) error {
+	err = db.Update(func(tx *kvlite.Tx) error {
 		bucket, err := tx.CreateBucket([]byte("bucket"))
 		if err != nil {
 			return err

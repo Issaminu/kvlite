@@ -1,4 +1,4 @@
-package kvlite
+package mvcc
 
 import (
 	"sync/atomic"
@@ -74,16 +74,16 @@ type readCounts struct {
 	// It can be briefly negative while close is summing counters and already-sealed readers finish.
 	remaining atomic.Int64
 	// owner is the snapshot that these counts belong to. The writer sets it before opening the counters.
-	owner *snapshot
+	owner *Snapshot
 	// held lists the overwritten page versions that owner still reads and no newer live snapshot reads.
-	// It lives on readCounts (rather than snapshot) so spareCounts reuses its slice backing array across commits.
-	// The writer appends to it while owner is newest. After that, only [index.cleanUp] and checkpoints modify it under [index.cleanMu].
-	held []*pageVersion
+	// It lives on readCounts (rather than Snapshot) so spareCounts reuses its slice backing array across commits.
+	// The writer appends to it while owner is newest. After that, only [Index.cleanUp] and checkpoints modify it under [Index.cleanMu].
+	held []*PageVersion
 }
 
 // counter picks one of the 32 sharded counters for the calling goroutine so parallel reads don't fight over one cache line.
 // Go gives us no goroutine ID, so we use this goroutine's stack address as a cheap stand-in ID.
-// Call once per read and save the result in [readPin]: a goroutine's stack can move if it grows, so pin and unpin must reuse the exact same pointer.
+// Call once per read and save the result in [ReadPin]: a goroutine's stack can move if it grows, so pin and unpin must reuse the exact same pointer.
 func (counts *readCounts) counter() *readCounter {
 	// Every goroutine lives on its own stack in memory, so a local variable's address identifies this goroutine's stack.
 	var onStack byte

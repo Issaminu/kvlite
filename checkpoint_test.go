@@ -415,7 +415,7 @@ func TestCheckpointShrinksFileUnderWindowsMappings(t *testing.T) {
 	defer release()
 	fileSize := func() int64 {
 		t.Helper()
-		info, err := db.main.file.Stat()
+		info, err := db.main.File.Stat()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -444,7 +444,7 @@ func TestCheckpointShrinksFileUnderWindowsMappings(t *testing.T) {
 		if err := db.Checkpoint(); err != nil {
 			t.Fatal(err)
 		}
-		if len(db.main.mapping.Load().bytes()) == 0 {
+		if len(db.main.LoadMapping().Bytes()) == 0 {
 			t.Fatal("test setup: the simulated file is not mapped")
 		}
 	}
@@ -459,7 +459,7 @@ func TestCheckpointShrinksFileUnderWindowsMappings(t *testing.T) {
 	if got, want := fileSize(), logicalSize(); got != want {
 		t.Fatalf("file size after the shrink: %d, want %d", got, want)
 	}
-	if len(db.main.mapping.Load().bytes()) == 0 {
+	if len(db.main.LoadMapping().Bytes()) == 0 {
 		t.Fatal("the checkpoint did not map the file again after the shrink")
 	}
 
@@ -530,7 +530,7 @@ func TestCheckpointWALCleanupFailureKeepsPendingTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A read on the newest snapshot holds the current view, so the complete checkpoint cannot truncate the file.
-	pin := db.index.pinNewest()
+	pin := db.index.PinNewest()
 	walFile := db.wal.FileForTesting()
 	truncateErr := errors.New("injected WAL truncate failure")
 	db.wal.ReplaceFileForTesting(&directWriteGuard{File: walFile, err: truncateErr})
@@ -538,7 +538,7 @@ func TestCheckpointWALCleanupFailureKeepsPendingTail(t *testing.T) {
 	err = db.Checkpoint()
 	db.wal.SetCheckpointThresholdBytes(db.options.CheckpointThresholdBytes)
 	db.wal.ReplaceFileForTesting(walFile)
-	db.index.unpin(pin)
+	db.index.Unpin(pin)
 	if !errors.Is(err, truncateErr) {
 		t.Fatalf("checkpoint with a failed WAL cleanup: %v", err)
 	}
@@ -604,11 +604,11 @@ func TestCheckpointKeepsWindowsViewWhileAReadIsPinned(t *testing.T) {
 		if !db.mainFileHasFreeTail() {
 			t.Fatal("the file shrank while a read was pinned")
 		}
-		if got := len(db.main.replaced); got > 1 {
+		if got := db.main.ReplacedCount(); got > 1 {
 			t.Fatalf("attempt %d: %d replaced views, want at most 1", attempt, got)
 		}
 	}
-	if db.main.mapping.Load() == nil {
+	if db.main.LoadMapping() == nil {
 		t.Fatal("the checkpoints left no current view while the read ran")
 	}
 	release()
@@ -652,15 +652,15 @@ func TestCheckpointHeldBackKeepsWindowsView(t *testing.T) {
 	if err := db.Put(testBucketName, []byte("key"), []byte("value")); err != nil {
 		t.Fatal(err)
 	}
-	writes := db.main.writes.Load()
+	writes := db.main.Writes()
 	for attempt := range 4 {
 		if err := db.Checkpoint(); err != nil {
 			t.Fatal(err)
 		}
-		if got := db.main.writes.Load(); got != writes {
+		if got := db.main.Writes(); got != writes {
 			t.Fatalf("attempt %d: a checkpoint that copied no page counted %d main-file writes", attempt, got-writes)
 		}
-		if got := len(db.main.replaced); got != 0 {
+		if got := db.main.ReplacedCount(); got != 0 {
 			t.Fatalf("attempt %d: %d replaced views, want 0", attempt, got)
 		}
 	}
@@ -713,9 +713,9 @@ func TestCloseTruncatesTailUnderALatePin(t *testing.T) {
 			// Close waited for every read, and this pin comes later, as from a Get that has not seen closing yet.
 			db.closing.Store(true)
 			db.operationMu.Lock()
-			pin := db.index.pinNewest()
+			pin := db.index.PinNewest()
 			err = db.close()
-			db.index.unpin(pin)
+			db.index.Unpin(pin)
 			db.operationMu.Unlock()
 			if err != nil {
 				t.Fatal(err)

@@ -51,7 +51,7 @@ func (store *txTreeStore) ReadNode(id page.ID) (btree.Node, error) {
 // An index version was checked when it was made or recovered, so only a main-file node needs the check.
 func (store *txTreeStore) checkCommitted(node btree.Node) error {
 	db := store.tx.db
-	if db.index.Lookup(node.PageID(), db.index.newestTxID()) != nil {
+	if db.index.Lookup(node.PageID(), db.index.NewestTxID()) != nil {
 		return nil
 	}
 	return node.Check()
@@ -140,7 +140,7 @@ func (store *txTreeStore) AllocatePage() (page.ID, error) {
 		return 0, err
 	}
 	store.tx.changes++
-	id, err := store.tx.writableAllocation().allocate(store.tx.meta.LastPage())
+	id, err := store.tx.writableAllocation().Allocate(store.tx.meta.LastPage())
 	if err != nil {
 		return 0, err
 	}
@@ -168,7 +168,7 @@ func (store *txTreeStore) FreePage(id page.ID) error {
 		}
 		count = view.StoragePageCount(store.PageSize())
 	}
-	if err := store.tx.writableAllocation().retireSpan(id, count); err != nil {
+	if err := store.tx.writableAllocation().RetireSpan(id, count); err != nil {
 		return err
 	}
 	delete(store.dirty, id)
@@ -184,12 +184,12 @@ func (tx *Tx) spanPages(node *btree.MutableNode) int {
 // Moved nodes and their reference changes stay private until commit.
 func (tx *Tx) prepareCommit() error {
 	if tx.allocation != nil {
-		tx.allocation.forEachRetired(func(id page.ID) { delete(tx.store.dirty, id) })
+		tx.allocation.ForEachRetired(func(id page.ID) { delete(tx.store.dirty, id) })
 	}
 	if len(tx.store.dirty) == 0 {
-		if tx.allocation != nil && len(tx.allocation.retired) != 0 {
+		if tx.allocation != nil && tx.allocation.HasRetired() {
 			allocation := tx.writableAllocation()
-			if allocation.finalize(tx.meta) {
+			if allocation.Finalize(tx.meta) {
 				tx.metaDirty = true
 			}
 		}
@@ -208,9 +208,9 @@ func (tx *Tx) prepareCommit() error {
 			return err
 		}
 	}
-	if tx.allocation != nil && len(tx.allocation.retired) != 0 {
+	if tx.allocation != nil && tx.allocation.HasRetired() {
 		allocation := tx.writableAllocation()
-		if allocation.finalize(tx.meta) {
+		if allocation.Finalize(tx.meta) {
 			tx.metaDirty = true
 		}
 	}
@@ -242,12 +242,12 @@ func (tx *Tx) prepareSpans() error {
 			}
 			if count > oldCount {
 				allocation := tx.writableAllocation()
-				if !allocation.extendSpan(head, oldCount, count, tx.meta.LastPage()) {
-					newHead, err := allocation.allocateSpan(tx.meta.LastPage(), count)
+				if !allocation.ExtendSpan(head, oldCount, count, tx.meta.LastPage()) {
+					newHead, err := allocation.AllocateSpan(tx.meta.LastPage(), count)
 					if err != nil {
 						return err
 					}
-					if err := allocation.retireSpan(head, oldCount); err != nil {
+					if err := allocation.RetireSpan(head, oldCount); err != nil {
 						return err
 					}
 					delete(tx.store.dirty, head)
@@ -262,7 +262,7 @@ func (tx *Tx) prepareSpans() error {
 					tx.metaDirty = true
 				}
 			} else if count < oldCount {
-				if err := tx.writableAllocation().retireSpan(head+page.ID(count), oldCount-count); err != nil {
+				if err := tx.writableAllocation().RetireSpan(head+page.ID(count), oldCount-count); err != nil {
 					return err
 				}
 			}

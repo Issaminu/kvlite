@@ -1102,7 +1102,7 @@ func TestCursorEncodedReadsDoNotPopulateNodeCaches(t *testing.T) {
 						t.Fatal("read-only bucket decoded its root")
 					}
 					if source == "wal" {
-						record, ok := db.index.patchBase(bucket.rootPageID)
+						record, ok := db.index.PatchBase(bucket.rootPageID)
 						if !ok || len(record.Payload) == 0 {
 							t.Fatal("fixture did not recover a WAL bucket root image")
 						}

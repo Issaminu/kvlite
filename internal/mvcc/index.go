@@ -1,4 +1,4 @@
-package kvlite
+package mvcc
 
 import (
 	"math"
@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/Issaminu/kvlite/internal/btree"
+	"github.com/Issaminu/kvlite/internal/fileio"
+	"github.com/Issaminu/kvlite/internal/freelist"
 	"github.com/Issaminu/kvlite/internal/page"
 	"github.com/Issaminu/kvlite/internal/wal"
 )
@@ -22,18 +24,18 @@ const (
 // pageVersion is one committed image of one page.
 // After the index publishes a version, its image does not change.
 // The index writer can change only its link to older versions.
-type pageVersion struct {
+type PageVersion struct {
 	// Page is the committed image. Page.Header.TxID is the transaction that committed it.
 	Page wal.CommittedPage
 	// older is the next older version that a live snapshot can read, or nil.
-	older atomic.Pointer[pageVersion]
+	older atomic.Pointer[PageVersion]
 	// pageDeleted is true when the transaction deleted the page.
 	// Such a version is a deletion marker: it has no image.
 	pageDeleted bool
 }
 
 // TxID returns the transaction that committed version.
-func (version *pageVersion) TxID() wal.TxID {
+func (version *PageVersion) TxID() wal.TxID {
 	return version.Page.Header.TxID
 }
 
@@ -46,12 +48,24 @@ func (version *pageVersion) TxID() wal.TxID {
 // It gets the newest version that the transaction of its snapshot or an earlier transaction committed.
 // The writer publishes all versions of a transaction before it publishes the snapshot that can read them.
 // It removes a version only when no live snapshot can read that version.
-type index struct {
+// Snapshot is one committed database state tracked by an [Index].
+type Snapshot struct {
+	Index        *Index
+	Main         *fileio.MainFile
+	TxID         wal.TxID
+	Meta         *page.Meta
+	Allocation   *freelist.Bitmap
+	reads        *readCounts
+	older, newer *Snapshot
+	nextReleased *Snapshot
+}
+
+type Index struct {
 	// directory holds one page table pointer for each range of pageTableSize page IDs.
 	// Growth replaces the slice. Readers load it again for each search.
 	directory atomic.Pointer[[]atomic.Pointer[pageTable]]
 	// newest is the newest snapshot: the entry of the largest transaction ID in snapshots. Every read operation starts on it.
-	newest atomic.Pointer[snapshot]
+	newest atomic.Pointer[Snapshot]
 
 	// The fields below belong to the writer.
 
@@ -63,9 +77,9 @@ type index struct {
 	spareCounts sync.Pool
 	// oldest is the oldest live snapshot. The live snapshots form a list from oldest to newest (see [snapshot.older] and [snapshot.newer]).
 	// Only [index.cleanUp] moves it forward.
-	oldest atomic.Pointer[snapshot]
+	oldest atomic.Pointer[Snapshot]
 	// released holds the snapshots that lost their last holder and that wait for [index.cleanUp].
-	released atomic.Pointer[snapshot]
+	released atomic.Pointer[Snapshot]
 	// cleanMu serializes [index.cleanUp] with the checkpoint steps that remove versions. A commit does not take it.
 	cleanMu sync.Mutex
 	// unreadImages holds pooled node images that [index.cleanUp] unlinked after no live snapshot could read them.
@@ -81,7 +95,7 @@ type index struct {
 // pageTable holds the version chains of pageTableSize consecutive page IDs.
 // With [index.directory], it works like a two-level CPU page table: the directory finds the page table, and the page table finds the page.
 type pageTable struct {
-	newest [pageTableSize]atomic.Pointer[pageVersion]
+	newest [pageTableSize]atomic.Pointer[PageVersion]
 	// used marks the slots that hold a chain. Only the writer reads or changes it.
 	used [pageTableSize / 64]uint64
 }
@@ -92,7 +106,7 @@ type pageTable struct {
 //
 // After a complete checkpoint, the index has no page tables, and the main file holds every page.
 // Every page read of a file database calls Lookup first, so that case returns here without a call.
-func (index *index) Lookup(pageID page.ID, snapshot wal.TxID) *pageVersion {
+func (index *Index) Lookup(pageID page.ID, snapshot wal.TxID) *PageVersion {
 	if index.directory.Load() == nil {
 		return nil
 	}
@@ -100,7 +114,7 @@ func (index *index) Lookup(pageID page.ID, snapshot wal.TxID) *pageVersion {
 }
 
 // lookup is [index.Lookup] for an index with page tables.
-func (index *index) lookup(pageID page.ID, snapshot wal.TxID) *pageVersion {
+func (index *Index) lookup(pageID page.ID, snapshot wal.TxID) *PageVersion {
 	version, _ := visibleVersion(index.newestVersion(pageID), snapshot)
 	if version == nil || version.pageDeleted {
 		return nil
@@ -109,7 +123,7 @@ func (index *index) lookup(pageID page.ID, snapshot wal.TxID) *pageVersion {
 }
 
 // newestVersion returns the newest version of pageID, or nil.
-func (index *index) newestVersion(pageID page.ID) *pageVersion {
+func (index *Index) newestVersion(pageID page.ID) *PageVersion {
 	table, slot := index.slot(pageID)
 	if table == nil {
 		return nil
@@ -126,7 +140,7 @@ func (index *index) newestVersion(pageID page.ID) *pageVersion {
 // So the first change to a page after a checkpoint has no patch base and writes a complete image.
 // Recovery then never needs a main-file page as the base of a patch, because a partial checkpoint can damage that page.
 // A checkpoint clears the index only after the WAL truncate succeeds, so a failed checkpoint keeps every patch base.
-func (index *index) patchBase(pageID page.ID) (wal.CommittedPage, bool) {
+func (index *Index) PatchBase(pageID page.ID) (wal.CommittedPage, bool) {
 	version := index.newestVersion(pageID)
 	if version == nil || version.pageDeleted {
 		return wal.CommittedPage{}, false
@@ -138,7 +152,7 @@ func (index *index) patchBase(pageID page.ID) (wal.CommittedPage, bool) {
 // It skips deleted pages. It is safe to call while the writer changes the index.
 // The caller must keep snapshot live until VisitVisible returns, so the writer keeps every version that snapshot can read.
 // A checkpoint can still remove such a version, but only after it copies the version to the main file.
-func (index *index) VisitVisible(snapshot wal.TxID, visit func(page.ID, *pageVersion) error) error {
+func (index *Index) VisitVisible(snapshot wal.TxID, visit func(page.ID, *PageVersion) error) error {
 	directory := index.directory.Load()
 	if directory == nil {
 		return nil
@@ -163,31 +177,31 @@ func (index *index) VisitVisible(snapshot wal.TxID, visit func(page.ID, *pageVer
 
 // Len returns the number of pages whose newest version holds an image.
 // Only the writer calls it.
-func (index *index) Len() int {
+func (index *Index) Len() int {
 	return index.chainCount - index.deletedPageCount
 }
 
 // Empty reports whether no page has a version chain.
 // Only the writer calls it.
-func (index *index) Empty() bool {
+func (index *Index) Empty() bool {
 	return index.chainCount == 0
 }
 
 // publishCommit stages each committed page of transaction txid and deletion markers for retired pages into the index.
 // Only the writer calls it, before publishing the snapshot of txid.
-func (index *index) publishCommit(txid wal.TxID, pages []wal.CommittedPage, retired map[page.ID]struct{}) {
-	index.publishRetired(txid, retired)
+func (index *Index) PublishCommit(txid wal.TxID, pages []wal.CommittedPage, retired map[page.ID]struct{}) {
+	index.PublishRetired(txid, retired)
 	for _, committed := range pages {
-		index.push(committed.Header.PageID, &pageVersion{Page: committed})
+		index.Push(committed.Header.PageID, &PageVersion{Page: committed})
 	}
 }
 
 // publishRetired pushes a deletion marker for each retired page that already has a version chain.
-func (index *index) publishRetired(txid wal.TxID, retired map[page.ID]struct{}) {
+func (index *Index) PublishRetired(txid wal.TxID, retired map[page.ID]struct{}) {
 	for pageID := range retired {
 		// A page without versions needs no deletion marker: live snapshots read its main-file image, and a checkpoint does not change that image.
 		if index.newestVersion(pageID) != nil {
-			index.push(pageID, &pageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{PageID: pageID, TxID: txid}}, pageDeleted: true})
+			index.Push(pageID, &PageVersion{Page: wal.CommittedPage{Header: wal.RecordHeader{PageID: pageID, TxID: txid}}, pageDeleted: true})
 		}
 	}
 }
@@ -197,7 +211,7 @@ func (index *index) publishRetired(txid wal.TxID, retired map[page.ID]struct{}) 
 // So push keeps the replaced version in the chain, and gives it to the newest snapshot to hold (see [index.cleanUp]).
 // Recovery calls push before the first snapshot exists, so the chain then keeps only version.
 // Only the writer calls it.
-func (index *index) push(pageID page.ID, version *pageVersion) {
+func (index *Index) Push(pageID page.ID, version *PageVersion) {
 	table, slot := index.writableSlot(pageID)
 	previous := table.newest[slot].Load()
 	if reader := index.newest.Load(); previous != nil && reader != nil {
@@ -220,7 +234,7 @@ func (index *index) push(pageID page.ID, version *pageVersion) {
 // It never changes the link of version itself, so a reader that holds version still reaches every older version that its snapshot needs.
 // A checkpoint can remove version first. Then unlink finds no link to it and changes nothing.
 // The caller must hold cleanMu.
-func (index *index) unlink(version *pageVersion) {
+func (index *Index) unlink(version *PageVersion) {
 	table, slot := index.slot(version.Page.Header.PageID)
 	if table == nil {
 		return
@@ -235,7 +249,7 @@ func (index *index) unlink(version *pageVersion) {
 
 // visibleVersion returns the newest version in a chain with TxID <= maxTxID (including a deletion marker),
 // along with the next newer version ahead of it (or nil if version is the chain head).
-func visibleVersion(head *pageVersion, maxTxID wal.TxID) (version, newer *pageVersion) {
+func visibleVersion(head *PageVersion, maxTxID wal.TxID) (version, newer *PageVersion) {
 	version = head
 	for version != nil && version.TxID() > maxTxID {
 		newer = version
@@ -246,7 +260,7 @@ func visibleVersion(head *pageVersion, maxTxID wal.TxID) (version, newer *pageVe
 
 // checkpointPages returns, in page ID order, the newest non-deleted version visible to maxTxID for each page.
 // Only the writer calls it.
-func (index *index) checkpointPages(maxTxID wal.TxID) []wal.CommittedPage {
+func (index *Index) CheckpointPages(maxTxID wal.TxID) []wal.CommittedPage {
 	var records []wal.CommittedPage
 	index.forEachChain(func(_ page.ID, table *pageTable, slot int) {
 		version, _ := visibleVersion(table.newest[slot].Load(), maxTxID)
@@ -262,22 +276,22 @@ func (index *index) checkpointPages(maxTxID wal.TxID) []wal.CommittedPage {
 // The index holds no version <= checkpointedTxID, so while an old snapshot <= checkpointedTxID pins the copy point,
 // a checkpoint has nothing new to write. The newest snapshot ends on the next commit unless a reader pins it.
 // Only the writer calls it.
-func (index *index) checkpointCanCopy() bool {
+func (index *Index) CheckpointCanCopy() bool {
 	// oldest is nil only while Open writes a new database, before the first snapshot.
-	oldest := index.oldestLive()
-	return oldest == nil || oldest.txid > index.checkpointedTxID || oldest == index.newest.Load()
+	oldest := index.OldestLive()
+	return oldest == nil || oldest.TxID > index.checkpointedTxID || oldest == index.newest.Load()
 }
 
 // dropUpTo removes from every chain all versions with TxID <= maxTxID (the versions a checkpoint just copied to disk).
 // Only the writer calls it.
-func (index *index) dropUpTo(maxTxID wal.TxID) {
+func (index *Index) DropUpTo(maxTxID wal.TxID) {
 	index.cleanMu.Lock()
 	defer index.cleanReleased()
 	defer index.cleanMu.Unlock()
 	index.checkpointedTxID = maxTxID
 	// Those versions are leaving the chains, so remove them from live snapshots' held lists too.
 	for s := index.oldest.Load(); s != nil; s = s.newer {
-		s.reads.held = slices.DeleteFunc(s.reads.held, func(version *pageVersion) bool { return version.TxID() <= maxTxID })
+		s.reads.held = slices.DeleteFunc(s.reads.held, func(version *PageVersion) bool { return version.TxID() <= maxTxID })
 	}
 	index.forEachChain(func(_ page.ID, table *pageTable, slot int) {
 		version, newer := visibleVersion(table.newest[slot].Load(), maxTxID)
@@ -297,7 +311,7 @@ func (index *index) dropUpTo(maxTxID wal.TxID) {
 //
 // It also removes the page tables, so their memory goes back to the garbage collector.
 // A reader that still holds the old directory keeps it alive, and finds no version in it.
-func (index *index) Reset() {
+func (index *Index) Reset() {
 	index.cleanMu.Lock()
 	defer index.cleanReleased()
 	defer index.cleanMu.Unlock()
@@ -311,7 +325,7 @@ func (index *index) Reset() {
 // A node includes all its tail pages. An allocation or metadata image counts as one page.
 // It reads no file and decodes no node body.
 // Only the writer calls it.
-func (index *index) committedPageCount(pageSize int64) int {
+func (index *Index) CommittedPageCount(pageSize int64) int {
 	count := 0
 	index.forEachChain(func(_ page.ID, table *pageTable, slot int) {
 		version := table.newest[slot].Load()
@@ -333,7 +347,7 @@ func (index *index) committedPageCount(pageSize int64) int {
 
 // forEachChain calls visit for each page that has a chain, in page ID order.
 // visit can remove the chain that it receives.
-func (index *index) forEachChain(visit func(page.ID, *pageTable, int)) {
+func (index *Index) forEachChain(visit func(page.ID, *pageTable, int)) {
 	directory := index.directory.Load()
 	if directory == nil || index.chainCount == 0 {
 		return
@@ -359,7 +373,7 @@ func (index *index) forEachChain(visit func(page.ID, *pageTable, int)) {
 // slot returns the page table and slot of pageID, or a nil table.
 // finding the slot in the directory: index = pageID / 512
 // finding the slot in the pageTable: index = pageID % 512
-func (index *index) slot(pageID page.ID) (*pageTable, int) {
+func (index *Index) slot(pageID page.ID) (*pageTable, int) {
 	directory := index.directory.Load()
 	entry := uint64(pageID >> pageTableShift)
 	if directory == nil || entry >= uint64(len(*directory)) {
@@ -369,7 +383,7 @@ func (index *index) slot(pageID page.ID) (*pageTable, int) {
 }
 
 // writableSlot returns the page table and slot of pageID. It creates the table, and grows the directory, when necessary.
-func (index *index) writableSlot(pageID page.ID) (*pageTable, int) {
+func (index *Index) writableSlot(pageID page.ID) (*pageTable, int) {
 	entry := uint64(pageID >> pageTableShift)
 	directory := index.directory.Load()
 	if directory == nil || entry >= uint64(len(*directory)) {
@@ -386,7 +400,7 @@ func (index *index) writableSlot(pageID page.ID) (*pageTable, int) {
 // grow publishes a longer directory that contains entry.
 // A reader that loaded the old directory can miss only page tables that the writer creates later.
 // Those tables hold only versions of later transactions, which that reader cannot read.
-func (index *index) grow(entry uint64) *[]atomic.Pointer[pageTable] {
+func (index *Index) grow(entry uint64) *[]atomic.Pointer[pageTable] {
 	old := index.directory.Load()
 	var length uint64
 	if old != nil {
@@ -403,7 +417,7 @@ func (index *index) grow(entry uint64) *[]atomic.Pointer[pageTable] {
 }
 
 // clearSlot removes the chain of one slot.
-func (index *index) clearSlot(table *pageTable, slot int) {
+func (index *Index) clearSlot(table *pageTable, slot int) {
 	if newest := table.newest[slot].Load(); newest != nil && newest.pageDeleted {
 		index.deletedPageCount--
 	}
@@ -424,7 +438,7 @@ func (index *index) clearSlot(table *pageTable, slot int) {
 // The index must already hold every page version that s reads.
 // The transaction ID of s must be larger than that of the newest snapshot.
 // Only the writer calls it.
-func (index *index) publishSnapshot(s *snapshot) {
+func (index *Index) PublishSnapshot(s *Snapshot) {
 	// Reuse the read counts of a removed snapshot, if one is kept.
 	counts, reused := index.spareCounts.Get().(*readCounts)
 	if !reused {
@@ -451,27 +465,27 @@ func (index *index) publishSnapshot(s *snapshot) {
 }
 
 // oldestLive returns the oldest live snapshot, or nil before the first one exists.
-func (index *index) oldestLive() *snapshot {
+func (index *Index) OldestLive() *Snapshot {
 	return index.oldest.Load()
 }
 
 // newestSnapshot returns the newest snapshot, or nil before the first one exists.
 // Only the writer calls it. The index holds the newest snapshot, so the writer does not need to pin it.
-func (index *index) newestSnapshot() *snapshot {
+func (index *Index) NewestSnapshot() *Snapshot {
 	return index.newest.Load()
 }
 
 // newestTxID returns the transaction ID of the newest snapshot, or zero before the first one exists.
-func (index *index) newestTxID() wal.TxID {
+func (index *Index) NewestTxID() wal.TxID {
 	if s := index.newest.Load(); s != nil {
-		return s.txid
+		return s.TxID
 	}
 	return 0
 }
 
-// readPin is one pinned read operation: its snapshot and the counter that its pin added 1 to.
-type readPin struct {
-	snapshot *snapshot
+// ReadPin is one pinned read operation: its snapshot and the counter that its pin added 1 to.
+type ReadPin struct {
+	Snapshot *Snapshot
 	counter  *readCounter
 }
 
@@ -484,18 +498,18 @@ type readPin struct {
 //
 // Because [index.spareCounts] reuses readCounts blocks, a stalled reader can pin an open counter that now belongs
 // to a newer snapshot. Re-checking index.newest catches that case, unpins cleanly, and retries.
-func (index *index) pinNewest() readPin {
+func (index *Index) PinNewest() ReadPin {
 	for {
 		s := index.newest.Load()
 		counter := s.reads.counter()
 		if !counter.tryPin() {
 			continue
 		}
-		pin := readPin{snapshot: s, counter: counter}
+		pin := ReadPin{Snapshot: s, counter: counter}
 		if index.newest.Load() == s {
 			return pin
 		}
-		index.unpin(pin)
+		index.Unpin(pin)
 	}
 }
 
@@ -503,12 +517,12 @@ func (index *index) pinNewest() readPin {
 // While the counter is still open, this reader is not in remaining and simply decrements its counter.
 // Once a commit closes the counter, this reader's +1 was folded into remaining, so unpin also subtracts 1
 // from remaining. The reader that brings remaining to 0 was the last holder and releases the snapshot.
-func (index *index) unpin(pin readPin) {
+func (index *Index) Unpin(pin ReadPin) {
 	after := pin.counter.decrement()
 	if !isClosed(after) {
 		return
 	}
-	counts := pin.snapshot.reads
+	counts := pin.Snapshot.reads
 	if counts.remaining.Add(-1) == 0 {
 		index.release(counts.owner)
 	}
@@ -516,7 +530,7 @@ func (index *index) unpin(pin readPin) {
 
 // release starts the clean-up of s, which just lost its last holder. No read operation can use s again.
 // It does not wait: when another goroutine cleans up at this moment, that goroutine also cleans up s.
-func (index *index) release(s *snapshot) {
+func (index *Index) release(s *Snapshot) {
 	for {
 		next := index.released.Load()
 		s.nextReleased = next
@@ -529,7 +543,7 @@ func (index *index) release(s *snapshot) {
 
 // cleanReleased cleans up the released snapshots, unless another goroutine does that now.
 // That goroutine looks at the released snapshots again after it unlocks, so it finds a snapshot that arrived while it had the lock.
-func (index *index) cleanReleased() {
+func (index *Index) cleanReleased() {
 	for index.released.Load() != nil && index.cleanMu.TryLock() {
 		s := index.released.Swap(nil)
 		for s != nil {
@@ -546,11 +560,11 @@ func (index *index) cleanReleased() {
 // s was the newest live snapshot that read each version that it holds.
 // When the next older live snapshot also reads the version, that snapshot now holds it. Otherwise no live snapshot reads it, and it leaves its chain.
 // The caller must hold cleanMu.
-func (index *index) cleanUp(s *snapshot) {
+func (index *Index) cleanUp(s *Snapshot) {
 	counts := s.reads
 	older, newer := s.older, s.newer
 	for _, version := range counts.held {
-		if older != nil && version.TxID() <= older.txid {
+		if older != nil && version.TxID() <= older.TxID {
 			older.reads.held = append(older.reads.held, version)
 		} else {
 			index.unlink(version)
@@ -573,19 +587,78 @@ func (index *index) cleanUp(s *snapshot) {
 
 // oldestRead returns the transaction ID of the oldest snapshot that a read operation can use, or [math.MaxUint64] when no read operation is pinned.
 // It is never too high. Only the writer calls it, or a caller that knows that no writer can run.
-func (index *index) oldestRead() wal.TxID {
-	oldest := index.oldestLive()
+func (index *Index) OldestRead() wal.TxID {
+	oldest := index.OldestLive()
 	if oldest == nil || (oldest == index.newest.Load() && !oldest.reads.pinned()) {
 		return math.MaxUint64
 	}
-	return oldest.txid
+	return oldest.TxID
 }
 
 // waitForNoReads waits until no read operation is pinned.
 // Close calls it after it set closing, so read operations that start later unpin at once.
 // Close calls it after every write and its checkpoint ended.
-func (index *index) waitForNoReads() {
-	for wait := time.Microsecond; index.oldestRead() != math.MaxUint64; wait = min(2*wait, time.Millisecond) {
+func (index *Index) WaitForNoReads() {
+	for wait := time.Microsecond; index.OldestRead() != math.MaxUint64; wait = min(2*wait, time.Millisecond) {
 		time.Sleep(wait)
 	}
+}
+
+// SetMaxUnreadImages bounds how many reclaimed pooled node images cleanUp retains when no writer drains them.
+func (index *Index) SetMaxUnreadImages(maxImages int) {
+	index.maxUnreadImages = maxImages
+}
+
+// DrainUnreadImages passes each pooled node image reclaimed by cleanUp to visit and clears the list.
+// Only the writer calls it, under its exclusive operation lock.
+func (index *Index) DrainUnreadImages(visit func([]byte)) {
+	if !index.hasUnreadImages.Load() {
+		return
+	}
+	index.cleanMu.Lock()
+	for _, buffer := range index.unreadImages {
+		visit(buffer)
+	}
+	clear(index.unreadImages)
+	index.unreadImages = index.unreadImages[:0]
+	index.hasUnreadImages.Store(false)
+	index.cleanMu.Unlock()
+}
+
+// CommittedRecords returns a map of the newest non-deleted committed page for every live chain.
+func (index *Index) CommittedRecords() map[page.ID]wal.CommittedPage {
+	records := make(map[page.ID]wal.CommittedPage, index.Len())
+	index.forEachChain(func(pageID page.ID, table *pageTable, slot int) {
+		if version := table.newest[slot].Load(); !version.pageDeleted {
+			records[pageID] = version.Page
+		}
+	})
+	return records
+}
+
+// VersionCount returns the total number of page versions across all chains.
+func (index *Index) VersionCount() int {
+	count := 0
+	index.forEachChain(func(_ page.ID, table *pageTable, slot int) {
+		for version := table.newest[slot].Load(); version != nil; version = version.older.Load() {
+			count++
+		}
+	})
+	return count
+}
+
+// ActiveReaders returns the number of read operations that currently pin a snapshot.
+// The caller must hold the writer's exclusive lock.
+func (index *Index) ActiveReaders() int64 {
+	var readers int64
+	index.cleanMu.Lock()
+	defer index.cleanMu.Unlock()
+	for s := index.oldest.Load(); s != nil; s = s.newer {
+		if s != index.newest.Load() {
+			readers += max(s.reads.remaining.Load(), 1)
+		} else if s.reads.pinned() {
+			readers++
+		}
+	}
+	return readers
 }

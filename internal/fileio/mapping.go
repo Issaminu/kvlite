@@ -1,10 +1,8 @@
-package kvlite
+package fileio
 
 import (
 	"math"
 	"os"
-
-	"github.com/Issaminu/kvlite/internal/fileio"
 )
 
 // mappingReservationChunkSize is the address-space reservation step. It does not extend the file.
@@ -43,16 +41,16 @@ const (
 	mappedWALPopulateSize int64 = 1 << 20
 )
 
-// mapWALWrites selects mapped byte writes for a writable native file.
+// MapWALWrites selects mapped byte writes for a writable native file.
 // Custom files and platforms without writable mappings keep ordinary file I/O.
-func mapWALWrites(file fileio.File) fileio.File {
-	if native, ok := file.(*os.File); ok && systemMappingAllowsWrites {
-		return &mappedWALFile{File: native, fileSize: -1}
+func MapWALWrites(file File) File {
+	if native, ok := file.(*os.File); ok && MappingAllowsWrites {
+		return &MappedWALFile{File: native, fileSize: -1}
 	}
 	return file
 }
 
-// mappedWALFile copies small appends into shared file bytes.
+// MappedWALFile copies small appends into shared file bytes.
 // The mapping makes WAL appends cheaper; it does not serve reads.
 // Only recovery reads the WAL file, and it uses ordinary file reads.
 // Each commit appends its records to the WAL.
@@ -64,7 +62,7 @@ func mapWALWrites(file fileio.File) fileio.File {
 // Stat and ReadAt still expose the whole file, including unused allocated space.
 // Calls must be serialized. Truncate and Close release the complete mapping first.
 // All file-length changes must go through this value.
-type mappedWALFile struct {
+type MappedWALFile struct {
 	*os.File
 	backing       []byte
 	fileSize      int64 // Last known file length. A negative value requires a new Stat call.
@@ -72,7 +70,12 @@ type mappedWALFile struct {
 	populatedEnd  int64 // populatedEnd is the end of the mapped range that a populate call already prepared.
 }
 
-func (file *mappedWALFile) WriteAt(data []byte, offset int64) (int, error) {
+// Mapped reports whether file currently holds an active writable mapping.
+func (file *MappedWALFile) Mapped() bool {
+	return len(file.backing) != 0
+}
+
+func (file *MappedWALFile) WriteAt(data []byte, offset int64) (int, error) {
 	if offset < 0 || offset > math.MaxInt64-int64(len(data)) {
 		return 0, os.ErrInvalid
 	}
@@ -115,7 +118,7 @@ func (file *mappedWALFile) WriteAt(data []byte, offset int64) (int, error) {
 		if err := file.unmap(); err != nil {
 			return 0, err
 		}
-		_, backing, err := mapDirectFileRegion(file.File, int(file.fileSize), systemMapMainFile)
+		_, backing, err := mapDirectFileRegion(file.File, int(file.fileSize), MapFile)
 		if err != nil {
 			file.mappingFailed = true
 			return file.writeAt(data, offset)
@@ -129,13 +132,13 @@ func (file *mappedWALFile) WriteAt(data []byte, offset int64) (int, error) {
 		pageSize := int64(os.Getpagesize())
 		start := max(file.populatedEnd, offset) / pageSize * pageSize
 		limit := min(file.fileSize, (end/mappedWALPopulateSize+1)*mappedWALPopulateSize)
-		systemPopulateWrites(file.backing[start:limit])
+		populateWrites(file.backing[start:limit])
 		file.populatedEnd = limit
 	}
 	return copy(file.backing[offset:end], data), nil
 }
 
-func (file *mappedWALFile) writeAt(data []byte, offset int64) (int, error) {
+func (file *MappedWALFile) writeAt(data []byte, offset int64) (int, error) {
 	n, err := file.File.WriteAt(data, offset)
 	if err != nil {
 		file.fileSize = -1
@@ -145,20 +148,20 @@ func (file *mappedWALFile) writeAt(data []byte, offset int64) (int, error) {
 	return n, err
 }
 
-func (file *mappedWALFile) unmap() error {
+func (file *MappedWALFile) unmap() error {
 	// A new mapping or a truncated file has no prepared pages.
 	file.populatedEnd = 0
 	if len(file.backing) == 0 {
 		return nil
 	}
-	if err := systemUnmapMainFile(file.backing); err != nil {
+	if err := UnmapFile(file.backing); err != nil {
 		return err
 	}
 	file.backing = nil
 	return nil
 }
 
-func (file *mappedWALFile) Truncate(size int64) error {
+func (file *MappedWALFile) Truncate(size int64) error {
 	if err := file.unmap(); err != nil {
 		return err
 	}
@@ -170,11 +173,11 @@ func (file *mappedWALFile) Truncate(size int64) error {
 	return nil
 }
 
-func (file *mappedWALFile) Sync() error {
-	return fileio.SyncData(file.File)
+func (file *MappedWALFile) Sync() error {
+	return SyncData(file.File)
 }
 
-func (file *mappedWALFile) Close() error {
+func (file *MappedWALFile) Close() error {
 	if err := file.unmap(); err != nil {
 		return err
 	}

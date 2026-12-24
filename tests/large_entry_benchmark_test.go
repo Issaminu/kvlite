@@ -1,25 +1,27 @@
-package kvlite
+package kvlite_test
 
 import (
 	"bytes"
 	"fmt"
 	"path/filepath"
 	"testing"
+
+	"github.com/Issaminu/kvlite"
 )
 
 var largeEntryBucket = []byte("large")
 
 // openLargeEntryBenchmark creates a database with count entries of valueSize bytes.
 // Each key has keySize bytes. The database is not closed.
-func openLargeEntryBenchmark(b *testing.B, options *Options, count, keySize, valueSize int) (string, *DB, [][]byte) {
+func openLargeEntryBenchmark(b *testing.B, options *kvlite.Options, count, keySize, valueSize int) (string, *kvlite.DB, [][]byte) {
 	b.Helper()
 	path := filepath.Join(b.TempDir(), "database")
-	db, err := Open(path, 0600, options)
+	db, err := kvlite.Open(path, 0600, options)
 	if err != nil {
 		b.Fatal(err)
 	}
 	keys := make([][]byte, count)
-	err = db.Update(func(tx *Tx) error {
+	err = db.Update(func(tx *kvlite.Tx) error {
 		bucket, err := tx.CreateBucket(largeEntryBucket)
 		if err != nil {
 			return err
@@ -40,12 +42,12 @@ func openLargeEntryBenchmark(b *testing.B, options *Options, count, keySize, val
 }
 
 // reopenReadOnly closes db and opens path again in read-only mode, so reads use the mapped main file.
-func reopenReadOnly(b *testing.B, path string, db *DB) *DB {
+func reopenReadOnly(b *testing.B, path string, db *kvlite.DB) *kvlite.DB {
 	b.Helper()
 	if err := db.Close(); err != nil {
 		b.Fatal(err)
 	}
-	db, err := Open(path, 0600, &Options{ReadOnly: true})
+	db, err := kvlite.Open(path, 0600, &kvlite.Options{ReadOnly: true})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -56,7 +58,7 @@ func reopenReadOnly(b *testing.B, path string, db *DB) *DB {
 // BenchmarkPut_LargeValueWAL measures repeated replacement of one 64 KiB value while the WAL keeps the last committed leaf.
 // Each Put reads that continued leaf before it changes it.
 func BenchmarkPut_LargeValueWAL(b *testing.B) {
-	_, db, keys := openLargeEntryBenchmark(b, &Options{Synchronous: SyncNone, CheckpointThresholdBytes: 64 << 20}, 1, 16, 64<<10)
+	_, db, keys := openLargeEntryBenchmark(b, &kvlite.Options{Synchronous: kvlite.SyncNone, CheckpointThresholdBytes: 64 << 20}, 1, 16, 64<<10)
 	defer db.Close()
 	value := bytes.Repeat([]byte{1}, 64<<10)
 	b.SetBytes(int64(len(value)))
@@ -71,12 +73,12 @@ func BenchmarkPut_LargeValueWAL(b *testing.B) {
 
 // BenchmarkViewGet_LargeKey measures Bucket.Get in a read transaction with keys that do not fit in one page.
 func BenchmarkViewGet_LargeKey(b *testing.B) {
-	path, db, keys := openLargeEntryBenchmark(b, nil, 16, MaxKeySize, 128)
+	path, db, keys := openLargeEntryBenchmark(b, nil, 16, kvlite.MaxKeySize, 128)
 	db = reopenReadOnly(b, path, db)
 	b.ReportAllocs()
 	index := 0
 	for b.Loop() {
-		err := db.View(func(tx *Tx) error {
+		err := db.View(func(tx *kvlite.Tx) error {
 			bucket, err := tx.Bucket(largeEntryBucket)
 			if err != nil {
 				return err
@@ -100,7 +102,7 @@ func BenchmarkScanRange_LargeValues(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		visited := 0
-		err := db.View(func(tx *Tx) error {
+		err := db.View(func(tx *kvlite.Tx) error {
 			bucket, err := tx.Bucket(largeEntryBucket)
 			if err != nil {
 				return err
