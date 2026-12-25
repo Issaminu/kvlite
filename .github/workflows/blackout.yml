@@ -34,15 +34,14 @@ jobs:
     # Both architectures run the same seeds, so a failure on one architecture only points to code that depends on the word size.
     # The amd64 runner runs 386 programs natively. The race detector does not support 386.
     # Limit parallel subtests on 386 so concurrent large-value seeds stay well inside the 4 GiB 32-bit address space.
-    # The race detector makes the fixed seeds slow, so amd64 runs them in three jobs at the same time.
-    # The "other tests" job skips only the tests that the other two jobs run, so a new test always runs.
+    # The fixed seeds run without the race detector: a seed runs one goroutine at a time, so -race finds almost nothing there.
+    # The "other tests" job skips only the two tests of the "fixed seeds" job, so a new test always runs, with the race detector.
     strategy:
       fail-fast: false
       matrix:
         include:
           - { goarch: amd64, suite: commit seeds }
-          - { goarch: amd64, suite: coverage, flags: "-race -run '^TestBlackoutCoverage$'", packages: . }
-          - { goarch: amd64, suite: fixed seeds, flags: "-race -run '^TestBlackout$'", packages: . }
+          - { goarch: amd64, suite: fixed seeds, flags: "-run '^(TestBlackout|TestBlackoutCoverage)$'", packages: . }
           - { goarch: amd64, suite: other tests, flags: "-race -run '^Test(Blackout|SimulatedDisk_)' -skip '^(TestBlackout|TestBlackoutCoverage)$'", packages: . ./internal/engine }
           - { goarch: '386', suite: commit seeds, parallel: '-parallel=2' }
           - { goarch: '386', suite: fixed seeds and other tests, parallel: '-parallel=2', flags: "-run '^Test(Blackout|SimulatedDisk_)'", packages: . ./internal/engine }
