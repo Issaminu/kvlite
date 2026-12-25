@@ -3,6 +3,7 @@ package mvcc
 import (
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -293,6 +294,8 @@ func TestIndexCleanUp_ConcurrentReadsAndCheckpoints(t *testing.T) {
 				}
 				index.Unpin(pin)
 				reads.Add(1)
+				// Let the writer run. Without this call, 48 busy readers take almost all processor time from the one writer.
+				runtime.Gosched()
 			}
 		}()
 	}
