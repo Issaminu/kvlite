@@ -35,12 +35,20 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+      # Jobs that share one cache key keep only the cache of the job that ends first.
+      - name: Give this job its own Go cache key
+        shell: bash
+        run: echo "test-race" > .go-cache-key
       - uses: actions/setup-go@v6
         with:
           go-version: '1.26.8'
+          cache-dependency-path: |
+            go.mod
+            .go-cache-key
 
+      # -count=1 stops the reuse of cached results, because each run gives the race detector a new goroutine schedule.
       - name: Test KVLite
-        run: go test -race -timeout=10m ./...
+        run: go test -race -count=1 -timeout=10m ./...
 
   test-platforms:
     name: Test KVLite on ${{ matrix.goos }}/${{ matrix.goarch }}
@@ -64,9 +72,16 @@ jobs:
       GOARCH: ${{ matrix.goarch }}
     steps:
       - uses: actions/checkout@v5
+      # Jobs that share one cache key keep only the cache of the job that ends first.
+      - name: Give this job its own Go cache key
+        shell: bash
+        run: echo "test-${{ matrix.goos }}-${{ matrix.goarch }}" > .go-cache-key
       - uses: actions/setup-go@v6
         with:
           go-version: '1.26.8'
+          cache-dependency-path: |
+            go.mod
+            .go-cache-key
 
       # No hosted runner runs 32-bit Arm programs, so QEMU runs the linux/arm tests on the amd64 runner.
       - name: Install QEMU for linux/arm
@@ -84,9 +99,16 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+      # Jobs that share one cache key keep only the cache of the job that ends first.
+      - name: Give this job its own Go cache key
+        shell: bash
+        run: echo "vet" > .go-cache-key
       - uses: actions/setup-go@v6
         with:
           go-version: '1.26.8'
+          cache-dependency-path: |
+            go.mod
+            .go-cache-key
 
       # go test runs only a subset of the vet checks, so this step runs all of them.
       - name: Vet KVLite
@@ -97,9 +119,16 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+      # Jobs that share one cache key keep only the cache of the job that ends first.
+      - name: Give this job its own Go cache key
+        shell: bash
+        run: echo "build" > .go-cache-key
       - uses: actions/setup-go@v6
         with:
           go-version: '1.26.8'
+          cache-dependency-path: |
+            go.mod
+            .go-cache-key
 
       # These targets only build. The test jobs above compile and test the other targets.
       # The loop reports every failing target before the step fails.
