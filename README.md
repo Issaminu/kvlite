@@ -173,6 +173,21 @@ Use `Tx.DeleteBucket` to remove a top-level bucket within a write transaction. U
 
 Keys use byte order. A shorter key sorts before a longer key when the shorter key is its prefix. For example, `user/1` sorts before `user/10`.
 
+Use `Tx.BucketNames` to list the top-level buckets in key order:
+
+```go
+err := db.View(func(tx *kvlite.Tx) error {
+	names, err := tx.BucketNames()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		fmt.Println(string(name))
+	}
+	return nil
+})
+```
+
 Create a nested bucket inside a write transaction:
 
 ```go

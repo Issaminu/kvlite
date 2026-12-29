@@ -13157,7 +13157,6 @@ func separatorFileKeys(kind string, count int) [][]byte {
 	return keys
 }
 
-
 func TestOptions_DoesNotExposePageSize(t *testing.T) {
 	t.Parallel()
 	if _, ok := reflect.TypeFor[Options]().FieldByName("PageSize"); ok {

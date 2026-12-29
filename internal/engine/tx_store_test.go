@@ -361,7 +361,6 @@ func TestReadNodeAndCheckNodeIgnoreDecodedMainFileCache(t *testing.T) {
 	}
 }
 
-
 // The helpers of this file read and write node images for tests, through the read path of the database.
 
 // copyNodeForTest checks the node of a complete main-file span in data and returns a private copy of it.

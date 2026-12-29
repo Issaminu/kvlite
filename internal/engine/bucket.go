@@ -187,6 +187,35 @@ func (tx *Tx) Bucket(bucketName []byte) (*Bucket, error) {
 	return b, nil
 }
 
+// BucketNames returns the names of all top-level buckets in key order. It sees the bucket changes of the owning transaction.
+//
+// The names are copies, so the caller can keep and change them. A database without buckets returns an empty slice.
+// BucketNames returns [ErrTxClosed] after the transaction callback returns.
+// It returns [ErrIncompatibleValue] when a damaged file has a plain value at the top level.
+func (tx *Tx) BucketNames() ([][]byte, error) {
+	if tx.closed {
+		return nil, ErrTxClosed
+	}
+	if tx.failure != nil {
+		return nil, tx.failure
+	}
+	names := [][]byte{}
+	cursor := btree.NewCursor(tx.nodeReader(), tx.meta.Root())
+	found, err := cursor.First()
+	for err == nil && found {
+		flags, name, _ := cursor.Entry()
+		if flags&btree.BucketLeafFlag == 0 {
+			return nil, ErrIncompatibleValue
+		}
+		names = append(names, bytes.Clone(name))
+		found, err = cursor.Next()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return names, nil
+}
+
 // lookupBucket resolves a top-level bucket without treating absence as an error. It returns (nil, nil) when no entry exists, which lets createBucket distinguish a free name from a conflicting value.
 func (tx *Tx) lookupBucket(bucketName []byte) (*Bucket, error) {
 	if tx.closed {

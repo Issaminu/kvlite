@@ -165,6 +165,11 @@ func (tx *Tx) Bucket(bucketName []byte) (*Bucket, error) {
 	return tx.wrapBucket(raw), nil
 }
 
+// BucketNames returns the names of all top-level buckets in key order.
+// The names are copies, so the caller can keep and change them.
+// To list the nested buckets of a [Bucket], use a [Cursor]: a nested bucket has a nil value.
+func (tx *Tx) BucketNames() ([][]byte, error) { return tx.core.BucketNames() }
+
 // DeleteBucket removes an existing top-level bucket and all of its contents.
 func (tx *Tx) DeleteBucket(bucketName []byte) error {
 	return tx.core.DeleteBucket(bucketName)

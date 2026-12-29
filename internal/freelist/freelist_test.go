@@ -134,7 +134,6 @@ func TestAllocationFinalizeTracksRemovedTailSegment(t *testing.T) {
 	}
 }
 
-
 func TestHighestSetBitMatchesBitWalk(t *testing.T) {
 	check := func(data []byte) {
 		t.Helper()
@@ -449,7 +448,6 @@ func TestAllocationNodeSpanCrossesLogicalFrame(t *testing.T) {
 		t.Fatal("growth did not limit copy-on-write to the changed frame")
 	}
 }
-
 
 func TestAllocationBitmapOwnsNodePagesChecksAllBits(t *testing.T) {
 	bitmap := NewBitmap(4096)

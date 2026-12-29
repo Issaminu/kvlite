@@ -29,10 +29,10 @@ const (
 type DB struct {
 	path    string
 	options *Options
-	memory  bool      // true for a database that [OpenMemory] created
-	fs      fileio.FS // the file system of the database files; nil for a memory database
+	memory  bool            // true for a database that [OpenMemory] created
+	fs      fileio.FS       // the file system of the database files; nil for a memory database
 	main    fileio.MainFile // the main file; it has no file for a memory database
-	wal     *wal.WAL  // nil for a memory database
+	wal     *wal.WAL        // nil for a memory database
 
 	// Only writers, checkpoints, and maintenance change the fields below, and they hold operationMu exclusively.
 	// Read operations pin a snapshot of index instead, so they take no lock and do not wait for a writer.

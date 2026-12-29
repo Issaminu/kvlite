@@ -17,7 +17,6 @@ var (
 	ErrKeyTooLarge       = errors.New("key too large")
 	ErrKeyRequired       = errors.New("key required")
 	ErrValueTooLarge     = errors.New("value too large")
-	ErrEntryTooLarge     = errors.New("entry cannot fit the fixed-page tree representation")
 )
 
 // ErrRedistributionInvalid means a planned page redistribution could not run.
