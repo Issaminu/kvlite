@@ -7,8 +7,19 @@ import (
 	"github.com/Issaminu/kvlite/internal/checksum"
 )
 
-// FormatVersion identifies the database and WAL format.
+// FormatVersion identifies the database and WAL format, version 1.0.
+// The low 16 bits are the major version, and the high 16 bits are the minor version.
+//   - A minor change must be safe for older code of the same major version, which reads and writes the file and ignores the change.
+//   - Any other change needs a new major version, and a new major release of KVLite. New code must still open every older major version.
 const FormatVersion uint32 = 1
+
+// SupportedVersion reports whether this code can open a file with this format version.
+// It accepts the current major version and every older one, with any minor version.
+func SupportedVersion(version uint32) bool {
+	return majorVersion(version) <= majorVersion(FormatVersion)
+}
+
+func majorVersion(version uint32) uint32 { return version & 0xffff }
 
 const magic uint32 = 0x7317DC29 // The hexadecimal value encodes the KVLite file marker ("KVLT").
 
@@ -173,23 +184,20 @@ func (m *Meta) RefreshChecksum() {
 	m.checksum = m.generateChecksum()
 }
 
-// HasHeader reports whether m carries the KVLite file marker and current format version.
+// HasHeader reports whether m carries the KVLite file marker and a supported format version.
 func (m *Meta) HasHeader() bool {
-	return m != nil && m.magic == magic && m.version == FormatVersion
+	return m != nil && m.magic == magic && SupportedVersion(m.version)
 }
 
 func (m *Meta) Validate() error {
 	if m.magic != magic {
 		return ErrInvalid
 	}
-	if m.version != FormatVersion {
+	if !SupportedVersion(m.version) {
 		return ErrVersionMismatch
 	}
 	if m.checksum != m.generateChecksum() {
 		return ErrChecksum
-	}
-	if m.flags&^metaFlagDataPageChecksums != 0 {
-		return ErrInvalid
 	}
 	return nil
 }

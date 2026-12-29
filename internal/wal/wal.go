@@ -680,7 +680,7 @@ func parseFileHeader(data []byte) (salt uint64, complete bool, err error) {
 	if binary.LittleEndian.Uint32(data[0:4]) != walFileMagic {
 		return 0, false, fmt.Errorf("read WAL magic: %w", page.ErrInvalid)
 	}
-	if version := binary.LittleEndian.Uint32(data[4:8]); version != page.FormatVersion {
+	if version := binary.LittleEndian.Uint32(data[4:8]); !page.SupportedVersion(version) {
 		return 0, false, fmt.Errorf("read WAL format version %d: %w", version, page.ErrVersionMismatch)
 	}
 	return binary.LittleEndian.Uint64(data[8:16]), true, nil

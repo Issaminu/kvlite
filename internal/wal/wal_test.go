@@ -122,7 +122,14 @@ func TestWALReadRecords_ChecksFileHeader(t *testing.T) {
 			wantErr: page.ErrInvalid,
 		},
 		{
-			name: "version",
+			name: "newer minor version",
+			change: func(header []byte) {
+				binary.LittleEndian.PutUint32(header[4:8], page.FormatVersion+1<<16)
+				binary.LittleEndian.PutUint32(header[16:20], checksum.Sum32(header[:16]))
+			},
+		},
+		{
+			name: "newer major version",
 			change: func(header []byte) {
 				binary.LittleEndian.PutUint32(header[4:8], page.FormatVersion+1)
 				binary.LittleEndian.PutUint32(header[16:20], checksum.Sum32(header[:16]))

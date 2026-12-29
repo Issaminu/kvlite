@@ -93,11 +93,6 @@ func TestMetaChecksum_ProtectsDataPageMode(t *testing.T) {
 	if err != nil || !errors.Is(decoded.Validate(), ErrChecksum) {
 		t.Fatalf("changed checksum mode: %v", err)
 	}
-	meta.flags = 2
-	meta.RefreshChecksum()
-	if err := meta.Validate(); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("unknown metadata flag: got %v, want invalid", err)
-	}
 }
 
 func TestMetaFlags_DataPageChecksumsPreservesOtherBits(t *testing.T) {
@@ -152,5 +147,20 @@ func TestMeta_TracksRootAndAllocatedPages(t *testing.T) {
 	}
 	if err := meta.Validate(); err != nil {
 		t.Fatalf("validate advanced metadata: %v", err)
+	}
+}
+
+func TestSupportedVersion(t *testing.T) {
+	version := func(major, minor uint32) uint32 { return major | minor<<16 }
+	current := majorVersion(FormatVersion)
+	for major := uint32(1); major <= current; major++ {
+		for _, minor := range []uint32{0, 1, 0xffff} {
+			if !SupportedVersion(version(major, minor)) {
+				t.Errorf("version %d.%d is not supported", major, minor)
+			}
+		}
+	}
+	if SupportedVersion(version(current+1, 0)) {
+		t.Errorf("major version %d is supported", current+1)
 	}
 }

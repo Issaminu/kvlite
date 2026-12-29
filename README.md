@@ -6,8 +6,7 @@ A blazingly-fast embedded key/value database for Go.
 
 KVLite uses a paged B+ tree. It supports transactions, nested buckets, key and bucket deletion, page reuse, ordered cursors, prefix scans, range scans, and read-only database handles.
 
-> [!WARNING]
-> KVLite does not have a stable release yet. Its API and file format can change between pre-release versions. For production usage, wait for the 1.0 release.
+KVLite follows [semantic versioning](https://semver.org/). See [Stability](#stability) for the promises of version 1.
 
 ## Install
 
@@ -338,6 +337,22 @@ options := &kvlite.Options{
 ```
 
 All synchronization modes use the WAL. Writes can continue during backups, and `CheckpointThresholdBytes` controls automatic checkpoints. `SyncNone` skips automatic storage synchronization. The WAL does not give power-loss protection in that mode.
+
+## Stability
+
+- Code that uses the public API of a 1.x release compiles and works with later 1.x releases.
+- Every release opens the files of all older releases, from 1.0.
+- All 1.x releases can open and change the files of all other 1.x releases, older and newer.
+- A file format change that an older release cannot use needs a new major release of KVLite.
+
+A new major release that changes the file format will also provide two functions:
+
+- An upgrade function that converts a file from any older format, from 1.0, to the newest format.
+- A downgrade function that converts a file to any older format, from 1.0. If the older format cannot store the data, the function returns an error and does not change the file.
+
+`Open` never converts a file to another major format.
+
+When a file needs a newer major release, `Open` returns an error that matches `ErrVersionMismatch` and does not change the file.
 
 ## Crash testing with Blackout
 
