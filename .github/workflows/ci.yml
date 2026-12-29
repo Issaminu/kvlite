@@ -94,6 +94,42 @@ jobs:
       - name: Test KVLite
         run: go test -timeout=10m ./...
 
+  fuzz:
+    name: Fuzz KVLite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      # Jobs that share one cache key keep only the cache of the job that ends first.
+      - name: Give this job its own Go cache key
+        shell: bash
+        run: echo "fuzz" > .go-cache-key
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.8'
+          cache-dependency-path: |
+            go.mod
+            .go-cache-key
+
+      # Go runs one fuzz test at a time, so the loop finds each one and runs it for one minute.
+      # The other test jobs run only the start inputs of these tests.
+      # The loop runs every fuzz test before the step fails.
+      - name: Run each fuzz test for one minute
+        run: |
+          failed=0
+          for package in $(go list ./...); do
+            for test in $(go test -list '^Fuzz' "$package" | grep '^Fuzz'); do
+              echo "$test in $package"
+              go test -run '^$' -fuzz "^$test\$" -fuzztime 1m "$package" || failed=1
+            done
+          done
+          exit "$failed"
+
+      # Add a failed input to the repository, so that go test runs it from then on.
+      - name: Show the failed inputs
+        if: failure()
+        run: git ls-files --others -- '*/testdata/fuzz/*' | xargs -r tail -n +1
+
   vet:
     name: Vet KVLite on linux/amd64
     runs-on: ubuntu-24.04
