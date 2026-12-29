@@ -81,6 +81,7 @@ type Index struct {
 	// released holds the snapshots that lost their last holder and that wait for [index.cleanUp].
 	released atomic.Pointer[Snapshot]
 	// cleanMu serializes [index.cleanUp] with the checkpoint steps that remove versions. A commit does not take it.
+	// Every holder must call [index.cleanReleased] after it unlocks: a read that ends in the meantime leaves its snapshot in released.
 	cleanMu sync.Mutex
 	// unreadImages holds pooled node images that [index.cleanUp] unlinked after no live snapshot could read them.
 	// cleanMu guards unreadImages; maxUnreadImages bounds its length when readers release snapshots without a writer.
@@ -623,6 +624,8 @@ func (index *Index) DrainUnreadImages(visit func([]byte)) {
 	index.unreadImages = index.unreadImages[:0]
 	index.hasUnreadImages.Store(false)
 	index.cleanMu.Unlock()
+	// A read that ended during the drain could not clean up its snapshot.
+	index.cleanReleased()
 }
 
 // CommittedRecords returns a map of the newest non-deleted committed page for every live chain.
@@ -652,6 +655,7 @@ func (index *Index) VersionCount() int {
 func (index *Index) ActiveReaders() int64 {
 	var readers int64
 	index.cleanMu.Lock()
+	defer index.cleanReleased()
 	defer index.cleanMu.Unlock()
 	for s := index.oldest.Load(); s != nil; s = s.newer {
 		if s != index.newest.Load() {

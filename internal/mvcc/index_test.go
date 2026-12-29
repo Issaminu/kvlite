@@ -2,6 +2,7 @@ package mvcc
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"runtime"
 	"slices"
@@ -318,4 +319,37 @@ func TestIndexCleanUp_ConcurrentReadsAndCheckpoints(t *testing.T) {
 		t.Fatalf("the index keeps %d older versions after the reads ended", older)
 	}
 	t.Logf("%d read operations", reads.Load())
+}
+
+// TestIndexRelease_WhileCleanMuIsHeld ends the last read of an old snapshot while the writer drains the unread images.
+// The read cannot clean up at that moment, so the drain must do it. Otherwise the snapshot stays live, and Close waits for it without end.
+func TestIndexRelease_WhileCleanMuIsHeld(t *testing.T) {
+	var index Index
+	commit := func(txid wal.TxID) {
+		committed := indexPage(1, txid)
+		committed.Pooled = true
+		index.PublishCommit(txid, []wal.CommittedPage{committed}, nil)
+		index.PublishSnapshot(&Snapshot{TxID: txid})
+	}
+	commit(1)
+	commit(2) // Removes the image of transaction 1, so the drain below has one image.
+	pin := index.PinNewest()
+	commit(3)
+
+	drained := 0
+	index.DrainUnreadImages(func([]byte) {
+		if drained == 0 {
+			index.Unpin(pin)
+		}
+		drained++
+	})
+	if drained == 0 {
+		t.Fatal("the drain had no image, so the test did not end a read during it")
+	}
+	if got := liveTxIDs(&index); !slices.Equal(got, []wal.TxID{3}) {
+		t.Fatalf("live snapshots after the last read ended: got %v, want [3]", got)
+	}
+	if oldest := index.OldestRead(); oldest != math.MaxUint64 {
+		t.Fatalf("transaction %d still looks pinned after its last read ended", oldest)
+	}
 }
