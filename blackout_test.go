@@ -98,6 +98,7 @@ var (
 	_ blackout.ShortcutsDB       = kvliteDB{}
 	_ blackout.BackupDB          = kvliteDB{}
 	_ blackout.StatsDB           = kvliteDB{}
+	_ blackout.SyncDB            = kvliteDB{}
 	_ blackout.Tx                = kvliteTx{}
 	_ blackout.WritableTx        = kvliteTx{}
 	_ blackout.Bucket            = kvliteBucket{}
@@ -105,6 +106,8 @@ var (
 	_ blackout.CursorBucket      = kvliteBucket{}
 	_ blackout.NestedBucket      = kvliteBucket{}
 	_ blackout.DeleteBatchBucket = kvliteBucket{}
+	_ blackout.PutBatchBucket    = kvliteBucket{}
+	_ blackout.GetBatchBucket    = kvliteBucket{}
 	_ blackout.ScannerBucket     = kvliteBucket{}
 	_ blackout.StatsBucket       = kvliteBucket{}
 	_ blackout.Cursor            = (*kvlite.Cursor)(nil)
@@ -121,15 +124,20 @@ func unwrapKvliteDB(db blackout.DB) *kvlite.DB {
 	return db.(kvliteDB).db
 }
 
-func (w kvliteDB) Path() string                             { return w.db.Path() }
-func (w kvliteDB) Close() error                             { return w.db.Close() }
-func (w kvliteDB) Get(bucket, key []byte) ([]byte, error)   { return w.db.Get(bucket, key) }
-func (w kvliteDB) Put(bucket, key, value []byte) error      { return w.db.Put(bucket, key, value) }
-func (w kvliteDB) Delete(bucket, key []byte) error          { return w.db.Delete(bucket, key) }
-func (w kvliteDB) DeleteBucket(bucket []byte) error         { return w.db.DeleteBucket(bucket) }
-func (w kvliteDB) Backup(path string) error                 { return w.db.Backup(path) }
-func (w kvliteDB) View(fn func(blackout.Tx) error) error    { return w.db.View(func(tx *kvlite.Tx) error { return fn(kvliteTx{tx: tx}) }) }
-func (w kvliteDB) Update(fn func(blackout.Tx) error) error  { return w.db.Update(func(tx *kvlite.Tx) error { return fn(kvliteTx{tx: tx}) }) }
+func (w kvliteDB) Path() string                           { return w.db.Path() }
+func (w kvliteDB) Close() error                           { return w.db.Close() }
+func (w kvliteDB) Get(bucket, key []byte) ([]byte, error) { return w.db.Get(bucket, key) }
+func (w kvliteDB) Put(bucket, key, value []byte) error    { return w.db.Put(bucket, key, value) }
+func (w kvliteDB) Delete(bucket, key []byte) error        { return w.db.Delete(bucket, key) }
+func (w kvliteDB) DeleteBucket(bucket []byte) error       { return w.db.DeleteBucket(bucket) }
+func (w kvliteDB) Backup(path string) error               { return w.db.Backup(path) }
+func (w kvliteDB) View(fn func(blackout.Tx) error) error {
+	return w.db.View(func(tx *kvlite.Tx) error { return fn(kvliteTx{tx: tx}) })
+}
+func (w kvliteDB) Update(fn func(blackout.Tx) error) error {
+	return w.db.Update(func(tx *kvlite.Tx) error { return fn(kvliteTx{tx: tx}) })
+}
+func (w kvliteDB) Sync() error { return w.db.Sync() }
 func (w kvliteDB) Stats() (blackout.DBStats, error) {
 	s, err := w.db.Stats()
 	if err != nil {
@@ -154,8 +162,8 @@ func (w kvliteDB) Stats() (blackout.DBStats, error) {
 
 type kvliteTx struct{ tx *kvlite.Tx }
 
-func (w kvliteTx) Writable() bool                    { return w.tx.Writable() }
-func (w kvliteTx) DeleteBucket(name []byte) error    { return w.tx.DeleteBucket(name) }
+func (w kvliteTx) Writable() bool                 { return w.tx.Writable() }
+func (w kvliteTx) DeleteBucket(name []byte) error { return w.tx.DeleteBucket(name) }
 func (w kvliteTx) Bucket(name []byte) (blackout.Bucket, error) {
 	b, err := w.tx.Bucket(name)
 	if err != nil {
@@ -173,11 +181,19 @@ func (w kvliteTx) CreateBucket(name []byte) (blackout.Bucket, error) {
 
 type kvliteBucket struct{ bucket *kvlite.Bucket }
 
-func (w kvliteBucket) DeleteBucket(name []byte) error     { return w.bucket.DeleteBucket(name) }
-func (w kvliteBucket) Get(key []byte) ([]byte, error)     { return w.bucket.Get(key) }
-func (w kvliteBucket) Put(key, value []byte) error        { return w.bucket.Put(key, value) }
-func (w kvliteBucket) Delete(key []byte) error            { return w.bucket.Delete(key) }
-func (w kvliteBucket) DeleteBatch(keys [][]byte) error    { return w.bucket.DeleteBatch(keys) }
+func (w kvliteBucket) DeleteBucket(name []byte) error           { return w.bucket.DeleteBucket(name) }
+func (w kvliteBucket) Get(key []byte) ([]byte, error)           { return w.bucket.Get(key) }
+func (w kvliteBucket) Put(key, value []byte) error              { return w.bucket.Put(key, value) }
+func (w kvliteBucket) Delete(key []byte) error                  { return w.bucket.Delete(key) }
+func (w kvliteBucket) DeleteBatch(keys [][]byte) error          { return w.bucket.DeleteBatch(keys) }
+func (w kvliteBucket) GetBatch(keys [][]byte) ([][]byte, error) { return w.bucket.GetBatch(keys) }
+func (w kvliteBucket) PutBatch(entries []blackout.KeyValue) error {
+	pairs := make([]kvlite.KeyValue, len(entries))
+	for index, entry := range entries {
+		pairs[index] = kvlite.KeyValue(entry)
+	}
+	return w.bucket.PutBatch(pairs)
+}
 func (w kvliteBucket) Bucket(name []byte) (blackout.Bucket, error) {
 	b, err := w.bucket.Bucket(name)
 	if err != nil {
@@ -280,6 +296,7 @@ var target = blackout.Target{
 		PathRequired:         kvlite.ErrPathRequired,
 		ScanCallbackRequired: kvlite.ErrScanCallbackRequired,
 		TxClosed:             kvlite.ErrTxClosed,
+		TxFailed:             kvlite.ErrTxFailed,
 		TxNotWritable:        kvlite.ErrTxNotWritable,
 		WALWriteFailed:       kvlite.ErrWALWriteFailed,
 	},

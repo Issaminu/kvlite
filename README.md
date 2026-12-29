@@ -373,7 +373,7 @@ When a file needs a newer major release, `Open` returns an error that matches `E
 
 [Blackout](https://github.com/Issaminu/blackout) is an engine-agnostic deterministic simulation testing framework for Go key/value stores, originally built for KVLite and inspired by [TigerBeetle's VOPR](https://docs.tigerbeetle.com/concepts/safety/). It runs KVLite on simulated storage (`blackout/disk`), crashes the process, cuts the power, and damages the files. After each crash, it opens the database again and compares the result with an exact state model.
 
-Blackout automatically detects every capability an engine supports; KVLite implements the baseline plus every optional capability (nested buckets, batch deletes, range/prefix/reverse scans, shortcuts, backups, read-only recovery, all three sync modes, WAL checkpoints, group commit, data-page checksums, bit rot, cursor invalidation, and strict API contracts).
+Blackout automatically detects every capability an engine supports; KVLite implements the baseline plus every optional capability (nested buckets, batch writes, batch reads, batch deletes, range/prefix/reverse scans, shortcuts, backups, read-only recovery, explicit syncs, callbacks that ignore errors, all three sync modes, WAL checkpoints, group commit, data-page checksums, bit rot, cursor invalidation, and strict API contracts).
 
 One 64-bit seed selects the database options, the workload, the time of each crash, and each decision of the simulated storage. The same seed and code give the same run, so each failure has a command that replays it.
 
