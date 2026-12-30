@@ -1,0 +1,15 @@
+# Compare your working tree with main: verdict bench main .
+# This needs a checkout of https://github.com/Issaminu/kvbench next to this repository.
+# The build also runs one round, because the first round after a build is slower.
+build = """
+go work init . kvbench kvbench/drivers/go &&
+cd kvbench &&
+go build -o work/kvbench ./cmd/kvbench &&
+work/kvbench build -built work -engines kvlite &&
+work/kvbench round -built work -data work/data -engines kvlite $KVBENCH_ARGS
+"""
+bench = """cd kvbench && work/kvbench round -built work -data work/data -engines kvlite $KVBENCH_ARGS"""
+mount = ["../kvbench:kvbench"]
+cores = 4
+rounds = 10
+max_usd = 5
