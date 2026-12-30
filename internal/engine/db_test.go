@@ -7452,6 +7452,35 @@ func TestExecuteWriteCallback_UsesAtMostTwoAllocations(t *testing.T) {
 	}
 }
 
+func TestUpdateManaged_RunsOnTheGoroutineOfItsCaller(t *testing.T) {
+	t.Parallel()
+	db, err := Open(filepath.Join(t.TempDir(), "test.db"), 0600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// The first line of a stack trace has the number of the goroutine.
+	goroutine := func() string {
+		stack := make([]byte, 64)
+		fields := strings.Fields(string(stack[:runtime.Stack(stack, false)]))
+		return fields[1]
+	}
+	var got string
+	callback := func(*Tx) error { got = goroutine(); return nil }
+	if err := db.updateManaged(callback); err != nil {
+		t.Fatal(err)
+	}
+	if want := goroutine(); got != want {
+		t.Errorf("a managed callback ran on goroutine %s, want %s", got, want)
+	}
+	if err := db.Update(callback); err != nil {
+		t.Fatal(err)
+	}
+	if got == goroutine() {
+		t.Error("a caller callback ran on the goroutine of the batch leader, so runtime.Goexit can stop the leader")
+	}
+}
+
 func TestWriteBatch_LaterCallbackSeesEarlierWrite(t *testing.T) {
 	t.Parallel()
 	path := tempfile()

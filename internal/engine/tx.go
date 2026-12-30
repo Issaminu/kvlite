@@ -128,7 +128,20 @@ func (db *DB) Update(transaction func(tx *Tx) error) error {
 		return err
 	}
 	defer db.endOperation()
-	return db.submitDurableUpdate(transaction)
+	return db.submitDurableUpdate(transaction, false)
+}
+
+// updateManaged is [DB.Update] for a callback that runs no caller code, such as the callback of [DB.Put].
+// Such a callback cannot call runtime.Goexit, so a group commit runs it without a separate goroutine.
+func (db *DB) updateManaged(transaction func(tx *Tx) error) error {
+	if !db.groupsCommits() {
+		return db.updateNow(transaction)
+	}
+	if err := db.beginWriteOperation(); err != nil {
+		return err
+	}
+	defer db.endOperation()
+	return db.submitDurableUpdate(transaction, true)
 }
 
 // groupsCommits reports whether Update calls share group commits: a file database in [SyncFull] mode.

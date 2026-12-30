@@ -32,6 +32,7 @@ var writeRequestPool = sync.Pool{
 
 type writeRequest struct {
 	transaction func(*Tx) error
+	managed     bool             // transaction runs no caller code, so it cannot call runtime.Goexit
 	result      chan writeResult // receives the final result after the batch commits
 	lead        chan struct{}    // signaled by an earlier leader to promote this caller to lead the next batch
 }
@@ -57,9 +58,10 @@ type writeBatchState struct {
 // submitDurableUpdate runs transaction in a group commit and waits for its result.
 // The first caller with no active leader leads the batch on its own goroutine; other callers wait in writeBatchQueue.
 // It forwards a callback panic or runtime.Goexit to the caller.
-func (db *DB) submitDurableUpdate(transaction func(*Tx) error) error {
+// managed is true when transaction runs no caller code.
+func (db *DB) submitDurableUpdate(transaction func(*Tx) error, managed bool) error {
 	request := writeRequestPool.Get().(*writeRequest)
-	request.transaction = transaction
+	request.transaction, request.managed = transaction, managed
 
 	db.writeBatchMu.Lock()
 	db.writeBatchQueue = append(db.writeBatchQueue, request)
@@ -172,7 +174,13 @@ func (db *DB) runWriteBatch(requests []*writeRequest, allowYield bool) bool {
 			tx.tree.UseParentStorage(db.spareParents)
 			db.spareParents = nil
 		}
-		result := executeWriteCallback(request.transaction, tx)
+		var result writeResult
+		if request.managed {
+			// The start of a goroutine and the wait for it can take longer than the callback.
+			result = callWriteCallback(request.transaction, tx)
+		} else {
+			result = executeWriteCallback(request.transaction, tx)
+		}
 		tx.releaseSpentImages()
 		if result.err != nil || result.panicked || result.goexited {
 			// A failed callback discards its own changes. Its error can still depend on pending changes from earlier callbacks.

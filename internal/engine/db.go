@@ -569,7 +569,7 @@ func (db *DB) Put(bucketName, key, value []byte) error {
 	if !db.groupsCommits() {
 		return db.updateNow(func(tx *Tx) error { return tx.putManaged(bucketName, key, value) })
 	}
-	return db.Update(func(tx *Tx) error { return tx.putManaged(bucketName, key, value) })
+	return db.updateManaged(func(tx *Tx) error { return tx.putManaged(bucketName, key, value) })
 }
 
 // PutBatch stores entries in an existing top-level bucket in one write transaction.
@@ -586,7 +586,7 @@ func (db *DB) PutBatch(bucketName []byte, entries []KeyValue) error {
 	if len(entries) == 1 {
 		return db.Put(bucketName, entries[0].Key, entries[0].Value)
 	}
-	return db.Update(func(tx *Tx) error {
+	return db.updateManaged(func(tx *Tx) error {
 		tx.managed = true
 		bucket, err := tx.Bucket(bucketName)
 		if err != nil {
@@ -600,7 +600,7 @@ func (db *DB) PutBatch(bucketName []byte, entries []KeyValue) error {
 //
 // A missing key returns nil. A missing bucket returns [ErrBucketNotFound]. A key that names a nested bucket returns [ErrIncompatibleValue]. An empty bucket name returns [ErrBucketNameRequired]. See [Bucket.Delete] for key errors. A read-only database returns [ErrDatabaseReadOnly].
 func (db *DB) Delete(bucketName, key []byte) error {
-	return db.Update(func(tx *Tx) error {
+	return db.updateManaged(func(tx *Tx) error {
 		tx.managed = true
 		bucket, err := tx.Bucket(bucketName)
 		if err != nil {
@@ -620,7 +620,7 @@ func (db *DB) Delete(bucketName, key []byte) error {
 // An error discards the transaction, subject to the commit-failure rules of [DB.Update].
 // Use [Bucket.DeleteBatch] inside a transaction callback.
 func (db *DB) DeleteBatch(bucketName []byte, keys [][]byte) error {
-	return db.Update(func(tx *Tx) error {
+	return db.updateManaged(func(tx *Tx) error {
 		tx.managed = true
 		bucket, err := tx.Bucket(bucketName)
 		if err != nil {
@@ -634,7 +634,7 @@ func (db *DB) DeleteBatch(bucketName []byte, keys [][]byte) error {
 // It removes nested buckets and releases their pages after the transaction commits.
 // A missing bucket returns [ErrBucketNotFound]. An empty name returns [ErrBucketNameRequired]. A read-only database returns [ErrDatabaseReadOnly].
 func (db *DB) DeleteBucket(bucketName []byte) error {
-	return db.Update(func(tx *Tx) error {
+	return db.updateManaged(func(tx *Tx) error {
 		tx.managed = true
 		return tx.DeleteBucket(bucketName)
 	})
