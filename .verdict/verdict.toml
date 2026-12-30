@@ -12,4 +12,3 @@ bench = """cd kvbench && work/kvbench round -built work -data work/data -engines
 mount = ["../kvbench:kvbench"]
 cores = 4
 rounds = 10
-max_usd = 5
